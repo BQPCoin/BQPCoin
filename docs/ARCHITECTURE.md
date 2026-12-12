@@ -325,7 +325,9 @@ chain that can verify a SHAKE256-256 preimage.
   know, and the first height and median-time-past its timelocks (and a
   coinbase's maturity) allow. Its policy balance splits into *spendable*
   (some clause it can satisfy alone at the next block), *locked* (alone,
-  but timelocked) and *needs others*. Ordinary payments don't touch policy
+  but timelocked) and *needs others*; over RPC, an output a pending
+  transaction already spends (a sweep, or a co-signed spend in the pool)
+  is *reserved* instead, whatever its clauses allow. Ordinary payments don't touch policy
   outputs; `sweep_policy` spends one alone with the ready clause needing
   the fewest signatures.
 * **Co-signing.** A `PartialTx` carries the chain, the transaction, and
@@ -588,7 +590,14 @@ are clients of it.
   `confirmed`. With testnet's maturity of 100, a wallet that mined blocks
   1-10 shows 0 spendable and 500 immature at tip 99, and 50 spendable at
   tip 100. `listunspent` marks the coins a pending payment already spends
-  (`reserved`), which `send` won't select.
+  (`reserved`), which `send` won't select. Policy outputs follow the same
+  rule: `getwalletinfo`'s `policy_balance` adds `reserved` (the four parts
+  add up to the policy outputs' total), and `listpolicycoins` marks each
+  coin `reserved` and `spendable` (some clause ready, and not reserved),
+  each clause's own `ready` unchanged. `getwalletinfo` computes both
+  breakdowns in one pass over the UTXO set (`Wallet::wallet_balances`),
+  with no policy work for a wallet without descriptors, and reports the
+  confirmed total as `balance`.
 * **Secrets never on the command line.** Arguments are kept by shell
   history and shown in the process list, so the CLI reads a restored seed
   (`wallet restore`), a claim's Bitcoin key and a hashlock preimage
