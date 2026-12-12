@@ -15,7 +15,8 @@ USAGE:
     bqpcoin keygen [--scheme 128f|128s|192s|256s|hybrid]
     bqpcoin params
     bqpcoin pow-bench [--evals N]
-    bqpcoin pow-quantum   (a Grover mining cost model for the PoW)
+    bqpcoin pow-quantum [--mean SECS] [--overhead SECS] [--machines N] [--trials N]
+                   (a Grover mining cost model for the PoW, and a block race)
     bqpcoin node   [--network regtest|test|test-rehearsal|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
@@ -109,8 +110,10 @@ fn main() {
         "demo" => &["--scheme", "--blocks"],
         "keygen" => &["--scheme"],
         "pow-bench" => &["--evals"],
+        "pow-quantum" => &["--mean", "--overhead", "--machines", "--trials"],
         _ => &[],
     };
+    let mut values: std::collections::HashMap<String, String> = Default::default();
     let mut seen = std::collections::HashSet::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -127,11 +130,14 @@ fn main() {
                     .and_then(|s| parse_scheme(s))
                     .unwrap_or_else(|| usage())
             }
-            _ => {
+            "--blocks" | "--evals" => {
                 blocks = it
                     .next()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage())
+            }
+            _ => {
+                values.insert(a.clone(), it.next().cloned().unwrap_or_else(|| usage()));
             }
         }
     }
@@ -140,7 +146,28 @@ fn main() {
         Some("keygen") => keygen(scheme),
         Some("params") => params(),
         Some("pow-bench") => pow_bench(blocks.max(1)),
-        Some("pow-quantum") => pow_quantum(),
+        Some("pow-quantum") => {
+            let num = |k: &str, default: f64, ok: fn(f64) -> bool| -> f64 {
+                match values.get(k) {
+                    None => default,
+                    Some(v) => v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite() && ok(*x))
+                        .unwrap_or_else(|| arg_error(format!("pow-quantum: bad {k} {v:?}"))),
+                }
+            };
+            pow_quantum(RaceOptions {
+                mean: num("--mean", 600.0, |x| (1.0..=86_400.0).contains(&x)),
+                overhead: num("--overhead", 0.0, |x| (0.0..=86_400.0).contains(&x)),
+                machines: num("--machines", 1.0, |x| {
+                    (1.0..=1e6).contains(&x) && x.fract() == 0.0
+                }) as u32,
+                trials: num("--trials", 0.0, |x| {
+                    (0.0..=1e8).contains(&x) && x.fract() == 0.0
+                }) as u64,
+            })
+        }
         _ => usage(),
     }
 }
@@ -310,7 +337,19 @@ fn pow_bench(evals: u32) {
 /// trade-off as the PoW shrinks or grows. Everything is read from the
 /// configured parameters: the PoW size, the target spacing (the window)
 /// and the launch target (the marked fraction).
-fn pow_quantum() {
+/// The block race's inputs (`pow-quantum` options).
+struct RaceOptions {
+    /// The rest of the network's mean seconds per block.
+    mean: f64,
+    /// Seconds per quantum attempt beyond its Grover iterations.
+    overhead: f64,
+    /// Identical quantum machines measuring together.
+    machines: u32,
+    /// Simulated races per optimistic row, to check the closed form (0: none).
+    trials: u64,
+}
+
+fn pow_quantum(race: RaceOptions) {
     use bqpcoin::pow_quantum::*;
     let params = Params::mainnet();
     let main = params.pow;
@@ -381,6 +420,62 @@ fn pow_quantum() {
             r.logical_qubits
         );
     }
+    println!(
+        "\nBlock race: the rest of the network finds a block every {} s on average (exponential); \
+         a quantum attempt keeps one template, measures after its iterations ({} s overhead each), \
+         starts over on a failure, and loses when a competing block comes first. {} machine(s); \
+         one core races the same way, one evaluation per attempt.",
+        race.mean, race.overhead, race.machines
+    );
+    println!(
+        "   k   hardware     iterations   attempt (s)   P(attempt)   P(win race)   simulated    P(one core wins)"
+    );
+    for k in base.saturating_sub(1)..=base + 1 {
+        let pp = bqpcoin::pow::PowParams {
+            memory_blocks: 1 << k,
+            rounds: 1 << k,
+        };
+        let core = eval * 2f64.powi(k as i32 - base as i32);
+        for (n, a) in [
+            QuantumAssumptions::OPTIMISTIC,
+            QuantumAssumptions::PROJECTED,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let t = estimate(&pp, a, window).iteration_seconds;
+            let b = best_race(t, race.overhead, p, race.mean, race.machines);
+            let sim = if race.trials > 0 && n == 0 {
+                format!(
+                    "{:>10.4}",
+                    simulate_race(
+                        b.success,
+                        b.attempt_seconds,
+                        race.mean,
+                        race.trials,
+                        30 + k as u64
+                    )
+                )
+            } else {
+                format!("{:>10}", "-")
+            };
+            println!(
+                "  {:>2}   {:<10}   {:>10}   {:>11.1}   {:>10.4}   {:>11.3e}   {sim}   {:>16.4}",
+                k,
+                if n == 0 { "optimistic" } else { "projected" },
+                b.iterations,
+                b.attempt_seconds,
+                b.success,
+                b.share,
+                classical_race_share(core, p, race.mean, 1)
+            );
+        }
+    }
+    println!(
+        "Each row is a separate race against the same network; difficulty stays fixed. \
+         Not modelled: propagation, retargeting, several quantum miners racing each other, \
+         gate supply. Hardware timings are assumptions."
+    );
 }
 
 /// Write a line to standard output, ignoring a closed one: a node run in
