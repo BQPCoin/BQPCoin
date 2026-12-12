@@ -2583,9 +2583,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
    (§4): estimated from published figures (`bqpcoin pow-quantum`), and
-   M = R = 2^17 kept provisionally. Still open: a block-race model
-   (competing arrivals, measurement timing, restarts) to turn fixed-window
-   probabilities into a share of blocks; tighter reversible-Keccak
+   M = R = 2^17 kept provisionally, now with a block race (competing
+   arrivals, measurement timing, restarts; §4, "The block race"). Still
+   open: difficulty feedback, several quantum miners racing each other,
+   and propagation in that race; tighter reversible-Keccak
    circuits than the 2016 estimate; and fault-tolerant swap-network costs
    from a full layout rather than a gate-count floor.
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode

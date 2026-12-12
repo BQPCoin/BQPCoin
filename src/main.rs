@@ -337,6 +337,17 @@ fn pow_bench(evals: u32) {
 /// trade-off as the PoW shrinks or grows. Everything is read from the
 /// configured parameters: the PoW size, the target spacing (the window)
 /// and the launch target (the marked fraction).
+/// A probability given by its natural log, in scientific notation, also
+/// where it is too small for an `f64` (a share that underflows to 0).
+fn from_log(ln: f64) -> String {
+    if ln == f64::NEG_INFINITY {
+        return "0".into();
+    }
+    let l10 = ln / std::f64::consts::LN_10;
+    let e = l10.floor();
+    format!("{:.3}e{}", 10f64.powf(l10 - e), e)
+}
+
 /// The block race's inputs (`pow-quantum` options).
 struct RaceOptions {
     /// The rest of the network's mean seconds per block.
@@ -460,13 +471,13 @@ fn pow_quantum(race: RaceOptions) {
                 format!("{:>10}", "-")
             };
             println!(
-                "  {:>2}   {:<10}   {:>10}   {:>11.1}   {:>10.4}   {:>11.3e}   {sim}   {:>16.4}",
+                "  {:>2}   {:<10}   {:>10}   {:>11.1}   {:>10.4}   {:>11}   {sim}   {:>16.4}",
                 k,
                 if n == 0 { "optimistic" } else { "projected" },
                 b.iterations,
                 b.attempt_seconds,
                 b.success,
-                b.share,
+                from_log(b.log_share),
                 classical_race_share(core, p, race.mean, 1)
             );
         }

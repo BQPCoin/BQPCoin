@@ -317,12 +317,42 @@ pub fn sweep(
 /// `F = q / (q + e^x − 1)`. This is computed with `expm1`, stable for short
 /// attempts.
 pub fn race_share(q: f64, seconds: f64, mean_interval: f64) -> f64 {
-    assert!((0.0..=1.0).contains(&q) && seconds > 0.0 && mean_interval > 0.0);
+    check_race(q, seconds, mean_interval);
     let x = seconds / mean_interval;
     if x > 700.0 {
         return (-x).exp() * q; // e^x overflows; q / e^x then
     }
     q / (q + x.exp_m1())
+}
+
+/// The inputs every race function takes: a probability in [0, 1] and
+/// finite, positive durations (a zero-length attempt would never end).
+fn check_race(q: f64, seconds: f64, mean_interval: f64) {
+    assert!(
+        (0.0..=1.0).contains(&q)
+            && seconds.is_finite()
+            && seconds > 0.0
+            && mean_interval.is_finite()
+            && mean_interval > 0.0,
+        "race inputs: q {q} must be in [0, 1], durations finite and positive"
+    );
+}
+
+/// The natural log of [`race_share`], accurate where the share itself
+/// underflows to 0 (very long attempts against a fast network), so
+/// candidates can still be compared: `ln q − ln(q + e^x − 1)`, and for large
+/// `x`, `ln q − x − ln(1 + (q − 1)·e^(−x))`. −∞ for `q = 0`.
+pub fn log_race_share(q: f64, seconds: f64, mean_interval: f64) -> f64 {
+    check_race(q, seconds, mean_interval);
+    if q == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let x = seconds / mean_interval;
+    if x > 30.0 {
+        q.ln() - x - ((q - 1.0) * (-x).exp()).ln_1p()
+    } else {
+        q.ln() - (q + x.exp_m1()).ln()
+    }
 }
 
 /// One success probability for `machines` identical machines measuring at
@@ -340,8 +370,11 @@ pub struct RaceStrategy {
     pub attempt_seconds: f64,
     /// Success probability of one attempt (the whole fleet's).
     pub success: f64,
-    /// Probability of winning the race ([`race_share`]).
+    /// Probability of winning the race ([`race_share`]); it can underflow
+    /// to 0 for very long attempts, where `log_share` still holds.
     pub share: f64,
+    /// Its natural log ([`log_race_share`]), which the search compares.
+    pub log_share: f64,
 }
 
 /// The integer iteration count, at least one, that maximises a quantum
@@ -355,7 +388,8 @@ pub struct RaceStrategy {
 ///
 /// The search stops once the chance of surviving one attempt, `e^(−x)`, an
 /// upper bound on the share of that attempt length and every longer one,
-/// falls to the best share found.
+/// falls to the best share found. Both are compared as logarithms, so a
+/// share too small to represent still ranks correctly.
 pub fn best_race(
     iteration_seconds: f64,
     overhead_seconds: f64,
@@ -368,19 +402,21 @@ pub fn best_race(
     let mut i = 1u64;
     loop {
         let seconds = i as f64 * iteration_seconds + overhead_seconds;
+        // ln e^(−x) = −x: the upper bound, as a logarithm.
         if let Some(b) = best
-            && uninterrupted(seconds, mean_interval) <= b.share
+            && -seconds / mean_interval <= b.log_share
         {
             return b;
         }
         let success = fleet_success(grover_success(i as f64, p), machines);
-        let share = race_share(success, seconds, mean_interval);
-        if best.is_none_or(|b| share > b.share) {
+        let log_share = log_race_share(success, seconds, mean_interval);
+        if best.is_none_or(|b| log_share > b.log_share) {
             best = Some(RaceStrategy {
                 iterations: i,
                 attempt_seconds: seconds,
                 success,
-                share,
+                share: race_share(success, seconds, mean_interval),
+                log_share,
             });
         }
         i += 1;
@@ -398,6 +434,9 @@ pub fn classical_race_share(eval_seconds: f64, p: f64, mean_interval: f64, cores
 /// attempt until one succeeds or the arrival comes first. Seeded, so a run
 /// is reproducible. Returns the fraction won.
 pub fn simulate_race(q: f64, seconds: f64, mean_interval: f64, trials: u64, seed: u64) -> f64 {
+    // A zero-length attempt would loop forever; zero trials has no fraction.
+    check_race(q, seconds, mean_interval);
+    assert!(trials > 0, "simulate_race: at least one trial");
     let mut state = seed;
     // splitmix64: small, and good enough to check a probability.
     let mut next = || {
@@ -516,6 +555,61 @@ mod tests {
             let se = (want * (1.0 - want) / trials as f64).sqrt();
             assert!((got - want).abs() < 4.0 * se, "case {n}: {got} vs {want}");
         }
+    }
+
+    /// Where every share underflows to 0 (`pow-quantum --mean 60 --overhead
+    /// 45000`), the optimum is still found, from the logarithms: 5
+    /// iterations at k = 16 and 2 at k = 17 (the reviewer's 60-digit
+    /// figures), not the first count tried.
+    #[test]
+    fn the_best_race_survives_underflow() {
+        let p = 1.0 / 4096.0;
+        let t = |k: u32| {
+            let pp = PowParams {
+                memory_blocks: 1 << k,
+                rounds: 1 << k,
+            };
+            estimate(&pp, &QuantumAssumptions::OPTIMISTIC, 600.0).iteration_seconds
+        };
+        let b16 = best_race(t(16), 45_000.0, p, 60.0, 1);
+        let b17 = best_race(t(17), 45_000.0, p, 60.0, 1);
+        assert_eq!(b16.share, 0.0, "it does underflow");
+        assert_eq!((b16.iterations, b17.iterations), (5, 2));
+        // ln(8.1363e-329) and ln(2.4843e-329), below the smallest f64, so
+        // written as ln(m) − 329·ln(10).
+        let ln = |m: f64| m.ln() - 329.0 * 10f64.ln();
+        assert!(
+            (b16.log_share - ln(8.1363)).abs() < 1e-4,
+            "{}",
+            b16.log_share
+        );
+        assert!(
+            (b17.log_share - ln(2.4843)).abs() < 1e-4,
+            "{}",
+            b17.log_share
+        );
+        // Where it doesn't underflow, the log is the share's.
+        let b = best_race(t(17), 0.0, p, 600.0, 1);
+        assert!((b.log_share - b.share.ln()).abs() < 1e-12);
+        assert_eq!(log_race_share(0.0, 1.0, 600.0), f64::NEG_INFINITY);
+    }
+
+    /// The simulator refuses inputs that would loop forever or divide by
+    /// zero; zero success with a positive duration stays valid.
+    #[test]
+    fn the_simulator_refuses_bad_inputs() {
+        let refused = |q: f64, seconds: f64, mean: f64, trials: u64| {
+            std::panic::catch_unwind(|| simulate_race(q, seconds, mean, trials, 42)).is_err()
+        };
+        assert!(refused(0.0, 0.0, 600.0, 1), "a zero-length attempt");
+        assert!(refused(0.5, 1.0, 600.0, 0), "no trials");
+        assert!(refused(1.5, 1.0, 600.0, 1));
+        assert!(refused(f64::NAN, 1.0, 600.0, 1));
+        assert!(refused(0.5, f64::INFINITY, 600.0, 1));
+        assert!(refused(0.5, 1.0, 0.0, 1));
+        assert!(refused(0.5, 1.0, f64::NAN, 1));
+        assert_eq!(simulate_race(0.0, 1.0, 600.0, 1_000, 42), 0.0);
+        assert!(std::panic::catch_unwind(|| race_share(0.5, 0.0, 600.0)).is_err());
     }
 
     /// More machines, or a slower rival network, help; overhead hurts.
