@@ -310,6 +310,30 @@ fn policy_coins_report_what_each_clause_needs() {
     // The preimage makes clause 2 ready at once.
     w.add_preimage(secret).unwrap();
     assert_eq!(w.policy_balance(&chain).spendable, 10 * COIN);
+    // Spent by a pending transaction, the same output is reserved instead,
+    // and the one-pass breakdown agrees with the separate ones, with and
+    // without the pending spend.
+    let pending = |op: &OutPoint| *op == out;
+    assert_eq!(
+        w.policy_balance_excluding(&chain, &pending),
+        PolicyBalance {
+            reserved: 10 * COIN,
+            ..Default::default()
+        }
+    );
+    for p in [
+        &|_: &OutPoint| false,
+        &pending as &dyn Fn(&OutPoint) -> bool,
+    ] {
+        assert_eq!(
+            w.wallet_balances(&chain, p),
+            (w.balances(&chain, p), w.policy_balance_excluding(&chain, p))
+        );
+    }
+    assert_eq!(
+        w.wallet_balances(&chain, &pending).0.confirmed,
+        w.balance(&chain)
+    );
     let tx = w.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
     // Without it, the timelock: ready once the next block is created + 3.

@@ -785,3 +785,129 @@ fn setmining_pauses_resumes_and_counts_blocks() {
     );
     assert_eq!(r.code("setmining", json!(["yes"])), codes::INVALID_PARAMS);
 }
+
+/// An empty block on `prev` (not necessarily the tip), paying `to`, timed
+/// just after its parent: for building a rival branch.
+fn rival_block(n: &Node, prev: Hash512, to: Address) -> Block {
+    let (height, time, target) = n.with_state(|s| {
+        let h = s.chain.height_of(&prev).unwrap() + 1;
+        let t = s.chain.header(&prev).unwrap().time + 1;
+        (h, t, s.chain.expected_target(&prev))
+    });
+    let cb = Transaction::coinbase(
+        height,
+        vec![TxOut {
+            value: Params::regtest().subsidy(height),
+            address: to,
+        }],
+    );
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: bqpcoin::block::merkle_root(&[cb.wtxid()]),
+            time,
+            target,
+            nonce: 0,
+        },
+        txs: vec![cb],
+    };
+    miner::mine(&mut b, &Params::regtest().pow, 1 << 20).unwrap();
+    b
+}
+
+/// A policy output being swept is reserved, not spendable, until the sweep
+/// confirms: in `getwalletinfo`'s policy balance and in `listpolicycoins`,
+/// whose clause readiness doesn't change. Confirmed, the output is gone.
+/// A reorg that drops the confirming block returns the sweep to the pool,
+/// and the output is reserved again. The ordinary balances throughout
+/// match `getbalance`.
+#[test]
+fn a_pending_sweep_reserves_its_policy_output() {
+    let n = node("rpc-policy-reserved");
+    let d = dir("policy-reserved");
+    let r = Rpc::start(&n, &d);
+    let addr = r.ok("createwallet", json!(["pass"]))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.ok("walletpassphrase", json!(["pass", 600]));
+    let key = r
+        .ok("newpolicykey", json!([]))
+        .as_str()
+        .unwrap()
+        .to_string();
+    let body = format!("policy(and(keys(1,{key})))");
+    let text = format!("{body}#{}", checksum(&body));
+    let policy = r.ok("importdescriptor", json!([text]));
+    mine(&n, &addr, 3);
+    r.ok("send", json!([policy, 5 * COIN, 2_000]));
+    mine(&n, &addr, 1);
+    let info = |r: &Rpc| r.ok("getwalletinfo", json!([]));
+    let check_scalar = |r: &Rpc| {
+        let i = info(r);
+        assert_eq!(i["balance"], r.ok("getbalance", json!([])));
+        assert_eq!(i["balance"], i["balances"]["confirmed"]);
+    };
+    let pb = info(&r)["policy_balance"].clone();
+    assert_eq!(pb["spendable"], json!(5 * COIN));
+    assert_eq!(pb["reserved"], json!(0));
+    check_scalar(&r);
+    let coins = r.ok("listpolicycoins", json!([]));
+    let coin = coins[0]["outpoint"].as_str().unwrap().to_string();
+    assert_eq!(coins[0]["reserved"], json!(false));
+    assert_eq!(coins[0]["spendable"], json!(true));
+    // Sweeping: reserved until it confirms.
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let sweep = r.ok("sweeppolicy", json!([coin, payee.to_string(), 3_000]));
+    let pending = |r: &Rpc| {
+        let pb = info(r)["policy_balance"].clone();
+        assert_eq!(pb["spendable"], json!(0));
+        assert_eq!(pb["reserved"], json!(5 * COIN));
+        let c = r.ok("listpolicycoins", json!([]));
+        assert_eq!(c.as_array().unwrap().len(), 1);
+        assert_eq!(c[0]["reserved"], json!(true));
+        assert_eq!(c[0]["spendable"], json!(false));
+        assert_eq!(
+            c[0]["clauses"][0]["ready"],
+            json!(true),
+            "the clause is still ready"
+        );
+    };
+    pending(&r);
+    assert_eq!(
+        r.code("sweeppolicy", json!([coin, payee.to_string(), 3_000])),
+        codes::WALLET,
+        "a second sweep is refused"
+    );
+    // Confirmed: the policy output is gone.
+    let fork = n.tip().1;
+    mine(&n, &addr, 1);
+    let pb = info(&r)["policy_balance"].clone();
+    assert_eq!(
+        (pb["spendable"].clone(), pb["reserved"].clone()),
+        (json!(0), json!(0))
+    );
+    assert!(
+        r.ok("listpolicycoins", json!([]))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    check_scalar(&r);
+    // A two-block rival branch from before the sweep's block: the node puts
+    // the sweep back in its pool, and the output is reserved again.
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"rival").address();
+    let b1 = rival_block(&n, fork, other);
+    n.submit_block(b1.clone()).unwrap();
+    let b2 = rival_block(&n, b1.hash(), other);
+    n.submit_block(b2.clone()).unwrap();
+    assert_eq!(n.tip().1, b2.hash(), "the rival branch won");
+    let pool = r.ok("getrawmempool", json!([]));
+    assert!(
+        pool.as_array().unwrap().contains(&sweep),
+        "the sweep is back in the pool"
+    );
+    pending(&r);
+    check_scalar(&r);
+}

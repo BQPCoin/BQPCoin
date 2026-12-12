@@ -258,13 +258,35 @@ impl PolicyCoin {
 /// Tracked policy outputs by what spending them needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyBalance {
-    /// The wallet could spend these alone in the next block.
+    /// The wallet could spend these alone in the next block, and no pending
+    /// transaction already spends them.
     pub spendable: Amount,
     /// The wallet holds a clause's keys and preimages, but its timelocks
     /// aren't reached yet.
     pub locked: Amount,
     /// Every clause needs another signer or an unknown preimage.
     pub needs_others: Amount,
+    /// Already spent by a pending transaction (a sweep or a co-signed
+    /// spend in the pool), whatever their clauses allow. The four add up to
+    /// the policy outputs' total.
+    pub reserved: Amount,
+}
+
+impl PolicyBalance {
+    /// Count `c` at (`height`, `median_time`), `pending` if a pooled
+    /// transaction spends it.
+    fn add(&mut self, c: &PolicyCoin, height: u32, median_time: u64, pending: bool) {
+        let v = c.output.value;
+        if pending {
+            self.reserved += v;
+        } else if c.clauses.iter().any(|s| s.ready(height, median_time)) {
+            self.spendable += v;
+        } else if c.clauses.iter().any(ClauseStatus::alone) {
+            self.locked += v;
+        } else {
+            self.needs_others += v;
+        }
+    }
 }
 
 /// What only an unlocked wallet holds.
@@ -628,74 +650,116 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let mut v: Vec<PolicyCoin> = chain
             .utxos_for(&addrs)
-            .map(|(op, u)| {
-                let policy = &self.descriptors[&u.output.address].policy;
-                let clauses = policy
-                    .clauses
-                    .iter()
-                    .map(|clause| {
-                        let mut st = ClauseStatus {
-                            signatures_missing: 0,
-                            preimages_missing: 0,
-                            min_height: if u.coinbase {
-                                u.height.saturating_add(maturity)
-                            } else {
-                                0
-                            },
-                            min_time: 0,
-                        };
-                        for c in &clause.0 {
-                            match c {
-                                Condition::Keys { k, keys } => {
-                                    let held = keys
-                                        .iter()
-                                        .filter(|pk| self.by_key.contains_key(pk))
-                                        .count();
-                                    st.signatures_missing += (*k as usize).saturating_sub(held);
-                                }
-                                Condition::AfterHeight(h) => st.min_height = st.min_height.max(*h),
-                                Condition::AfterTime(t) => st.min_time = st.min_time.max(*t),
-                                Condition::OlderBlocks(n) => {
-                                    st.min_height = st.min_height.max(u.height.saturating_add(*n))
-                                }
-                                Condition::HashLock(h) => {
-                                    if !self.preimage_hashes.contains(h) {
-                                        st.preimages_missing += 1;
-                                    }
-                                }
-                            }
-                        }
-                        st
-                    })
-                    .collect();
-                PolicyCoin {
-                    outpoint: *op,
-                    output: u.output.clone(),
-                    height: u.height,
-                    clauses,
-                }
-            })
+            .map(|(op, u)| self.policy_coin(op, u, maturity))
             .collect();
         v.sort_by_key(|c| c.outpoint);
         v
     }
 
+    /// The status of one tracked policy output.
+    fn policy_coin(&self, op: &OutPoint, u: &crate::chain::UtxoEntry, maturity: u32) -> PolicyCoin {
+        let policy = &self.descriptors[&u.output.address].policy;
+        let clauses = policy
+            .clauses
+            .iter()
+            .map(|clause| {
+                let mut st = ClauseStatus {
+                    signatures_missing: 0,
+                    preimages_missing: 0,
+                    min_height: if u.coinbase {
+                        u.height.saturating_add(maturity)
+                    } else {
+                        0
+                    },
+                    min_time: 0,
+                };
+                for c in &clause.0 {
+                    match c {
+                        Condition::Keys { k, keys } => {
+                            let held = keys
+                                .iter()
+                                .filter(|pk| self.by_key.contains_key(pk))
+                                .count();
+                            st.signatures_missing += (*k as usize).saturating_sub(held);
+                        }
+                        Condition::AfterHeight(h) => st.min_height = st.min_height.max(*h),
+                        Condition::AfterTime(t) => st.min_time = st.min_time.max(*t),
+                        Condition::OlderBlocks(n) => {
+                            st.min_height = st.min_height.max(u.height.saturating_add(*n))
+                        }
+                        Condition::HashLock(h) => {
+                            if !self.preimage_hashes.contains(h) {
+                                st.preimages_missing += 1;
+                            }
+                        }
+                    }
+                }
+                st
+            })
+            .collect();
+        PolicyCoin {
+            outpoint: *op,
+            output: u.output.clone(),
+            height: u.height,
+            clauses,
+        }
+    }
+
     /// Tracked policy outputs by what spending them needs, at the next
     /// block.
+    /// Nothing counts as reserved here: see
+    /// [`Self::policy_balance_excluding`].
     pub fn policy_balance(&self, chain: &Chain) -> PolicyBalance {
-        let (h, t) = Self::next_block(chain);
+        self.policy_balance_excluding(chain, &|_| false)
+    }
+
+    /// [`Self::policy_balance`], counting as `reserved` the outputs
+    /// `pending` says a pooled transaction already spends.
+    pub fn policy_balance_excluding(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+    ) -> PolicyBalance {
         let mut b = PolicyBalance::default();
+        if self.descriptors.is_empty() {
+            return b;
+        }
+        let (h, t) = Self::next_block(chain);
         for c in self.policy_coins(chain) {
-            let v = c.output.value;
-            if c.clauses.iter().any(|s| s.ready(h, t)) {
-                b.spendable += v;
-            } else if c.clauses.iter().any(ClauseStatus::alone) {
-                b.locked += v;
-            } else {
-                b.needs_others += v;
-            }
+            b.add(&c, h, t, pending(&c.outpoint));
         }
         b
+    }
+
+    /// [`Self::balances`] and [`Self::policy_balance_excluding`] together,
+    /// from one pass over the UTXO set (the work `getwalletinfo` needs).
+    pub fn wallet_balances(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+    ) -> (Balances, PolicyBalance) {
+        let mut addrs = self.addresses();
+        addrs.extend(self.descriptors.keys().copied());
+        let next = chain.height() + 1;
+        let maturity = chain.params().coinbase_maturity;
+        let (h, t) = Self::next_block(chain);
+        let (mut b, mut pb) = (Balances::default(), PolicyBalance::default());
+        for (op, u) in chain.utxos_for(&addrs) {
+            if self.descriptors.contains_key(&u.output.address) {
+                pb.add(&self.policy_coin(op, u, maturity), h, t, pending(op));
+                continue;
+            }
+            let v = u.output.value;
+            b.confirmed += v;
+            if u.coinbase && next - u.height < maturity {
+                b.immature += v;
+            } else if pending(op) {
+                b.reserved += v;
+            } else {
+                b.spendable += v;
+            }
+        }
+        (b, pb)
     }
 
     /// Start spending tracked policy outputs, each `(outpoint, clause

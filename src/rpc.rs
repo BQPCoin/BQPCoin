@@ -949,13 +949,11 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getwalletinfo" => {
             let w = wallet();
             let wallet = w.get()?;
-            let (balance, pb, b) = node.with_state(|s| {
-                (
-                    wallet.balance(&s.chain),
-                    wallet.policy_balance(&s.chain),
-                    wallet.balances(&s.chain, &|op| s.mempool.spends(op)),
-                )
-            });
+            // One pass over the UTXO set for both breakdowns; the scalar
+            // balance is their confirmed total.
+            let (b, pb) =
+                node.with_state(|s| wallet.wallet_balances(&s.chain, &|op| s.mempool.spends(op)));
+            let balance = b.confirmed;
             Ok(json!({
                 "locked": wallet.is_locked(),
                 "unlocked_for_secs": w.relock_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
@@ -973,6 +971,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "spendable": pb.spendable,
                     "locked": pb.locked,
                     "needs_others": pb.needs_others,
+                    "reserved": pb.reserved,
                 },
                 "addresses": wallet.addresses().len(),
                 "descriptors": wallet.descriptors().len(),
@@ -1076,16 +1075,31 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "listpolicycoins" => {
             let w = wallet();
             let wallet = w.get()?;
-            let (coins, (h, t)) =
-                node.with_state(|s| (wallet.policy_coins(&s.chain), Wallet::next_block(&s.chain)));
+            // Each coin with whether a pooled transaction already spends it
+            // (`reserved`), and whether the wallet could spend it alone in
+            // the next block (`spendable`: a clause ready, not reserved).
+            // A clause's own `ready` doesn't depend on reservation.
+            let (coins, (h, t)) = node.with_state(|s| {
+                let coins: Vec<_> = wallet
+                    .policy_coins(&s.chain)
+                    .into_iter()
+                    .map(|c| {
+                        let reserved = s.mempool.spends(&c.outpoint);
+                        (c, reserved)
+                    })
+                    .collect();
+                (coins, Wallet::next_block(&s.chain))
+            });
             Ok(json!(
                 coins
                     .iter()
-                    .map(|c| json!({
+                    .map(|(c, reserved)| json!({
                         "outpoint": outpoint_str(&c.outpoint),
                         "address": c.output.address.to_string(),
                         "value": c.output.value,
                         "height": c.height,
+                        "reserved": reserved,
+                        "spendable": !reserved && c.clauses.iter().any(|s| s.ready(h, t)),
                         "clauses": c.clauses.iter().map(|s| json!({
                             "signatures_missing": s.signatures_missing,
                             "preimages_missing": s.preimages_missing,
