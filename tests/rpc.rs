@@ -319,6 +319,20 @@ fn three_wallets_co_sign_a_policy_spend() {
     let txid = Hash512::from_hex(done["txid"].as_str().unwrap()).unwrap();
     assert!(nodes[1].with_state(|s| s.mempool.contains(&txid)));
     assert!(nodes[0].wait_until(Duration::from_secs(30), |s| s.mempool.contains(&txid)));
+    // Pending on the node that submitted it (Bob's) and on one it was
+    // relayed to (Alice's): the 5 BQP no clause lets either spend alone
+    // moves from needs_others to reserved.
+    for r in [&rpcs[1], &rpcs[0]] {
+        let pb = r.ok("getwalletinfo", json!([]))["policy_balance"].clone();
+        assert_eq!(pb["reserved"], json!(5 * COIN));
+        for k in ["spendable", "locked", "needs_others"] {
+            assert_eq!(pb[k], json!(0), "{k}");
+        }
+        let c = r.ok("listpolicycoins", json!([]));
+        assert_eq!(c[0]["reserved"], json!(true));
+        assert_eq!(c[0]["spendable"], json!(false));
+        assert_eq!(c[0]["clauses"][0]["ready"], json!(false));
+    }
     mine(&nodes[0], &alice_addr, 1);
     assert!(
         rpcs[0]

@@ -200,6 +200,22 @@ pub struct Balances {
     pub reserved: Amount,
 }
 
+impl Balances {
+    /// Count one ordinary output for a block at height `next`, `pending` if a
+    /// pooled transaction spends it.
+    fn add(&mut self, u: &crate::chain::UtxoEntry, next: u32, maturity: u32, pending: bool) {
+        let v = u.output.value;
+        self.confirmed += v;
+        if u.coinbase && next - u.height < maturity {
+            self.immature += v;
+        } else if pending {
+            self.reserved += v;
+        } else {
+            self.spendable += v;
+        }
+    }
+}
+
 /// What one clause of a policy output still needs from outside the wallet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClauseStatus {
@@ -738,6 +754,9 @@ impl Wallet {
         chain: &Chain,
         pending: &dyn Fn(&OutPoint) -> bool,
     ) -> (Balances, PolicyBalance) {
+        if self.descriptors.is_empty() {
+            return (self.balances(chain, pending), PolicyBalance::default());
+        }
         let mut addrs = self.addresses();
         addrs.extend(self.descriptors.keys().copied());
         let next = chain.height() + 1;
@@ -749,15 +768,7 @@ impl Wallet {
                 pb.add(&self.policy_coin(op, u, maturity), h, t, pending(op));
                 continue;
             }
-            let v = u.output.value;
-            b.confirmed += v;
-            if u.coinbase && next - u.height < maturity {
-                b.immature += v;
-            } else if pending(op) {
-                b.reserved += v;
-            } else {
-                b.spendable += v;
-            }
+            b.add(u, next, maturity, pending(op));
         }
         (b, pb)
     }
@@ -1321,15 +1332,7 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let mut b = Balances::default();
         for (op, u) in chain.utxos_for(&addrs) {
-            let v = u.output.value;
-            b.confirmed += v;
-            if u.coinbase && next - u.height < maturity {
-                b.immature += v;
-            } else if pending(op) {
-                b.reserved += v;
-            } else {
-                b.spendable += v;
-            }
+            b.add(u, next, maturity, pending(op));
         }
         b
     }
