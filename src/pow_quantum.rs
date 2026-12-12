@@ -397,7 +397,27 @@ pub fn best_race(
     mean_interval: f64,
     machines: u32,
 ) -> RaceStrategy {
-    assert!(iteration_seconds > 0.0 && overhead_seconds >= 0.0 && machines >= 1);
+    assert!(
+        iteration_seconds.is_finite()
+            && iteration_seconds > 0.0
+            && overhead_seconds.is_finite()
+            && overhead_seconds >= 0.0
+            && (0.0..=1.0).contains(&p)
+            && machines >= 1,
+        "best_race: finite, positive times, p in [0, 1], at least one machine"
+    );
+    if p == 0.0 {
+        // No attempt can succeed, so every count ties at zero: one iteration.
+        // (The search below would never stop: its bound stays finite while
+        // every share's log is −∞.)
+        return RaceStrategy {
+            iterations: 1,
+            attempt_seconds: iteration_seconds + overhead_seconds,
+            success: 0.0,
+            share: 0.0,
+            log_share: f64::NEG_INFINITY,
+        };
+    }
     let mut best: Option<RaceStrategy> = None;
     let mut i = 1u64;
     loop {
@@ -430,13 +450,19 @@ pub fn classical_race_share(eval_seconds: f64, p: f64, mean_interval: f64, cores
 }
 
 /// Simulate `trials` block races (independently of [`race_share`]'s
-/// algebra): draw the competing block's arrival, then attempt after
-/// attempt until one succeeds or the arrival comes first. Seeded, so a run
-/// is reproducible. Returns the fraction won.
+/// algebra): draw the competing block's arrival, and the attempt that
+/// first succeeds (geometric, `k ≥ 1`); the race is won if that attempt
+/// ends, at `k · seconds`, before the arrival. Drawing the attempt rather
+/// than stepping through them keeps each race one draw long however short
+/// an attempt or small its chance. Seeded, so a run is reproducible.
+/// Returns the fraction won.
 pub fn simulate_race(q: f64, seconds: f64, mean_interval: f64, trials: u64, seed: u64) -> f64 {
     // A zero-length attempt would loop forever; zero trials has no fraction.
     check_race(q, seconds, mean_interval);
     assert!(trials > 0, "simulate_race: at least one trial");
+    if q == 0.0 {
+        return 0.0; // no attempt ever succeeds
+    }
     let mut state = seed;
     // splitmix64: small, and good enough to check a probability.
     let mut next = || {
@@ -449,13 +475,17 @@ pub fn simulate_race(q: f64, seconds: f64, mean_interval: f64, trials: u64, seed
     let mut wins = 0u64;
     for _ in 0..trials {
         // An exponential arrival: −mean · ln(U), U in (0, 1].
-        let mut left = -mean_interval * (1.0 - next()).ln();
-        while left >= seconds {
-            if next() < q {
-                wins += 1;
-                break;
-            }
-            left -= seconds;
+        let arrival = -mean_interval * (1.0 - next()).ln();
+        // The first successful attempt: P(k) = (1 − q)^(k−1)·q, drawn as
+        // 1 + ⌊ln U / ln(1 − q)⌋ (k = 1 when q = 1).
+        let u = 1.0 - next();
+        let k = if q == 1.0 {
+            1.0
+        } else {
+            1.0 + (u.ln() / (-q).ln_1p()).floor()
+        };
+        if k * seconds <= arrival {
+            wins += 1;
         }
     }
     wins as f64 / trials as f64
@@ -610,6 +640,39 @@ mod tests {
         assert!(refused(0.5, 1.0, f64::NAN, 1));
         assert_eq!(simulate_race(0.0, 1.0, 600.0, 1_000, 42), 0.0);
         assert!(std::panic::catch_unwind(|| race_share(0.5, 0.0, 600.0)).is_err());
+    }
+
+    /// With no chance of success (`p = 0`) every iteration count ties at
+    /// zero: one iteration, at once, rather than a search that never ends.
+    #[test]
+    fn a_zero_marked_fraction_ends_the_search_at_once() {
+        let b = best_race(1.0, 0.0, 0.0, 600.0, 1);
+        assert_eq!(b.iterations, 1);
+        assert_eq!((b.success, b.share), (0.0, 0.0));
+        assert_eq!(b.log_share, f64::NEG_INFINITY);
+        assert_eq!(b.attempt_seconds, 1.0);
+        assert!(std::panic::catch_unwind(|| best_race(1.0, 0.0, 1.5, 600.0, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| best_race(f64::NAN, 0.0, 0.5, 600.0, 1)).is_err());
+    }
+
+    /// Attempts too short to move a floating-point deadline (1e-15 s against
+    /// an arrival near 800 s) still end every race: at zero success it is
+    /// exactly zero, and with a tiny chance the simulation matches the
+    /// closed form.
+    #[test]
+    fn very_short_attempts_still_end_every_race() {
+        assert_eq!(simulate_race(0.0, 1e-15, 600.0, 1, 42), 0.0);
+        assert_eq!(simulate_race(0.0, 1.0, 600.0, 1_000, 42), 0.0);
+        let (q, t) = (1e-9, 1e-6);
+        let want = race_share(q, t, 600.0);
+        let got = simulate_race(q, t, 600.0, 200_000, 7);
+        let se = (want * (1.0 - want) / 200_000.0).sqrt();
+        assert!((got - want).abs() < 4.0 * se, "{got} vs {want}");
+        // q = 1: won exactly when the arrival comes after one attempt.
+        let got = simulate_race(1.0, 600.0, 600.0, 200_000, 3);
+        let want = (-1.0f64).exp();
+        let se = (want * (1.0 - want) / 200_000.0).sqrt();
+        assert!((got - want).abs() < 4.0 * se, "{got} vs {want}");
     }
 
     /// More machines, or a slower rival network, help; overhead hurts.
