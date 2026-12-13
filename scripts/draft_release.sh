@@ -12,6 +12,10 @@
 set -euo pipefail
 
 tag=$1
+if [ ! -s "$2" ]; then
+    echo "draft_release: no complete attach list at $2 (assembly failed?); not drafting" >&2
+    exit 1
+fi
 mapfile -t files < "$2"
 notes=""
 for f in "${files[@]}"; do
@@ -35,7 +39,13 @@ if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); the
         exit 1
     fi
     wanted=$(for f in "${files[@]}"; do basename "$f"; done)
-    mapfile -t existing < <(gh release view "$tag" --json assets --jq '.assets[].name')
+    # A failed listing must stop the refresh: otherwise old files would stay
+    # next to the new ones. (A successful empty listing is fine.)
+    if ! assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+        echo "draft_release: could not list the draft's assets; not refreshing" >&2
+        exit 1
+    fi
+    mapfile -t existing <<< "$assets"
     for asset in "${existing[@]}"; do
         if [ -n "$asset" ] && managed "$asset" && ! grep -qxF -- "$asset" <<< "$wanted"; then
             gh release delete-asset "$tag" "$asset" --yes

@@ -40,16 +40,21 @@ automatically:
 * CI's jobs `test`, `msrv`, `parallel`, `arm64` and `reproducible` each
   ran on the commit and succeeded, and so did every other check run
   except the release job itself (anything unfinished counts as not
-  green). Every page of check runs is fetched; malformed results, or fewer
-  runs than the response's total, are never certified.
+  green). Every page of check runs is fetched, each run counted once by
+  its ID; a fetch whose pages overlap or whose total changes (CI starting
+  jobs meanwhile) is retried. Malformed results, or fewer distinct runs
+  than the response's total, are never certified.
 
-It also lists the gates below. A missing or malformed file never stops
-the report: if an automatic check fails, the draft still gets the report
+It also lists the gates below. If the release itself can't be assembled
+(listing its files, computing `SHA256SUMS` or writing the attach list
+fails), no attach list is written, so nothing is drafted, and the report
+says why. A missing or malformed file never stops the report: if an automatic check fails, the draft still gets the report
 and the workflow fails. Re-running the release job (after CI finishes, or
 after fixing an artifact) refreshes the draft (`scripts/draft_release.sh`):
 it uploads the new set and deletes the release's own files (`bqpcoin-*`,
 `SHA256SUMS`, `QUALIFICATION.md`) that the new set lacks, so a draft never
-mixes two builds; files attached by hand stay. A published release is
+mixes two builds; files attached by hand stay. If the draft's files can't
+be listed, it stops without changing anything. A published release is
 never touched. Nothing in CI publishes a release.
 
 The ordinary CI also runs the reproducible build with the release

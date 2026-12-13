@@ -213,8 +213,12 @@ def ci_problem(checks):
     if not isinstance(runs, list):
         return "CI results are malformed (check_runs is not a list)"
     total = checks.get("total_count")
-    if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total > len(runs)):
-        return f"CI results incomplete: {len(runs)} check runs received of {total!r}"
+    # Distinct check runs: a run repeated across pages counts once (runs
+    # without an ID can't be told apart, so each counts).
+    ids = [c.get("id") for c in runs if isinstance(c, dict) and c.get("id") is not None]
+    distinct = len(set(ids)) + sum(1 for c in runs if not (isinstance(c, dict) and c.get("id") is not None))
+    if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total > distinct):
+        return f"CI results incomplete: {distinct} distinct check runs received of {total!r}"
     return None
 
 
@@ -228,10 +232,11 @@ def _runs(checks, commit, ignore=()):
     ]
 
 
-def fetch_checks(repo, sha, gh="gh", max_pages=50):
-    """Every page of the check runs on SHA, combined; None if a page can't
-    be fetched or read."""
-    runs, total = [], None
+def _fetch_once(repo, sha, gh, max_pages):
+    """One pass over the pages: the combined response, "retry" if the pages
+    overlapped (a run on two pages) or the total changed between them, or
+    None if a page can't be fetched or read."""
+    runs, seen, total = [], set(), None
     for page in range(1, max_pages + 1):
         r = subprocess.run(
             [gh, "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}"],
@@ -244,15 +249,33 @@ def fetch_checks(repo, sha, gh="gh", max_pages=50):
             data = json.loads(r.stdout)
         except ValueError:
             return None
-        if ci_problem({"check_runs": data.get("check_runs") if isinstance(data, dict) else None}):
+        batch = data.get("check_runs") if isinstance(data, dict) else None
+        if not isinstance(batch, list) or not all(isinstance(c, dict) and c.get("id") is not None for c in batch):
             return None
-        batch = data["check_runs"]
-        if isinstance(data.get("total_count"), int):
-            total = data["total_count"]
+        count = data.get("total_count")
+        if isinstance(count, int) and not isinstance(count, bool):
+            if total is not None and count != total:
+                return "retry"
+            total = count
+        for c in batch:
+            if c["id"] in seen:
+                return "retry"
+            seen.add(c["id"])
         runs += batch
         if not batch or (total is not None and len(runs) >= total):
             break
     return {"total_count": total if total is not None else len(runs), "check_runs": runs}
+
+
+def fetch_checks(repo, sha, gh="gh", max_pages=50, attempts=3):
+    """Every page of the check runs on SHA, combined, each run once; None if
+    a page can't be fetched or read, or the pages kept shifting (CI was
+    starting or finishing jobs mid-fetch) for ATTEMPTS passes."""
+    for _ in range(attempts):
+        got = _fetch_once(repo, sha, gh, max_pages)
+        if got != "retry":
+            return got
+    return None
 
 
 def ci_settled(checks, commit, required=REQUIRED_CI):
@@ -440,8 +463,16 @@ def selftest():
             )
         return dist
 
+    ids = iter(range(1, 1_000_000))
+
     def run(name, conclusion="success", status="completed", sha=commit):
-        return {"name": name, "head_sha": sha, "status": status, "conclusion": conclusion if status == "completed" else None}
+        return {
+            "id": next(ids),
+            "name": name,
+            "head_sha": sha,
+            "status": status,
+            "conclusion": conclusion if status == "completed" else None,
+        }
 
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
     params = "bqpcoin-main\n  default seeds:     0\nbqpcoin-testnet-1\n  default seeds:     2\n"
@@ -565,6 +596,30 @@ def selftest():
         gh = stub(f'page=$(sed -n "s/.*page=\\([0-9]*\\)$/\\1/p" <<< "$2")\ncat "{pages}/$page.json"\n')
         got = fetch_checks("o/r", commit, gh=gh)
         assert got is not None and len(got["check_runs"]) == 101, got and len(got["check_runs"])
+        # Overlapping pages: page 2 repeats run 100 (CI added a run between
+        # requests). Fetching retries, and gives up if it keeps happening;
+        # combined data like that counts 100 distinct runs, not 101.
+        repeat = os.path.join(t, "repeat.json")
+        json.dump({"total_count": len(many), "check_runs": [many[99]]}, open(repeat, "w"))
+        gh = stub(f'page=$(sed -n "s/.*page=\\([0-9]*\\)$/\\1/p" <<< "$2")\n'
+                  f'if [ "$page" = 2 ]; then cat "{repeat}"; else cat "{pages}/$page.json"; fi\n')
+        assert fetch_checks("o/r", commit, gh=gh) is None
+        overlapping = {"total_count": len(many), "check_runs": many[:100] + [many[99]]}
+        md, fails = build_report(good, overlapping, params, ignore=("release",))
+        assert any("incomplete: 100 distinct" in f for f in fails), fails
+        assert not ci_settled(overlapping, commit)
+        # Overlap on the first pass only: the retry sees every run once.
+        mark = os.path.join(t, "overlapped-once")
+        gh = stub(f'page=$(sed -n "s/.*page=\\([0-9]*\\)$/\\1/p" <<< "$2")\n'
+                  f'if [ "$page" = 2 ] && [ ! -e "{mark}" ]; then touch "{mark}"; cat "{repeat}"; else cat "{pages}/$page.json"; fi\n')
+        got = fetch_checks("o/r", commit, gh=gh)
+        assert got is not None and len({c["id"] for c in got["check_runs"]}) == 101, got
+        # The total changing between pages is retried the same way.
+        moved = os.path.join(t, "moved.json")
+        json.dump({"total_count": len(many) + 1, "check_runs": many[100:]}, open(moved, "w"))
+        gh = stub(f'page=$(sed -n "s/.*page=\\([0-9]*\\)$/\\1/p" <<< "$2")\n'
+                  f'if [ "$page" = 2 ]; then cat "{moved}"; else cat "{pages}/$page.json"; fi\n')
+        assert fetch_checks("o/r", commit, gh=gh) is None
         md, fails = build_report(good, got, params, ignore=("release",))
         assert any("'extra'" in f for f in fails), fails
         # Only the first page: incomplete, so not certified.
@@ -593,13 +648,18 @@ def selftest():
         # and the attach list holds only the tag's files.
         script = os.path.join(here, "assemble_release.sh")
 
-        def assemble(d, checks):
+        def assemble(d, checks, env=None, listing=None):
             checks_file = os.path.join(t, "checks.json")
             with open(checks_file, "w") as f:
                 f.write(checks if isinstance(checks, str) else json.dumps(checks))
-            listing = os.path.join(t, "attach.txt")
-            r = subprocess.run(["bash", script, d, checks_file, "v0.1.0", commit, listing], capture_output=True, text=True)
-            return r, read_text(os.path.join(d, "QUALIFICATION.md")) or "", read_text(listing) or ""
+            listing = listing or os.path.join(t, "attach.txt")
+            r = subprocess.run(
+                ["bash", script, d, checks_file, "v0.1.0", commit, listing],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, **(env or {})),
+            )
+            return r, read_text(os.path.join(d, "QUALIFICATION.md")) or "", read_text(listing)
 
         for label, change, checks, ok in [
             ("good", lambda d: None, green, True),
@@ -617,12 +677,43 @@ def selftest():
             assert (r.returncode == 0) == ok, (label, r.returncode, r.stderr, report)
             assert ("## Automatic checks that failed" in report) == (not ok), (label, report)
             sums = read_text(os.path.join(d, "SHA256SUMS")) or ""
-            attached = [os.path.basename(x) for x in listing.split()]
+            attached = [os.path.basename(x) for x in (listing or "").split()]
             assert attached[-2:] == ["SHA256SUMS", "QUALIFICATION.md"], (label, attached)
             assert "bqpcoin-old-linux" not in sums and "bqpcoin-old-linux" not in attached, label
             if ok:
                 assert hashlib.sha256(b"binary for aarch64").hexdigest() + "  " + arm in sums, sums
                 assert len(attached) == 8, attached
+
+        # A producer failing (listing the files, SHA256SUMS, writing the
+        # list): no attach list at all, so nothing can be drafted; the report
+        # says why; exit 2. Checks are green and the files valid otherwise.
+        failing_files = os.path.join(t, "failing_files.py")
+        with open(failing_files, "w") as f:
+            f.write(
+                "import runpy, sys\n"
+                "if sys.argv[1] == 'files':\n"
+                "    sys.exit(1)\n"
+                f"sys.argv[0] = {os.path.abspath(__file__)!r}\n"
+                f"runpy.run_path({os.path.abspath(__file__)!r}, run_name='__main__')\n"
+            )
+        bad_tools = os.path.join(t, "badtools")
+        os.makedirs(bad_tools)
+        with open(os.path.join(bad_tools, "sha256sum"), "w") as f:
+            f.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(os.path.join(bad_tools, "sha256sum"), 0o755)
+        for label, env, listing, why in [
+            ("listing fails", {"QUALIFICATION_REPORT": failing_files}, None, "listing the release files failed"),
+            ("sha256sum fails", {"PATH": bad_tools + os.pathsep + os.environ["PATH"]}, None, "computing SHA256SUMS failed"),
+            ("list unwritable", {}, os.path.join(t, "no-such-dir", "attach.txt"), "writing the attach list failed"),
+        ]:
+            d = mutated("producer_" + re.sub(r"\W+", "_", label), lambda d: None)
+            stale = listing or os.path.join(t, "attach.txt")
+            if not listing:
+                write(stale, b"dist/stale\n")
+            r, report, got_list = assemble(d, green, env=env, listing=listing)
+            assert r.returncode == 2, (label, r.returncode, r.stderr)
+            assert got_list is None, (label, got_list)
+            assert "## The release could not be assembled" in report and why in report, (label, report)
 
         # scripts/draft_release.sh against a stub gh: create, refresh a full
         # draft with a partial set (the old ARM64 files go, a hand-attached
@@ -632,8 +723,9 @@ def selftest():
         stub(
             'echo "$*" >> "$GHLOG"\n'
             'if [ "$1 $2 $5" = "release view isDraft" ]; then\n'
-            '  case "$STATE" in none) exit 1 ;; draft) echo true ;; published) echo false ;; esac\n'
+            '  case "$STATE" in none) exit 1 ;; draft | draft-unlisted) echo true ;; published) echo false ;; esac\n'
             'elif [ "$1 $2 $5" = "release view assets" ]; then\n'
+            '  [ "$STATE" = draft-unlisted ] && exit 1\n'
             '  printf "%s\\n" $ASSETS\n'
             'fi\n'
         )
@@ -642,11 +734,13 @@ def selftest():
         with open(partial, "w") as f:
             f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n) + "\n")
 
-        def draft_run(state, assets=()):
+        def draft_run(state, assets=(), listing=partial):
             open(log, "w").close()
             env = dict(os.environ, PATH=stub_dir + os.pathsep + os.environ["PATH"], GHLOG=log, STATE=state, ASSETS=" ".join(assets))
-            r = subprocess.run(["bash", draft, "v0.1.0-rc.1", partial], capture_output=True, text=True, env=env)
+            r = subprocess.run(["bash", draft, "v0.1.0-rc.1", listing], capture_output=True, text=True, env=env)
             return r, open(log).read().splitlines()
+
+        writes = ("upload", "edit", "create", "delete-asset")
 
         r, calls = draft_run("none")
         assert r.returncode == 0 and any(c.startswith("release create v0.1.0-rc.1 --draft --verify-tag --prerelease") for c in calls), calls
@@ -657,7 +751,13 @@ def selftest():
         assert any(c.startswith("release upload v0.1.0-rc.1 --clobber") for c in calls), calls
         assert any(c.startswith("release edit v0.1.0-rc.1 --notes-file dist/QUALIFICATION.md") for c in calls), calls
         r, calls = draft_run("published", full)
-        assert r.returncode != 0 and not any(c.split()[1] in ("upload", "edit", "create", "delete-asset") for c in calls), calls
+        assert r.returncode != 0 and not any(c.split()[1] in writes for c in calls), calls
+        # The draft's assets can't be listed: stop, changing nothing.
+        r, calls = draft_run("draft-unlisted", full)
+        assert r.returncode != 0 and not any(c.split()[1] in writes for c in calls), calls
+        # No attach list (assembly failed): nothing drafted, gh not called.
+        r, calls = draft_run("none", listing=os.path.join(t, "absent.txt"))
+        assert r.returncode != 0 and calls == [], calls
     assert check_tag("v0.1.0", "0.1.0") is None
     for bad in ("0.1.0", "v0.1.0-rc.1", "v0.1", "v0.1.0 "):
         assert check_tag(bad, "0.1.0"), bad

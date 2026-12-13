@@ -15,6 +15,9 @@
 #
 # Missing or malformed files never stop it before the report is written:
 # they are the report's failures. Exits 1 if any automatic check failed.
+# If the release itself can't be assembled (listing the files, computing
+# SHA256SUMS or writing LIST fails), LIST is not written at all, so nothing
+# can be drafted from it, the report says why, and it exits 2.
 set -uo pipefail
 
 dist=$1
@@ -25,18 +28,30 @@ list=$5
 repo=${6:-davidmdrpi/BQPCoin}
 version=${tag#v}
 here=$(cd "$(dirname "$0")" && pwd)
-report="$here/qualification_report.py"
+report=${QUALIFICATION_REPORT:-$here/qualification_report.py}
 mkdir -p "$dist"
+rm -f -- "$list"
+broken=()
 
-mapfile -t files < <(python3 "$report" files "$dist" "$version")
-(
-    cd "$dist" || exit 0
+# The files to attach, and SHA256SUMS over the two binaries. Each producer's
+# own status is checked: an empty listing must never pass for "nothing to
+# attach".
+if ! listing=$(python3 "$report" files "$dist" "$version"); then
+    broken+=("listing the release files failed")
+    listing=""
+fi
+if ! sums=$(
+    cd "$dist" || exit 1
     for name in "bqpcoin-$version-x86_64-linux" "bqpcoin-$version-aarch64-linux"; do
         if [ -f "$name" ]; then
-            sha256sum "$name"
+            sha256sum "$name" || exit 1
         fi
     done
-) > "$dist/SHA256SUMS"
+); then
+    broken+=("computing SHA256SUMS failed")
+    sums=""
+fi
+printf '%s\n' "$sums" | grep -v '^$' > "$dist/SHA256SUMS" || true
 
 params=$(mktemp)
 trap 'rm -f -- "$params"' EXIT
@@ -51,5 +66,25 @@ python3 "$report" report "$dist" --checks "$checks" "${params_args[@]}" \
     --repo "$repo" --ignore release --expect-version "$version" --expect-commit "$commit" \
     > "$dist/QUALIFICATION.md" || status=$?
 
-printf '%s\n' "${files[@]}" "$dist/SHA256SUMS" "$dist/QUALIFICATION.md" | grep -v '^$' > "$list"
+# The attach list, written whole or not at all.
+if [ "${#broken[@]}" -eq 0 ]; then
+    if ! { printf '%s\n' "$listing" "$dist/SHA256SUMS" "$dist/QUALIFICATION.md" | grep -v '^$' > "$list.tmp" &&
+        mv -f -- "$list.tmp" "$list"; }; then
+        broken+=("writing the attach list failed")
+        rm -f -- "$list.tmp" "$list"
+    fi
+fi
+if [ "${#broken[@]}" -gt 0 ]; then
+    {
+        echo
+        echo "## The release could not be assembled"
+        echo
+        echo "Nothing was drafted from this run:"
+        echo
+        for b in "${broken[@]}"; do
+            echo "- $b"
+        done
+    } >> "$dist/QUALIFICATION.md"
+    exit 2
+fi
 exit "$status"
