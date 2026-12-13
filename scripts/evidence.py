@@ -211,7 +211,12 @@ def retarget_table(rows):
 
 def retarget(a):
     ev = json.load(open(a.evidence))
-    problems, rows = verify_retargets(ev['info']['network'], ev['headers'], ev.get('txout'))
+    # The recorded tip is what proves the headers complete: without it a
+    # truncated capture would look like one with no retarget yet.
+    if not ev.get('txout'):
+        print('FAIL no recorded tip (txout) in the evidence: header coverage unverified')
+        sys.exit(1)
+    problems, rows = verify_retargets(ev['info']['network'], ev['headers'], ev['txout'])
     print('\n'.join(retarget_table(rows)) if rows else 'no retarget yet')
     for p in problems:
         print('FAIL ' + p)
@@ -231,6 +236,17 @@ def report(a):
         open(a.out, 'w').write(text)
     print(text)
     sys.exit(1 if fails else 0)
+
+
+BALANCE_FIELDS = ('confirmed', 'spendable', 'immature', 'reserved')
+
+
+def wallet_recorded(w):
+    """Whether `w` is a recorded wallet: `balance` and the four balance
+    fields, as integers (zero allowed)."""
+    return (isinstance(w, dict) and isinstance(w.get('balance'), int)
+            and isinstance(w.get('balances'), dict)
+            and all(isinstance(w['balances'].get(k), int) for k in BALANCE_FIELDS))
 
 
 def build_report(evs, tips, expect):
@@ -283,12 +299,14 @@ def build_report(evs, tips, expect):
     lines.append('\n## Wallets\n')
     for e in evs:
         if e['info'].get('wallet') is not None:
-            check(e['wallet'] is not None, f'{e["name"]}: its loaded wallet\'s balances were recorded')
+            check(wallet_recorded(e['wallet']), f'{e["name"]}: its loaded wallet\'s balances were recorded')
+        elif e['wallet'] is not None:
+            check(False, f'{e["name"]}: wallet balances recorded, but getinfo shows no wallet')
     lines.append('| Node | Confirmed | Spendable | Immature | Reserved | Policy (spendable/locked/needs others/reserved) |')
     lines.append('|---|---:|---:|---:|---:|---|')
     for e in evs:
         w = e['wallet']
-        if not w:
+        if not wallet_recorded(w):
             lines.append(f'| {e["name"]} | (no wallet) | | | | |')
             continue
         b, pb = w['balances'], w.get('policy_balance', {})
@@ -297,14 +315,14 @@ def build_report(evs, tips, expect):
                      f'{pb.get("needs_others", 0)}/{pb.get("reserved", 0)} |')
     for e in evs:
         w = e['wallet']
-        if w:
+        if wallet_recorded(w):
             b = w['balances']
             check(b['confirmed'] == b['spendable'] + b['immature'] + b['reserved']
                   and w['balance'] == b['confirmed'],
                   f'{e["name"]}: confirmed = spendable + immature + reserved = balance')
     for name, want in expect.items():
         e = next((e for e in evs if e['name'] == name), None)
-        got = e and e['wallet'] and e['wallet']['balances']['confirmed']
+        got = e['wallet']['balances']['confirmed'] if e and wallet_recorded(e['wallet']) else None
         check(got == int(want), f'{name}: confirmed {got}, expected {want}')
 
     lines.append('\n## Memory and caches\n')
@@ -421,6 +439,15 @@ def selftest(_):
     assert not ok([ev('A', 'a'), ev('A', 'b')]), 'one name twice'
     assert not ok([ev('A', 'a'), ev('', 'b')]), 'an empty name'
     assert not ok([ev('A', 'a', recorded=False), ev('B', 'b')]), 'a loaded wallet not recorded'
+    empty = ev('A', 'a')
+    empty['wallet'] = {}
+    assert not ok([empty, ev('B', 'b')]), 'a loaded wallet recorded as {}'
+    assert not ok([empty, ev('B', 'b')], expect={'A': '0'}), 'and no expectation met by it'
+    zero = [ev('A', 'a', confirmed=0), ev('B', 'b')]
+    assert ok(zero, expect={'A': '0'}), 'a real zero balance passes'
+    stray = ev('B', 'b', wallet=False)
+    stray['wallet'] = ev('X', 'x')['wallet']
+    assert not ok([ev('A', 'a'), stray]), 'balances recorded for a node without a wallet'
     tips = [{'tip': 'x', 'name': 'A', 't': 0}, {'tip': 'x', 'name': 'B', 't': 1},
             {'tip': 'y', 'name': 'A', 't': 0}, {'tip': 'y', 'name': 'B', 't': 9}]
     assert any('median spread 5.000 s' in line for line in build_report(good, tips, {})[0])
