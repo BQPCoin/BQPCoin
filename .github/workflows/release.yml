@@ -78,8 +78,10 @@ jobs:
         # about 90 minutes) until every required job has finished; the
         # report counts anything unfinished as not green.
         run: |
+          # Each poll fetches every page of check runs (a partial response
+          # is never certified).
           for _ in $(seq 1 90); do
-            gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" > checks.json || true
+            python3 scripts/qualification_report.py fetch-checks "$GITHUB_REPOSITORY" "$GITHUB_SHA" checks.json || true
             if python3 scripts/qualification_report.py ci-settled checks.json "$GITHUB_SHA"; then
               break
             fi
@@ -89,33 +91,19 @@ jobs:
         # Never fails before the report exists; a failed automatic check
         # fails the last step, after the draft is written, so it is seen.
         run: |
-          mkdir -p dist
           status=0
-          scripts/assemble_release.sh dist checks.json "$GITHUB_REPOSITORY" || status=$?
+          scripts/assemble_release.sh dist checks.json "$GITHUB_REF_NAME" "$GITHUB_SHA" \
+            release-files.txt "$GITHUB_REPOSITORY" || status=$?
           cat dist/QUALIFICATION.md >> "$GITHUB_STEP_SUMMARY"
           echo "status=$status" >> "$GITHUB_ENV"
       - name: Draft release (or refresh this tag's draft)
         env:
           GH_TOKEN: ${{ github.token }}
-        # Re-running this job after CI finishes, or after fixing an
-        # artifact, replaces the draft's files and report. A published
-        # release is never touched.
-        run: |
-          shopt -s nullglob
-          files=(dist/bqpcoin-* dist/SHA256SUMS dist/QUALIFICATION.md)
-          tag=$GITHUB_REF_NAME
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [ "$draft" != true ]; then
-              echo "release $tag is already published; leaving it alone" >&2
-              exit 1
-            fi
-            gh release upload "$tag" --clobber "${files[@]}"
-            gh release edit "$tag" --notes-file dist/QUALIFICATION.md
-          else
-            prerelease=()
-            case "$tag" in *-*) prerelease=(--prerelease) ;; esac
-            gh release create "$tag" --draft --verify-tag "${prerelease[@]}" \
-              --title "BQPCoin $tag" --notes-file dist/QUALIFICATION.md "${files[@]}"
-          fi
+        # Attaches exactly the files assemble_release.sh listed: the tag's
+        # two binaries and their sidecars, SHA256SUMS and the report.
+        # Re-running this job (after CI finishes, or after fixing an
+        # artifact) refreshes the draft, removing release files the new set
+        # lacks; a published release is never touched.
+        run: scripts/draft_release.sh "$GITHUB_REF_NAME" release-files.txt
       - name: Automatic checks passed
         run: test "$status" = 0

@@ -89,11 +89,41 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def collect(dist):
+def expected_names(version):
+    """The release binaries a tag for VERSION ships, one per architecture."""
+    return [f"bqpcoin-{version}-{arch}-linux" for arch in ARCHES]
+
+
+def release_files(dist, version):
+    """The files to attach for VERSION that exist in DIST: each expected
+    binary and its .sha256 and .buildinfo. Nothing else in DIST is
+    attached (SHA256SUMS and QUALIFICATION.md are added by the caller)."""
+    out = []
+    for name in expected_names(version):
+        for f in (name, name + ".sha256", name + ".buildinfo"):
+            if os.path.isfile(os.path.join(dist, f)):
+                out.append(os.path.join(dist, f))
+    return out
+
+
+def unexpected_files(dist, version):
+    """Files in DIST that a release of VERSION wouldn't attach."""
+    allowed = {"SHA256SUMS", "QUALIFICATION.md"}
+    for name in expected_names(version):
+        allowed |= {name, name + ".sha256", name + ".buildinfo"}
+    try:
+        return sorted(e for e in os.listdir(dist) if e not in allowed)
+    except OSError:
+        return []
+
+
+def collect(dist, names=None):
     """Every binary named by a file in DIST (the binary, its .sha256 or its
-    .buildinfo): name -> {"arch", "version", "commit", "sha256", "glibc",
-    "rustc", "files_ok", "reproduced", "problems"}. Never raises on missing
-    or malformed files; they become problems."""
+    .buildinfo), or exactly NAMES if given: name -> {"arch", "version",
+    "commit", "sha256", "glibc", "rustc", "files_ok", "reproduced",
+    "problems"}. Never raises on missing or malformed files; they become
+    problems."""
+    wanted = names
     try:
         entries = os.listdir(dist)
     except OSError:
@@ -106,6 +136,8 @@ def collect(dist):
                 stem = e[: -len(ext)]
         if BINARY.match(stem):
             names.add(stem)
+    if wanted is not None:
+        names = set(wanted)
     out = {}
     for name in sorted(names):
         m = BINARY.match(name)
@@ -172,19 +204,62 @@ def collect(dist):
     return out
 
 
-def _runs(checks, commit, ignore=()):
+def ci_problem(checks):
+    """None if CHECKS is a complete check-runs response, else why it can't
+    be used: missing, malformed, or fewer runs than its total_count says."""
     if not isinstance(checks, dict):
+        return "no CI results for the commit"
+    runs = checks.get("check_runs")
+    if not isinstance(runs, list):
+        return "CI results are malformed (check_runs is not a list)"
+    total = checks.get("total_count")
+    if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total > len(runs)):
+        return f"CI results incomplete: {len(runs)} check runs received of {total!r}"
+    return None
+
+
+def _runs(checks, commit, ignore=()):
+    if ci_problem(checks):
         return []
     return [
         c
-        for c in checks.get("check_runs", [])
+        for c in checks["check_runs"]
         if isinstance(c, dict) and c.get("head_sha") == commit and c.get("name") not in ignore
     ]
+
+
+def fetch_checks(repo, sha, gh="gh", max_pages=50):
+    """Every page of the check runs on SHA, combined; None if a page can't
+    be fetched or read."""
+    runs, total = [], None
+    for page in range(1, max_pages + 1):
+        r = subprocess.run(
+            [gh, "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}"],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            return None
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            return None
+        if ci_problem({"check_runs": data.get("check_runs") if isinstance(data, dict) else None}):
+            return None
+        batch = data["check_runs"]
+        if isinstance(data.get("total_count"), int):
+            total = data["total_count"]
+        runs += batch
+        if not batch or (total is not None and len(runs) >= total):
+            break
+    return {"total_count": total if total is not None else len(runs), "check_runs": runs}
 
 
 def ci_settled(checks, commit, required=REQUIRED_CI):
     """Whether every required job has a check run on the commit and all of
     them have finished."""
+    if ci_problem(checks):
+        return False
     runs = _runs(checks, commit)
     for name in required:
         mine = [c for c in runs if c.get("name") == name]
@@ -195,8 +270,9 @@ def ci_settled(checks, commit, required=REQUIRED_CI):
 
 def check_ci(checks, commit, required=REQUIRED_CI, ignore=()):
     """(ok, detail lines, problems)."""
-    if not isinstance(checks, dict) or "check_runs" not in checks:
-        return False, [], ["no CI results for the commit"]
+    why = ci_problem(checks)
+    if why:
+        return False, [], [why]
     runs = _runs(checks, commit, ignore)
     problems, lines = [], []
     by_name = {}
@@ -228,10 +304,26 @@ def seeds_by_network(params_text):
     return seeds
 
 
-def build_report(dist, checks=None, params_text=None, repo="davidmdrpi/BQPCoin", ignore=(), required=REQUIRED_CI):
-    """(markdown, failures)."""
-    bins = collect(dist)
+def build_report(
+    dist,
+    checks=None,
+    params_text=None,
+    repo="davidmdrpi/BQPCoin",
+    ignore=(),
+    required=REQUIRED_CI,
+    expect_version=None,
+    expect_commit=None,
+):
+    """(markdown, failures). With EXPECT_VERSION (from the pushed tag) only
+    that version's two binaries count, and any other file in DIST is a
+    failure (and is never attached); with EXPECT_COMMIT the binaries must
+    come from that commit."""
     failures = []
+    if expect_version is not None:
+        bins = collect(dist, expected_names(expect_version))
+        failures += [f"unexpected file in the release directory: {e}" for e in unexpected_files(dist, expect_version)]
+    else:
+        bins = collect(dist)
     for name, b in bins.items():
         failures += [f"{name}: {p}" for p in b["problems"]]
         if not b["reproduced"]:
@@ -248,6 +340,12 @@ def build_report(dist, checks=None, params_text=None, repo="davidmdrpi/BQPCoin",
         )
     commit = next(iter(commits)) if one else None
     version = next(iter(versions)) if one else None
+    if expect_commit is not None and commit is not None and commit != expect_commit:
+        failures.append(f"binaries built from {commit}, not the tag's commit {expect_commit}")
+        one = False
+    if expect_version is not None and version is not None and version != expect_version:
+        failures.append(f"binaries are version {version}, not the tag's {expect_version}")
+        one = False
     ci_ok, ci_lines, ci_problems = check_ci(checks, commit, required, ignore) if commit else (False, [], ["no single commit to check CI for"])
     failures += ci_problems
 
@@ -295,7 +393,12 @@ def build_report(dist, checks=None, params_text=None, repo="davidmdrpi/BQPCoin",
 
     item(files_ok, f"Binaries for {' and '.join(ARCHES)}: each file's own SHA-256 matches its .sha256 and .buildinfo")
     item(reproduced, "Each binary built twice in different directories on its runner, byte-identical")
-    item(one, "One commit and one version across all binaries")
+    item(
+        one and not any(f.startswith("unexpected file") for f in failures),
+        "One commit and one version across the binaries"
+        + (f", the tag's ({expect_version}" + (f", {expect_commit[:12]}" if expect_commit else "") + "), and no other files"
+           if expect_version else ""),
+    )
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
@@ -432,27 +535,129 @@ def selftest():
         md, _ = build_report(good, green, params.replace("     2", "     0"))
         assert "`--seed NODEID@HOST:PORT`" in md
 
-        # scripts/assemble_release.sh: a report however broken the inputs.
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assemble_release.sh")
-        checks_file = os.path.join(t, "checks.json")
-        json.dump(green, open(checks_file, "w"))
-        for label, change, ok in [
-            ("good", lambda d: None, True),
+        # CI data that is malformed, or incomplete by its own total_count.
+        for label, checks in {
+            "check_runs null": {"check_runs": None},
+            "check_runs a dict": {"check_runs": {"name": "test"}},
+            "a page missing": {"total_count": len(green["check_runs"]) + 1, "check_runs": green["check_runs"]},
+        }.items():
+            md, fails = build_report(good, checks, params, ignore=("release",))
+            assert fails and "- [ ] CI on this commit" in md, (label, fails)
+            assert not ci_settled(checks, commit), label
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        stub_dir = os.path.join(t, "bin")
+        os.makedirs(stub_dir)
+
+        def stub(body):
+            path = os.path.join(stub_dir, "gh")
+            with open(path, "w") as f:
+                f.write("#!/usr/bin/env bash\n" + body)
+            os.chmod(path, 0o755)
+            return path
+
+        # fetch_checks: every page, combined. Page 2 holds a failed job.
+        many = [run(n) for n in REQUIRED_CI] + [run(f"job {i}") for i in range(95)] + [run("extra", "failure")]
+        pages = os.path.join(t, "pages")
+        os.makedirs(pages)
+        for i in (1, 2):
+            json.dump({"total_count": len(many), "check_runs": many[(i - 1) * 100 : i * 100]}, open(os.path.join(pages, f"{i}.json"), "w"))
+        gh = stub(f'page=$(sed -n "s/.*page=\\([0-9]*\\)$/\\1/p" <<< "$2")\ncat "{pages}/$page.json"\n')
+        got = fetch_checks("o/r", commit, gh=gh)
+        assert got is not None and len(got["check_runs"]) == 101, got and len(got["check_runs"])
+        md, fails = build_report(good, got, params, ignore=("release",))
+        assert any("'extra'" in f for f in fails), fails
+        # Only the first page: incomplete, so not certified.
+        md, fails = build_report(good, json.load(open(os.path.join(pages, "1.json"))), params, ignore=("release",))
+        assert any("incomplete" in f for f in fails), fails
+        assert fetch_checks("o/r", commit, gh=stub("exit 1\n")) is None
+        assert fetch_checks("o/r", commit, gh=stub('echo \'{"check_runs": null}\'\n')) is None
+
+        # The tag's expected files: anything else fails and isn't attached;
+        # another version or commit fails.
+        d = make(os.path.join(t, "extra"))
+        write(os.path.join(d, "bqpcoin-old-linux"), b"old")
+        md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
+        assert any("unexpected file" in f and "bqpcoin-old-linux" in f for f in fails), fails
+        assert "- [ ] One commit" in md
+        assert not any("bqpcoin-old-linux" in f for f in release_files(d, "0.1.0"))
+        d = make(os.path.join(t, "older"), version="0.0.9")
+        md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
+        assert any("no valid x86_64" in f for f in fails) and any("unexpected file" in f for f in fails), fails
+        assert release_files(d, "0.1.0") == []
+        md, fails = build_report(good, green, params, expect_version="0.1.0", expect_commit="e" * 40)
+        assert any("not the tag's commit" in f for f in fails), fails
+        assert build_report(good, green, params, expect_version="0.1.0", expect_commit=commit)[1] == []
+
+        # scripts/assemble_release.sh: a report however broken the inputs,
+        # and the attach list holds only the tag's files.
+        script = os.path.join(here, "assemble_release.sh")
+
+        def assemble(d, checks):
+            checks_file = os.path.join(t, "checks.json")
+            with open(checks_file, "w") as f:
+                f.write(checks if isinstance(checks, str) else json.dumps(checks))
+            listing = os.path.join(t, "attach.txt")
+            r = subprocess.run(["bash", script, d, checks_file, "v0.1.0", commit, listing], capture_output=True, text=True)
+            return r, read_text(os.path.join(d, "QUALIFICATION.md")) or "", read_text(listing) or ""
+
+        for label, change, checks, ok in [
+            ("good", lambda d: None, green, True),
             ("no x86-64 binary, empty checksum", lambda d: (
                 os.remove(os.path.join(d, "bqpcoin-0.1.0-x86_64-linux")),
                 write(os.path.join(d, arm + ".sha256"), b""),
-            ), False),
+            ), green, False),
+            ("an extra binary", lambda d: write(os.path.join(d, "bqpcoin-old-linux"), b"old"), green, False),
+            ("check_runs null", lambda d: None, {"check_runs": None}, False),
+            ("checks not JSON", lambda d: None, "not json", False),
         ]:
-            d = mutated("assemble_" + label.replace(" ", "_").replace(",", ""), change)
-            r = subprocess.run(["bash", script, d, checks_file, "davidmdrpi/BQPCoin"], capture_output=True, text=True)
-            report = read_text(os.path.join(d, "QUALIFICATION.md")) or ""
+            d = mutated("assemble_" + re.sub(r"\W+", "_", label), change)
+            r, report, listing = assemble(d, checks)
             assert report.startswith("# BQPCoin v0.1.0: release qualification"), (label, r.stderr, report)
             assert (r.returncode == 0) == ok, (label, r.returncode, r.stderr, report)
             assert ("## Automatic checks that failed" in report) == (not ok), (label, report)
-            sums = read_text(os.path.join(d, "SHA256SUMS"))
-            assert sums is not None, label
+            sums = read_text(os.path.join(d, "SHA256SUMS")) or ""
+            attached = [os.path.basename(x) for x in listing.split()]
+            assert attached[-2:] == ["SHA256SUMS", "QUALIFICATION.md"], (label, attached)
+            assert "bqpcoin-old-linux" not in sums and "bqpcoin-old-linux" not in attached, label
             if ok:
                 assert hashlib.sha256(b"binary for aarch64").hexdigest() + "  " + arm in sums, sums
+                assert len(attached) == 8, attached
+
+        # scripts/draft_release.sh against a stub gh: create, refresh a full
+        # draft with a partial set (the old ARM64 files go, a hand-attached
+        # file stays), and refuse a published release.
+        draft = os.path.join(here, "draft_release.sh")
+        log = os.path.join(t, "gh.log")
+        stub(
+            'echo "$*" >> "$GHLOG"\n'
+            'if [ "$1 $2 $5" = "release view isDraft" ]; then\n'
+            '  case "$STATE" in none) exit 1 ;; draft) echo true ;; published) echo false ;; esac\n'
+            'elif [ "$1 $2 $5" = "release view assets" ]; then\n'
+            '  printf "%s\\n" $ASSETS\n'
+            'fi\n'
+        )
+        full = [f"{n}{s}" for n in expected_names("0.1.0") for s in ("", ".sha256", ".buildinfo")] + ["SHA256SUMS", "QUALIFICATION.md"]
+        partial = os.path.join(t, "partial.txt")
+        with open(partial, "w") as f:
+            f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n) + "\n")
+
+        def draft_run(state, assets=()):
+            open(log, "w").close()
+            env = dict(os.environ, PATH=stub_dir + os.pathsep + os.environ["PATH"], GHLOG=log, STATE=state, ASSETS=" ".join(assets))
+            r = subprocess.run(["bash", draft, "v0.1.0-rc.1", partial], capture_output=True, text=True, env=env)
+            return r, open(log).read().splitlines()
+
+        r, calls = draft_run("none")
+        assert r.returncode == 0 and any(c.startswith("release create v0.1.0-rc.1 --draft --verify-tag --prerelease") for c in calls), calls
+        r, calls = draft_run("draft", full + ["notes.pdf"])
+        deleted = sorted(c.split()[3] for c in calls if c.startswith("release delete-asset"))
+        assert r.returncode == 0 and deleted == sorted(n for n in full if "aarch64" in n), calls
+        assert not any("notes.pdf" in c for c in calls if "delete-asset" in c)
+        assert any(c.startswith("release upload v0.1.0-rc.1 --clobber") for c in calls), calls
+        assert any(c.startswith("release edit v0.1.0-rc.1 --notes-file dist/QUALIFICATION.md") for c in calls), calls
+        r, calls = draft_run("published", full)
+        assert r.returncode != 0 and not any(c.split()[1] in ("upload", "edit", "create", "delete-asset") for c in calls), calls
     assert check_tag("v0.1.0", "0.1.0") is None
     for bad in ("0.1.0", "v0.1.0-rc.1", "v0.1", "v0.1.0 "):
         assert check_tag(bad, "0.1.0"), bad
@@ -480,11 +685,20 @@ def main(argv):
         return 0
     if len(argv) == 4 and argv[1] == "ci-settled":
         return 0 if ci_settled(load_json(argv[2]), argv[3]) else 1
+    if len(argv) == 5 and argv[1] == "fetch-checks":
+        data = fetch_checks(argv[2], argv[3])
+        with open(argv[4], "w") as f:
+            json.dump(data if data is not None else {"error": "could not fetch every page of check runs"}, f)
+        return 0 if data is not None else 1
+    if len(argv) == 4 and argv[1] == "files":
+        for f in release_files(argv[2], argv[3]):
+            print(f)
+        return 0
     if len(argv) >= 3 and argv[1] == "report":
         dist, rest = argv[2], argv[3:]
         opts = {}
         while rest:
-            if len(rest) < 2 or rest[0] not in ("--checks", "--params", "--repo", "--ignore"):
+            if len(rest) < 2 or rest[0] not in ("--checks", "--params", "--repo", "--ignore", "--expect-version", "--expect-commit"):
                 print(__doc__, file=sys.stderr)
                 return 2
             opts[rest[0]] = rest[1]
@@ -492,7 +706,15 @@ def main(argv):
         checks = load_json(opts["--checks"]) if "--checks" in opts else None
         params = read_text(opts["--params"]) if "--params" in opts else None
         ignore = tuple(n for n in opts.get("--ignore", "").split(",") if n)
-        md, failures = build_report(dist, checks, params, opts.get("--repo", "davidmdrpi/BQPCoin"), ignore)
+        md, failures = build_report(
+            dist,
+            checks,
+            params,
+            opts.get("--repo", "davidmdrpi/BQPCoin"),
+            ignore,
+            expect_version=opts.get("--expect-version"),
+            expect_commit=opts.get("--expect-commit"),
+        )
         sys.stdout.write(md)
         return 1 if failures else 0
     print(__doc__, file=sys.stderr)

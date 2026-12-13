@@ -28,20 +28,29 @@ the binaries' own bytes) and `QUALIFICATION.md`
 (`scripts/assemble_release.sh`, which runs
 `scripts/qualification_report.py report`). The report checks
 automatically:
+* the release has exactly the tag's two binaries,
+  `bqpcoin-VERSION-x86_64-linux` and `bqpcoin-VERSION-aarch64-linux` for
+  tag `vVERSION`, with their sidecars; any other file is a failure and is
+  never attached;
 * each binary's own SHA-256 equals the digest its `.sha256` gives for that
   file name and its `.buildinfo` records, which also names a commit and
-  the file name's version; both architectures are there;
-* each was built twice and compared, all from one commit and version;
+  the version;
+* each was built twice and compared, all from the tag's commit and
+  version;
 * CI's jobs `test`, `msrv`, `parallel`, `arm64` and `reproducible` each
   ran on the commit and succeeded, and so did every other check run
   except the release job itself (anything unfinished counts as not
-  green).
+  green). Every page of check runs is fetched; malformed results, or fewer
+  runs than the response's total, are never certified.
 
 It also lists the gates below. A missing or malformed file never stops
 the report: if an automatic check fails, the draft still gets the report
 and the workflow fails. Re-running the release job (after CI finishes, or
-after fixing an artifact) refreshes the draft's files and report; a
-published release is never touched. Nothing in CI publishes a release.
+after fixing an artifact) refreshes the draft (`scripts/draft_release.sh`):
+it uploads the new set and deletes the release's own files (`bqpcoin-*`,
+`SHA256SUMS`, `QUALIFICATION.md`) that the new set lacks, so a draft never
+mixes two builds; files attached by hand stay. A published release is
+never touched. Nothing in CI publishes a release.
 
 The ordinary CI also runs the reproducible build with the release
 toolchain on every push (the `reproducible` job), and the report's
