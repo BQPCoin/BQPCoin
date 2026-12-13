@@ -17,6 +17,10 @@ USAGE:
     bqpcoin pow-bench [--evals N]
     bqpcoin pow-quantum [--mean SECS] [--overhead SECS] [--machines N] [--trials N]
                    (a Grover mining cost model for the PoW, and a block race)
+    bqpcoin difficulty-sim [--network main|test] [--cores SCHEDULE] [--days N]
+                   [--runs N] [--seed N] [--interval N] [--eval-ms MS]
+                   (how retargeting meets a network of the wrong size; SCHEDULE is
+                   CORES[@HOURS],..., e.g. 100,1@720; default: the launch assumption)
     bqpcoin node   [--network regtest|test|test-rehearsal|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
@@ -111,6 +115,15 @@ fn main() {
         "keygen" => &["--scheme"],
         "pow-bench" => &["--evals"],
         "pow-quantum" => &["--mean", "--overhead", "--machines", "--trials"],
+        "difficulty-sim" => &[
+            "--network",
+            "--cores",
+            "--days",
+            "--runs",
+            "--seed",
+            "--interval",
+            "--eval-ms",
+        ],
         _ => &[],
     };
     let mut values: std::collections::HashMap<String, String> = Default::default();
@@ -168,7 +181,209 @@ fn main() {
                 }) as u64,
             })
         }
+        Some("difficulty-sim") => difficulty_sim(&values),
         _ => usage(),
+    }
+}
+
+/// `bqpcoin difficulty-sim`: seeded histories of the retarget rule under a
+/// schedule of cores (`bqpcoin::difficulty`). Not consensus.
+fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
+    use bqpcoin::difficulty::{self, SimConfig};
+    let bad = |k: &str, v: &str| -> ! { arg_error(format!("difficulty-sim: bad {k} {v:?}")) };
+    let num = |k: &str, default: f64, ok: fn(f64) -> bool| -> f64 {
+        match values.get(k) {
+            None => default,
+            Some(v) => v
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && ok(*x))
+                .unwrap_or_else(|| bad(k, v)),
+        }
+    };
+    let mut params = match values.get("--network").map(String::as_str) {
+        None | Some("main") => Params::mainnet(),
+        Some("test") => Params::testnet(),
+        Some(v) => bad("--network", v),
+    };
+    let real_interval = params.retarget_interval;
+    params.retarget_interval = num("--interval", real_interval as f64, |x| {
+        (3.0..=1e6).contains(&x) && x.fract() == 0.0
+    }) as u32;
+    let eval_ms = num(
+        "--eval-ms",
+        bqpcoin::params::MAINNET_POW_EVAL_MS as f64,
+        |x| (0.001..=1e6).contains(&x),
+    );
+    let genesis_evals = difficulty::evals_per_block(params.genesis_target);
+    let calibrated = genesis_evals * eval_ms / 1000.0 / params.target_spacing_secs as f64;
+    let phases = match values.get("--cores") {
+        None => vec![difficulty::Phase {
+            from_seconds: 0.0,
+            cores: calibrated,
+        }],
+        Some(v) => difficulty::parse_schedule(v)
+            .unwrap_or_else(|e| arg_error(format!("difficulty-sim: {e}"))),
+    };
+    let days = num("--days", 365.0, |x| {
+        (0.0..=36_500.0).contains(&x) && x > 0.0
+    });
+    let runs = num("--runs", 100.0, |x| {
+        (1.0..=100_000.0).contains(&x) && x.fract() == 0.0
+    }) as u64;
+    let seed = num("--seed", 1.0, |x| {
+        (0.0..=1e15).contains(&x) && x.fract() == 0.0
+    }) as u64;
+    let spacing = params.target_spacing_secs as f64;
+    let day = 86_400.0;
+    println!(
+        "difficulty-sim: {}, retarget every {} blocks{}, {} s spacing",
+        params.network,
+        params.retarget_interval,
+        if params.retarget_interval == real_interval {
+            String::new()
+        } else {
+            format!(" (the network's rule is {real_interval})")
+        },
+        params.target_spacing_secs
+    );
+    println!(
+        "  genesis expects {genesis_evals:.0} evaluations a block: {calibrated:.2} cores at {eval_ms} ms"
+    );
+    println!(
+        "  PoW floor:  {:.0} evaluations a block",
+        difficulty::evals_per_block(params.pow_limit)
+    );
+    let schedule: Vec<String> = phases
+        .iter()
+        .map(|q| format!("{} cores from hour {}", q.cores, q.from_seconds / 3600.0))
+        .collect();
+    println!("  schedule:   {}", schedule.join(", "));
+    println!("  horizon:    {days} days, {runs} runs (seed {seed})\n");
+    let supply = difficulty::total_supply(&params) as f64;
+    let last_change = phases.last().map_or(0.0, |q| q.from_seconds);
+    let mut settled_days = vec![];
+    let mut settled_height = vec![];
+    let mut settled_coins = vec![];
+    let mut first_retarget = vec![];
+    let mut longest = vec![];
+    let (mut stalled, mut held, mut lead) = (0u64, 0u64, 0f64);
+    for i in 0..runs {
+        let run = difficulty::simulate(&SimConfig {
+            params: &params,
+            eval_ms,
+            phases: &phases,
+            max_seconds: days * day,
+            max_blocks: 50_000_000,
+            seed: seed.wrapping_add(i),
+        });
+        if i == 0 {
+            println!("run 1, by retarget period:");
+            println!("  period  first block    day  evals/block  mean interval");
+            let n = run.periods.len();
+            for (k, q) in run.periods.iter().enumerate() {
+                if k < 12 || k + 1 == n {
+                    println!(
+                        "  {:>6}  {:>11}  {:>5.1}  {:>11.0}  {:>13}{}",
+                        k,
+                        q.first_height,
+                        q.start / day,
+                        q.evals_per_block(),
+                        human_secs(q.mean_interval()),
+                        if q.complete { "" } else { "  (unfinished)" }
+                    );
+                } else if k == 12 {
+                    println!("     ...");
+                }
+            }
+            println!();
+        }
+        if let Some(q) = run.periods.iter().find(|q| q.complete) {
+            first_retarget.push(q.end);
+        }
+        if let Some(q) = run.settled(&params, last_change) {
+            // Coins mined between the last change and settling.
+            let changed = run.times.partition_point(|&t| t <= last_change) as u32;
+            settled_days.push((q.start - last_change) / day);
+            settled_height.push(q.first_height as f64);
+            settled_coins.push(
+                (difficulty::issued_before(&params, q.first_height)
+                    - difficulty::issued_before(&params, changed.max(1))) as f64,
+            );
+        }
+        longest.push(run.longest_period());
+        stalled += run.stalled as u64;
+        held += run.held as u64;
+        lead = lead.max(run.max_lead);
+    }
+    let spread = |v: &mut Vec<f64>, f: &dyn Fn(f64) -> String| -> String {
+        if v.is_empty() {
+            return "never".into();
+        }
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        let (lo, mid, hi) = (f(at(0.05)), f(at(0.5)), f(at(0.95)));
+        if lo == hi {
+            mid
+        } else {
+            format!("{mid} [{lo} to {hi}]")
+        }
+    };
+    let days_fmt = |x: f64| human_secs(x * day);
+    println!("over {runs} runs, median [5% to 95%]:");
+    println!(
+        "  first retarget after     {}{}",
+        spread(&mut first_retarget, &human_secs),
+        if (first_retarget.len() as u64) < runs {
+            format!(" ({} of {runs} runs reach it)", first_retarget.len())
+        } else {
+            String::new()
+        }
+    );
+    let n_settled = settled_days.len();
+    println!(
+        "  settled ({:.0} to {:.0} s blocks) {} after {}, at block {}, in {n_settled} of {runs} runs",
+        0.75 * spacing,
+        spacing * 4.0 / 3.0,
+        spread(&mut settled_days, &days_fmt),
+        if last_change > 0.0 {
+            format!("hour {}", last_change / 3600.0)
+        } else {
+            "the start".into()
+        },
+        spread(&mut settled_height, &|x| format!("{x:.0}")),
+    );
+    println!(
+        "  mined until settled      {}",
+        spread(&mut settled_coins, &|x| format!(
+            "{:.0} BQP ({:.3}% of supply)",
+            x / bqpcoin::tx::COIN as f64,
+            100.0 * x / supply
+        ))
+    );
+    println!(
+        "  longest period           {}",
+        spread(&mut longest, &human_secs)
+    );
+    println!(
+        "  timestamps ahead of time up to {}; {held} blocks held for being over 2 h ahead",
+        human_secs(lead)
+    );
+    println!("  stalled (no cores left)  {stalled} of {runs} runs");
+}
+
+/// Seconds as the largest sensible unit.
+fn human_secs(s: f64) -> String {
+    if s < 120.0 {
+        format!("{s:.1} s")
+    } else if s < 7200.0 {
+        format!("{:.1} min", s / 60.0)
+    } else if s < 172_800.0 {
+        format!("{:.1} h", s / 3600.0)
+    } else if s < 2.0 * 31_557_600.0 {
+        format!("{:.1} days", s / 86_400.0)
+    } else {
+        format!("{:.1} years", s / 31_557_600.0)
     }
 }
 

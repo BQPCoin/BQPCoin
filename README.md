@@ -110,6 +110,10 @@ cargo run --release -- pow-bench
 cargo run --release -- pow-quantum
 ```
 
+```bash
+cargo run --release -- difficulty-sim --cores 1000,10@240
+```
+
 Run a small local network: two nodes, a payment between their wallets,
 and a restart. [`scripts/quickstart.sh`](scripts/quickstart.sh) runs
 exactly these steps from empty data directories, and CI runs it. Build
@@ -268,6 +272,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
 | `tests/signing_lock.rs` | Signing without the chain lock: `send`, `partialsign` and `sweeppolicy` paused at their first signature while the lock is free and a block is mined; a payment whose input is spent meanwhile refused on submission, and a hybrid one keeping its reserved leaf consumed; a busy signing state never holding up the chain; a measurement of lock waits (ignored) |
+| `tests/difficulty.rs` | The difficulty simulator against the chain: twenty simulated regtest histories (clamped and unclamped retargets both ways, the floor, bunched timestamps) mined as real blocks, each needing the simulated target at every height |
 | `tests/scale.rs` | The streaming UTXO digest equal to the buffered one; measurements of restart, the digest, the funded-address set and a new block at 100,000 and 1,000,000 UTXOs (ignored) |
 | `tests/scale_mixed.rs` | A mixed history's coin plan checked for 100,000 blocks; measurements of signed payments with policy outputs, wallet queries, restarts and a checked three-block reorg at increasing sizes (ignored) |
 | `tests/proof_exchange.rs` | A claim-style proof made by one build verified by another (serial and parallel provers), run by `scripts/cross_build_proofs.sh`; ignored in ordinary runs |
