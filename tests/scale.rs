@@ -249,3 +249,331 @@ fn measurements_at_scale() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// A mixed history: payments, spent outputs, policy outputs, wallet queries,
+// restarts and a reorg
+// ---------------------------------------------------------------------------
+
+/// A spendable output the workload owns, with the key that signs for it.
+#[derive(Clone)]
+struct Coin {
+    outpoint: OutPoint,
+    output: TxOut,
+    key: usize,
+}
+
+/// The workload's block after `chain`'s tip: a coinbase to key `h % keys`,
+/// two fan-outs (one input to 40 outputs, one of each also paying the
+/// wallet and the policy address) and a consolidation (three inputs to one
+/// output). Five signatures, made on parallel threads; the UTXO set grows
+/// by about 77 outputs a block. Spends only outputs from earlier blocks.
+fn mixed_block(
+    chain: &Chain,
+    keys: &[KeyPair],
+    pool: &mut Vec<Coin>,
+    wallet: Address,
+    policy: Address,
+) -> (Block, Vec<Coin>) {
+    let prev = chain.tip();
+    let height = chain.height() + 1;
+    // Payments' outputs are spendable from the next block (coinbases are
+    // kept apart by the caller until mature).
+    let mut take = |n: usize| -> Option<Vec<Coin>> {
+        if pool.len() < n {
+            return None;
+        }
+        Some(pool.drain(..n).collect())
+    };
+    let mut txs = vec![];
+    let mut plans: Vec<(Vec<Coin>, Vec<TxOut>)> = vec![];
+    for f in 0..2usize {
+        if let Some(ins) = take(1) {
+            let total = ins[0].output.value;
+            let n = 40u64;
+            let each = (total - 2) / n;
+            let mut outs: Vec<TxOut> = (0..n)
+                .map(|i| TxOut {
+                    value: each,
+                    address: keys
+                        [((height as u64 * 7 + i + f as u64) % keys.len() as u64) as usize]
+                        .address(),
+                })
+                .collect();
+            outs[0].value += total - 2 - each * n;
+            outs.push(TxOut {
+                value: 1,
+                address: wallet,
+            });
+            outs.push(TxOut {
+                value: 1,
+                address: policy,
+            });
+            plans.push((ins, outs));
+        }
+    }
+    if let Some(ins) = take(3) {
+        let total = ins.iter().map(|c| c.output.value).sum();
+        let to = keys[(height as usize) % keys.len()].address();
+        plans.push((
+            ins,
+            vec![TxOut {
+                value: total,
+                address: to,
+            }],
+        ));
+    }
+    let chain_id = *chain.chain_id();
+    let signed: Vec<Transaction> = std::thread::scope(|s| {
+        let handles: Vec<_> = plans
+            .iter()
+            .map(|(ins, outs)| {
+                s.spawn(move || {
+                    let mut tx = Transaction {
+                        version: 1,
+                        claim: None,
+                        inputs: ins
+                            .iter()
+                            .map(|c| TxIn {
+                                prev: c.outpoint,
+                                witness: Witness::Key {
+                                    public_key: keys[c.key].public_key().clone(),
+                                    signature: vec![],
+                                },
+                            })
+                            .collect(),
+                        outputs: outs.clone(),
+                        lock_time: 0,
+                    };
+                    for (i, c) in ins.iter().enumerate() {
+                        let msg = tx.sighash(&chain_id, i, &c.output);
+                        *tx.inputs[i].witness.signature_mut().unwrap() =
+                            keys[c.key].sign(msg.as_bytes());
+                    }
+                    tx
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    txs.extend(signed);
+    // New coins the workload owns: payments' outputs to its keys at once,
+    // the coinbase once mature (returned separately).
+    let key_of = |a: &Address| keys.iter().position(|k| k.address() == *a);
+    for tx in &txs {
+        let txid = tx.txid();
+        for (i, o) in tx.outputs.iter().enumerate() {
+            if let Some(k) = key_of(&o.address) {
+                pool.push(Coin {
+                    outpoint: OutPoint {
+                        txid,
+                        index: i as u32,
+                    },
+                    output: o.clone(),
+                    key: k,
+                });
+            }
+        }
+    }
+    let key = (height as usize) % keys.len();
+    let cb = Transaction::coinbase(
+        height,
+        vec![TxOut {
+            value: chain.params().subsidy(height),
+            address: keys[key].address(),
+        }],
+    );
+    let cb_coin = Coin {
+        outpoint: OutPoint {
+            txid: cb.txid(),
+            index: 0,
+        },
+        output: cb.outputs[0].clone(),
+        key,
+    };
+    let mut all = vec![cb];
+    all.extend(txs);
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: merkle_root(&all.iter().map(|t| t.wtxid()).collect::<Vec<_>>()),
+            time: chain.params().genesis_time + 600 * height as u64,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: all,
+    };
+    miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+    (b, vec![cb_coin])
+}
+
+/// Measurements over a growing mixed history, printed at each checkpoint:
+/// the chain closed and reopened (restart time, what the open chain holds,
+/// what is left once the store closes), the UTXO digest, the wallet's
+/// one-pass balances and its policy coins, the funded-address set, and the
+/// time per block over the last stretch. At the end, a three-block reorg
+/// that disconnects blocks full of payments (undo read back from disk). Run
+/// with `cargo test --release --test scale -- --ignored --nocapture
+/// mixed_history`; `BQPCOIN_MIXED_BLOCKS` sets the checkpoints (default
+/// `500,1000,2000`).
+#[test]
+#[ignore = "a measurement: builds a long mixed history on disk"]
+fn mixed_history_at_scale() {
+    let checkpoints: Vec<u32> = std::env::var("BQPCOIN_MIXED_BLOCKS")
+        .unwrap_or_else(|_| "500,1000,2000".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-mixed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chain.redb");
+    let params = Params::regtest();
+    let keys: Vec<KeyPair> = (0..8u8)
+        .map(|i| KeyPair::from_seed(SigScheme::SlhDsaShake128f, &[b'k', i]))
+        .collect();
+    let mut wallet = Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f);
+    let (pk, origin) = wallet.new_policy_key().unwrap();
+    let policy = bqpcoin::policy::Policy::new(vec![bqpcoin::policy::Clause(vec![
+        bqpcoin::policy::Condition::Keys {
+            k: 1,
+            keys: vec![pk.clone()],
+        },
+    ])])
+    .unwrap();
+    let mut d = bqpcoin::descriptor::Descriptor::new(policy);
+    d.origins.insert(pk, origin);
+    let policy_addr = wallet.import_descriptor(&d).unwrap();
+    let wallet_addr = wallet.primary_address();
+    let mut pool: Vec<Coin> = vec![];
+    let mut maturing: Vec<(u32, Coin)> = vec![];
+    let mut chain = Chain::open(params.clone(), &path).unwrap();
+    let mut since = Instant::now();
+    let mut since_height = 0u32;
+    println!(
+        "{:>6} {:>8} {:>7} {:>8} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "blocks",
+        "UTXOs",
+        "disk MiB",
+        "held MiB",
+        "left MiB",
+        "restart",
+        "digest",
+        "balances",
+        "policy",
+        "funded",
+        "ms/block",
+        "txs"
+    );
+    let mut txs = 0usize;
+    for &target in &checkpoints {
+        while chain.height() < target {
+            let h = chain.height() + 1;
+            // Coinbases mature after `maturity` blocks.
+            let mat = params.coinbase_maturity;
+            let (ready, wait): (Vec<_>, Vec<_>) =
+                maturing.drain(..).partition(|(at, _)| h >= at + mat);
+            maturing = wait;
+            pool.extend(ready.into_iter().map(|(_, c)| c));
+            let (b, cbs) = mixed_block(&chain, &keys, &mut pool, wallet_addr, policy_addr);
+            txs += b.txs.len() - 1;
+            add(&mut chain, b);
+            maturing.extend(cbs.into_iter().map(|c| (h, c)));
+        }
+        let per_block = since.elapsed().as_secs_f64() * 1000.0 / (target - since_height) as f64;
+        chain.close();
+        drop(chain);
+        let base = LIVE.load(Ordering::Relaxed);
+        let (c, restart, _, held) = measure_kept(|| Chain::open(params.clone(), &path).unwrap());
+        chain = c;
+        let utxos = chain.utxo_count();
+        let (_, digest, _) = measure(|| chain.utxo_digest());
+        let ((b, pb), balances, _) = measure(|| wallet.wallet_balances(&chain, &|_| false));
+        let (pc, policy_t, _) = measure(|| wallet.policy_coins(&chain).len());
+        let (_, funded, _) = measure(|| chain.funded_addresses().len());
+        assert_eq!(
+            pc as u64, pb.spendable,
+            "every policy output is 1 base unit, spendable"
+        );
+        assert!(b.confirmed > 0);
+        let disk = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1048576.0;
+        // What stays once the store (and its cache) is closed: the UTXO set
+        // and the block index. Then open it again to carry on.
+        chain.close();
+        let left = LIVE.load(Ordering::Relaxed).saturating_sub(base);
+        drop(chain);
+        chain = Chain::open(params.clone(), &path).unwrap();
+        println!(
+            "{:>6} {:>8} {:>7.0} {:>8.1} {:>10.1} {:>10.2?} {:>9.2?} {:>9.2?} {:>9.2?} {:>9.2?} {:>9.1} {:>9}",
+            target,
+            utxos,
+            disk,
+            mib(held),
+            mib(left),
+            restart,
+            digest,
+            balances,
+            policy_t,
+            funded,
+            per_block,
+            txs
+        );
+        since = Instant::now();
+        since_height = target;
+    }
+    // A three-block reorg: a rival branch from three blocks below the tip,
+    // one block longer, disconnecting three blocks full of payments.
+    let fork = chain.height() - 3;
+    let mut prev = chain.hash_at(fork).unwrap();
+    let rival = Address(tagged_hash("BQPCOIN/scale-rival/v1", &[]));
+    let mut last = None;
+    for i in 0..4u32 {
+        let height = fork + 1 + i;
+        let cb = Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: params.subsidy(height),
+                address: rival,
+            }],
+        );
+        let mut b = Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: merkle_root(&[cb.wtxid()]),
+                time: params.genesis_time + 600 * height as u64 + 1,
+                target: chain.expected_target(&prev),
+                nonce: 0,
+            },
+            txs: vec![cb],
+        };
+        miner::mine(&mut b, &params.pow, 1 << 20).unwrap();
+        prev = b.hash();
+        if i < 3 {
+            // Each on the side branch before the next is built on it.
+            assert!(matches!(
+                chain.submit_block(b, None),
+                Ok(Accepted::SideBranch)
+            ));
+        } else {
+            last = Some(b);
+        }
+    }
+    let last = last.unwrap();
+    let before = chain.utxo_count();
+    let (r, reorg, reorg_peak) = measure(|| chain.submit_block(last, None));
+    assert!(
+        matches!(r, Ok(Accepted::NewTip { reorg_depth: 3, .. })),
+        "{r:?}"
+    );
+    println!(
+        "reorg of 3 blocks ({} payments disconnected, UTXOs {before} -> {}): {reorg:.2?}, peak +{:.1} MiB",
+        3 * 3,
+        chain.utxo_count(),
+        mib(reorg_peak)
+    );
+    assert_eq!(chain.utxo_digest(), chain.utxo_digest_reference());
+    chain.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

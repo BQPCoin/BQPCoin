@@ -1515,6 +1515,45 @@ before. Times are from a run with the counting switched off
   wait that long. Hashing a copy instead would mean copying about 300 MiB
   first. It is never called on a node's own schedule, only on request.
 
+**A mixed history.** `tests/scale.rs`'s `mixed_history_at_scale` (ignored;
+release build) builds a chain of real, signed payments instead of wide
+coinbases. Each block has a coinbase, two fan-outs (one input to 40
+outputs, each also paying a wallet and one of its policy addresses) and a
+consolidation (three inputs to one), so outputs are spent and created
+every block, undo data accumulates, and the block index grows. The
+chain is closed and reopened at each checkpoint, and finishes with a
+three-block reorg that disconnects blocks full of payments, their undo
+read back from disk:
+
+| Blocks | UTXOs | Disk | Held (open) | Left after close | Restart | Digest | Wallet balances | Policy coins | Funded set |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 40,302 | 98 MiB | 19.9 MiB | 9.9 MiB | 25 ms | 21 ms | 2.4 ms | 2.3 ms | 1.7 ms |
+| 1,000 | 80,802 | 196 MiB | 39.6 MiB | 19.7 MiB | 50 ms | 46 ms | 5.8 ms | 6.2 ms | 5.2 ms |
+| 2,000 | 161,802 | 392 MiB | 79.2 MiB | 39.4 MiB | 105 ms | 95 ms | 12.4 ms | 12.6 ms | 12.1 ms |
+| 4,000 | 323,802 | 784 MiB | 158.6 MiB | 78.9 MiB | 235 ms | 206 ms | 21.6 ms | 24.4 ms | 21.9 ms |
+
+The three-block reorg (nine payments disconnected) took 2.8 ms, peak
++1.3 MiB. Everything grows linearly. What this says about the next
+storage work:
+* **Block bodies run out first.** Disk grows with the blocks, about
+  196 KiB a block here with five 17 KB signatures each: some 10 GiB a
+  year at that rate (52,560 blocks), and up to about 860 GB a year if
+  every block were a full 16 MiB. Pruning block bodies (keeping undo data
+  for the reorg depth that matters) is therefore the first storage change
+  a long-running public network needs. Memory doesn't drive it.
+* **The UTXO set in memory lasts a good while.** Once the store closes,
+  the UTXO set and index are about 250 B per UTXO here (306 MiB per
+  million for wide coinbases, §5a above), and the open database's cache
+  about doubles that. Ten million UTXOs would hold about 2.5–3 GiB plus
+  cache, and restart in about 7 s. An on-disk UTXO table with an
+  in-memory cache becomes necessary somewhere past that, on modest
+  hosts.
+* **Wallet queries scan the whole set.** `getwalletinfo` and
+  `listpolicycoins` filter every UTXO under the chain lock, about 70 ns
+  each: 70 ms at a million UTXOs, 0.7 s at ten million. An address index
+  for wallet addresses would come before the on-disk table for a node
+  serving a wallet.
+
 **One atomic commit per block.** `submit_block` tracks every index entry,
 UTXO, undo record and active-chain height it changes. At the end it writes
 their *final* values in a single redb write transaction, which is fsynced
@@ -2640,7 +2679,11 @@ path. That is a policy outcome for the snapshot **[decision]**.
 8. **Storage scaling.** The UTXO set and block index are held fully in
    memory and loaded at start-up (§5a): at a million UTXOs the open chain
    holds about 531 MiB, 306 MiB of it the UTXO set and index, and restarts
-   in about a second (§5a, "At scale"). Well beyond that, the UTXO set should
+   in about a second (§5a, "At scale"). A mixed history of real payments
+   (§5a, "A mixed history") grows linearly, about 250 B per UTXO, so
+   pruning block bodies is the first need (disk grows with every block),
+   then a wallet address index (queries scan the set), then an on-disk
+   UTXO table past roughly ten million UTXOs. Well beyond that, the UTXO set should
    move to an on-disk table with an in-memory cache. Block pruning is also
    not yet supported.
 9. **Independent review of the KEM crates,** including constant-time
