@@ -42,6 +42,7 @@ other block keeps its parent's target.
 import argparse
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -92,10 +93,9 @@ def collect(a):
         headers.extend(page)
         if len(page) < 2000:
             break
-    try:
-        wallet = rpc(a, 'getwalletinfo')
-    except RuntimeError:
-        wallet = None
+    # A node getinfo says has no wallet records none; a loaded wallet whose
+    # read fails stops the collection, rather than dropping its balances.
+    wallet = None if info.get('wallet') is None else rpc(a, 'getwalletinfo')
     ev = {
         'name': a.name,
         'collected_at': time.time(),
@@ -130,13 +130,37 @@ def watch(a):
 # Retargets, from recorded headers
 # ---------------------------------------------------------------------------
 
-def verify_retargets(network, headers):
-    """Check every header's target against the rule. Returns (problems,
-    rows): one row per retarget, with its window, span and the computed and
-    recorded targets."""
+def check_headers(headers, txout=None):
+    """The headers must be the whole active chain, in order: a nonempty
+    list whose i-th entry has height i, each linked to the one before, and,
+    given the node's `txout`, ending at its recorded height and tip. Returns
+    the problems found (none for a good sequence)."""
+    if not headers:
+        return ['no headers']
+    for i, h in enumerate(headers):
+        if h.get('height') != i:
+            return [f'header {i} has height {h.get("height")} (missing, duplicate or out of order)']
+        if i > 0 and h['prev'] != headers[i - 1]['hash']:
+            return [f'header {i} does not link to {i - 1}']
+    if txout is not None:
+        last = headers[-1]
+        if last['height'] != txout['height'] or last['hash'] != txout['tip']:
+            return [f'headers end at {last["height"]} `{last["hash"][:16]}…`, the node at '
+                    f'{txout["height"]} `{txout["tip"][:16]}…` (incomplete or stale)']
+    return []
+
+
+def verify_retargets(network, headers, txout=None):
+    """Check every header's target against the rule, once the headers are
+    a complete sequence ([`check_headers`]). Returns (problems, rows): one
+    row per retarget, with its window, span and the computed and recorded
+    targets."""
     net = NETWORKS.get(network)
     if net is None:
         return [f'unknown network {network!r}'], []
+    bad = check_headers(headers, txout)
+    if bad:
+        return bad, []
     problems, rows = [], []
     by_height = {h['height']: h for h in headers}
     target = lambda h: int(by_height[h]['target'], 16)
@@ -187,7 +211,7 @@ def retarget_table(rows):
 
 def retarget(a):
     ev = json.load(open(a.evidence))
-    problems, rows = verify_retargets(ev['info']['network'], ev['headers'])
+    problems, rows = verify_retargets(ev['info']['network'], ev['headers'], ev.get('txout'))
     print('\n'.join(retarget_table(rows)) if rows else 'no retarget yet')
     for p in problems:
         print('FAIL ' + p)
@@ -200,12 +224,30 @@ def retarget(a):
 
 def report(a):
     evs = [json.load(open(p)) for p in a.evidence]
+    tips = [json.loads(line) for path in a.tips for line in open(path)]
+    lines, fails = build_report(evs, tips, dict(x.split('=', 1) for x in a.expect))
+    text = '\n'.join(lines) + '\n'
+    if a.out:
+        open(a.out, 'w').write(text)
+    print(text)
+    sys.exit(1 if fails else 0)
+
+
+def build_report(evs, tips, expect):
+    """The report's lines and its failed checks, for evidence `evs`, tip
+    records `tips` and expected confirmed totals `expect` (name -> base
+    units)."""
     fails, lines = [], []
     check = lambda ok, what: (lines.append(f'- {"ok" if ok else "**FAIL**"}: {what}'),
                               None if ok else fails.append(what))
-    names = [e['name'] for e in evs]
+    names = [e.get('name') or '' for e in evs]
     lines.append(f'# Evidence report: {", ".join(names)}\n')
     lines.append('## Identity\n')
+    # Distinct captures first: a node passed twice, or copied under another
+    # name, would otherwise agree with itself.
+    check(all(names) and len(set(names)) == len(names), f'names nonempty and distinct: {names}')
+    ids = [e['info'].get('node_id') for e in evs]
+    check(all(ids) and len(set(ids)) == len(ids), 'node IDs distinct (one capture per node)')
     for key in ['network', 'chain_id', 'network_id', 'build_commit', 'version']:
         vals = {e['info'].get(key) for e in evs}
         shown = next(iter(vals)) if len(vals) == 1 else ', '.join(sorted(map(str, vals)))
@@ -218,16 +260,16 @@ def report(a):
     h, tip, digest = sorted(finals)[-1]
     check(len(finals) == 1, f'one height, tip and UTXO digest: {h} `{tip[:16]}…` `{digest[:16]}…`')
     for e in evs:
-        hs = e['headers']
-        check(len(hs) == e['txout']['height'] + 1 and hs[-1]['hash'] == e['txout']['tip'],
-              f'{e["name"]}: headers 0..{len(hs) - 1} end at its tip')
+        bad = check_headers(e['headers'], e['txout'])
+        check(not bad, f'{e["name"]}: headers 0..{e["txout"]["height"]}, in order, linked, '
+                       f'ending at its tip' + (f' ({bad[0]})' if bad else ''))
     common = min(len(e['headers']) for e in evs)
     same = all(e['headers'][:common] == evs[0]['headers'][:common] for e in evs)
     check(same, f'headers 0..{common - 1} identical on every node')
 
     lines.append('\n## Retargets (recomputed from header timestamps)\n')
     network = evs[0]['info']['network']
-    problems, rows = verify_retargets(network, evs[0]['headers'])
+    problems, rows = verify_retargets(network, evs[0]['headers'], evs[0]['txout'])
     for p in problems:
         check(False, p)
     if rows:
@@ -239,7 +281,9 @@ def report(a):
         check(True, 'every other block keeps its parent\'s target; headers link')
 
     lines.append('\n## Wallets\n')
-    expect = dict(x.split('=', 1) for x in a.expect)
+    for e in evs:
+        if e['info'].get('wallet') is not None:
+            check(e['wallet'] is not None, f'{e["name"]}: its loaded wallet\'s balances were recorded')
     lines.append('| Node | Confirmed | Spendable | Immature | Reserved | Policy (spendable/locked/needs others/reserved) |')
     lines.append('|---|---:|---:|---:|---:|---|')
     for e in evs:
@@ -272,16 +316,14 @@ def report(a):
         lines.append(f'| {e["name"]} | {kb("peak_kb")} | {kb("rss_kb")} | '
                      f'{e["info"].get("verification_caches")} |')
 
-    if a.tips:
+    if tips:
         lines.append('\n## Propagation (first seen, from synchronised clocks)\n')
         first = {}
-        for path in a.tips:
-            for line in open(path):
-                t = json.loads(line)
-                first.setdefault(t['tip'], {}).setdefault(t['name'], t['t'])
+        for t in tips:
+            first.setdefault(t['tip'], {}).setdefault(t['name'], t['t'])
         spreads = sorted(max(v.values()) - min(v.values()) for v in first.values() if len(v) > 1)
         if spreads:
-            med = spreads[len(spreads) // 2]
+            med = statistics.median(spreads)
             lines.append(f'{len(spreads)} tips seen by two or more nodes: median spread '
                          f'{med:.3f} s, largest {spreads[-1]:.3f} s (between the first and last '
                          f'node to see each; a node that was down shows a large spread).')
@@ -289,11 +331,7 @@ def report(a):
             lines.append('No tip was seen by two or more watched nodes.')
 
     lines.append(f'\n**{"FAILED: " + str(len(fails)) + " check(s)" if fails else "All checks passed"}.**')
-    text = '\n'.join(lines) + '\n'
-    if a.out:
-        open(a.out, 'w').write(text)
-    print(text)
-    sys.exit(1 if fails else 0)
+    return lines, fails
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +391,39 @@ def selftest(_):
     broken = synthetic(net, [t0 + 900 * h for h in range(10)])
     broken[5]['prev'] = 'elsewhere'
     assert any('does not link' in p for p in verify_retargets(net, broken)[0])
+    # Incomplete, duplicate or out-of-order headers are refused before any
+    # window lookup, also when the list's length and last hash still fit.
+    full = synthetic(net, [t0 + 900 * h for h in range(151)])
+    tip = {'height': 150, 'tip': full[150]['hash'], 'utxo_digest': 'd'}
+    assert not verify_retargets(net, full, tip)[0]
+    assert 'incomplete' in verify_retargets(net, full[:144], tip)[0][0]
+    dup = full[:150] + [dict(full[149])]
+    dup[-1]['hash'] = full[150]['hash']
+    assert 'duplicate' in verify_retargets(net, dup, tip)[0][0]
+    swapped = full[:]
+    swapped[10], swapped[11] = swapped[11], swapped[10]
+    assert 'out of order' in verify_retargets(net, swapped, tip)[0][0]
+    assert verify_retargets(net, [], tip)[0] == ['no headers']
+
+    # The report: distinct captures, recorded wallets, the median.
+    def ev(name, node_id, wallet=True, recorded=True, confirmed=5):
+        b = {'confirmed': confirmed, 'spendable': confirmed, 'immature': 0, 'reserved': 0}
+        return {'name': name, 'txout': tip, 'headers': full,
+                'info': {'network': net, 'chain_id': 'c', 'network_id': 'n', 'build_commit': 'x',
+                         'version': 'v', 'node_id': node_id,
+                         'wallet': {'locked': True} if wallet else None},
+                'wallet': {'balance': confirmed, 'balances': b} if wallet and recorded else None}
+    ok = lambda evs, tips=(), expect=None: not build_report(evs, list(tips), expect or {})[1]
+    good = [ev('A', 'a'), ev('B', 'b', wallet=False)]
+    assert ok(good), build_report(good, [], {})[1]
+    assert ok(good, expect={'A': '5'}) and not ok(good, expect={'A': '4'})
+    assert not ok([ev('A', 'a'), ev('B', 'a')]), 'a copy of A under another name'
+    assert not ok([ev('A', 'a'), ev('A', 'b')]), 'one name twice'
+    assert not ok([ev('A', 'a'), ev('', 'b')]), 'an empty name'
+    assert not ok([ev('A', 'a', recorded=False), ev('B', 'b')]), 'a loaded wallet not recorded'
+    tips = [{'tip': 'x', 'name': 'A', 't': 0}, {'tip': 'x', 'name': 'B', 't': 1},
+            {'tip': 'y', 'name': 'A', 't': 0}, {'tip': 'y', 'name': 'B', 't': 9}]
+    assert any('median spread 5.000 s' in line for line in build_report(good, tips, {})[0])
     print('selftest OK')
 
 

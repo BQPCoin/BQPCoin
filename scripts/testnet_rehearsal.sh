@@ -196,6 +196,14 @@ done
 echo "target ${T0} -> ${WANT} at block 144, on every node"
 
 say "the seed goes away; the others keep relaying and mining"
+# S's evidence, checked against the others now, while it still runs (the
+# final report covers the four nodes running at the end).
+for n in S A B C D; do
+    BQPCOIN="$BIN" "${EVIDENCE[@]}" collect --datadir "$(dir "$n")" "${NET[@]}" --name "$n" \
+        --out "$WORK/$n.seed-loss.json" --pid "${PID[$n]}" >/dev/null
+done
+"${EVIDENCE[@]}" report "$WORK"/{S,A,B,C,D}.seed-loss.json >/dev/null \
+    || fail "the evidence report at the seed-loss checkpoint found a problem"
 stop S
 mine A 1
 CP=$(checkpoint A B C D); echo "checkpoint: ${CP}"

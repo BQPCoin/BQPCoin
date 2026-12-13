@@ -1848,7 +1848,10 @@ before each payment.
    and check every node's `target` equals it. On the real testnet the
    first period's span sets it, between a quarter and four times the
    genesis target.
-7. **Seed loss.** Stop S, mine a block, checkpoint.
+7. **Seed loss.** Collect S's evidence (step 3 of the evidence below,
+   `--name S --out S.json`) and check it against the others at this
+   checkpoint (`evidence.py report S.json A.json B.json C.json D.json`),
+   then stop S, mine a block, checkpoint.
 8. **Partition.** Split A–B from C–D: restart each with
    `--max-outbound 0` and `--connect` only to its side, A and D with
    `--mine-to` and `--mine-paused`. `wallet unlock` on A again (the
@@ -1883,8 +1886,9 @@ and checks these:
    every active-chain header (`getblockheaders`), the wallet's balances,
    and the process's peak and current memory.
 4. **Report** from all of them on one machine: `evidence.py report
-   S.json A.json B.json C.json D.json --tips *.tips.jsonl --expect
-   C=500000000 --out report.md`. It checks that every node has the same
+   A.json B.json C.json D.json --tips *.tips.jsonl --expect C=500000000
+   --out report.md`, the four nodes running at the end (S stopped at step
+   7, its evidence checked then). It checks that every node has the same
    network, chain ID, network ID and build commit, and the same final
    height, tip, UTXO digest and headers. It recomputes every retarget
    from the recorded header timestamps, with its own copy of the rule
@@ -1901,8 +1905,9 @@ A hosted run at the real PoW should show the proportional calculation,
 `floor(old × span / 85,200)`, which `evidence.py selftest` and
 `tests/testnet.rs` pin on a synthetic schedule: blocks 900 s apart give
 1.5 times the genesis target (`17ff…fffe` on the rehearsal network).
-`scripts/testnet_rehearsal.sh` runs all four steps on its five nodes in
-CI. It also checks the report refuses a changed UTXO digest, a block-144
+`scripts/testnet_rehearsal.sh` runs all four steps in CI: it watches and
+finally collects A to D, and checks S's evidence against the others just
+before stopping it. It also checks the report refuses a changed UTXO digest, a block-144
 target the rule doesn't give, and a wrong expected balance.
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
