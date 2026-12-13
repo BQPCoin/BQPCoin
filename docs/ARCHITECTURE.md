@@ -1866,6 +1866,45 @@ height and tip at each checkpoint, the targets around block 144, each
 node's peak memory and verification caches, and the final tip and UTXO
 digest.
 
+**Recording the evidence.** `scripts/evidence.py` (standard-library
+Python, run on each host next to its node, through `bqpcoin rpc`) records
+and checks these:
+1. **Build** each host's binary with `BQPCOIN_BUILD_COMMIT=$(git rev-parse
+   HEAD) cargo build --release`; `getinfo` then reports `build_commit`,
+   with `version` and the `network_id`.
+2. **Watch** each node's tip for the whole run: `evidence.py watch
+   --datadir DIR --network test --name A --out A.tips.jsonl`. It appends
+   each new tip with the host's clock and rides out restarts. With the
+   hosts' clocks synchronised (NTP), the report turns these into
+   propagation latency, when each node first saw each block.
+3. **Collect** each node's evidence at the end: `evidence.py collect
+   --datadir DIR --network test --name A --out A.json --pid PID`. That is
+   `getinfo`, `gettxoutsetinfo` (height, tip and UTXO digest together),
+   every active-chain header (`getblockheaders`), the wallet's balances,
+   and the process's peak and current memory.
+4. **Report** from all of them on one machine: `evidence.py report
+   S.json A.json B.json C.json D.json --tips *.tips.jsonl --expect
+   C=500000000 --out report.md`. It checks that every node has the same
+   network, chain ID, network ID and build commit, and the same final
+   height, tip, UTXO digest and headers. It recomputes every retarget
+   from the recorded header timestamps, with its own copy of the rule
+   and parameters (`tests/testnet.rs` checks the parameters still match
+   `params.rs`). It reconciles each wallet (confirmed = spendable +
+   immature + reserved = `balance`, and any expected confirmed totals),
+   tabulates memory, caches and propagation, and exits non-zero if any
+   check fails.
+
+The first retarget, at block 144, spans the 142 intervals between blocks
+1 and 143, expected to take 85,200 s. Mined fast, the local rehearsal
+only exercises the clamp at a quarter (`fastest (x1/4)` in the report).
+A hosted run at the real PoW should show the proportional calculation,
+`floor(old × span / 85,200)`, which `evidence.py selftest` and
+`tests/testnet.rs` pin on a synthetic schedule: blocks 900 s apart give
+1.5 times the genesis target (`17ff…fffe` on the rehearsal network).
+`scripts/testnet_rehearsal.sh` runs all four steps on its five nodes in
+CI. It also checks the report refuses a changed UTXO digest, a block-144
+target the rule doesn't give, and a wrong expected balance.
+
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 
 ECC signatures prove nothing once ECDLP ∈ P. Claims must instead prove

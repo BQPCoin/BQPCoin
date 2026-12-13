@@ -25,7 +25,10 @@ FEE=10000
 declare -A PID PORT ID PEAK
 PORT=([S]=19700 [A]=19702 [B]=19704 [C]=19706 [D]=19708)
 
+EVIDENCE=(python3 -I "$(dirname "$0")/evidence.py")
+declare -A WATCH
 cleanup() {
+    for n in "${!WATCH[@]}"; do kill "${WATCH[$n]}" 2>/dev/null || true; done
     for n in "${!PID[@]}"; do kill "${PID[$n]}" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf "$WORK"
@@ -138,6 +141,14 @@ start B --seed "$(pin S)"
 start C --seed "$(pin S)"
 ADDR_C=$(cli C wallet create 2>/dev/null | json "d['address']")
 for n in S A B C; do wait_peers "$n" 1; done
+# Tip watchers for the whole run, as on hosted nodes (they ride out
+# restarts): the report turns them into propagation figures.
+watch_tips() {
+    BQPCOIN="$BIN" "${EVIDENCE[@]}" watch --datadir "$(dir "$1")" "${NET[@]}" --name "$1" \
+        --out "$WORK/$1.tips.jsonl" --interval 0.2 &
+    WATCH[$1]=$!
+}
+for n in A B C; do watch_tips "$n"; done
 [ "$(locked A)" = True ] || fail "A's wallet should be locked"
 
 say "maturity: A's first coinbase is spendable at tip 100, not before"
@@ -152,6 +163,7 @@ echo "A spendable at tip 100: $(spendable A) (wallet still locked: $(locked A))"
 say "a late joiner, D, syncs from the seed"
 t0=$(date +%s.%N)
 start D --seed "$(pin S)"
+watch_tips D
 CP=$(checkpoint S A B C D)
 SYNC=$(python3 -c "print(f'{$(date +%s.%N) - $t0:.2f}')")
 echo "D synced ${CP%% *} blocks in ${SYNC}s"
@@ -234,5 +246,31 @@ for n in A B C D; do
     else hwm="unavailable (no /proc/<pid>/status VmHWM here)"; fi
     echo "$n: peak memory $hwm, verification caches $(info "$n" verification_caches)"
 done
+
+say "evidence: collected from each node and checked by scripts/evidence.py"
+for n in A B C D; do
+    BQPCOIN="$BIN" "${EVIDENCE[@]}" collect --datadir "$(dir "$n")" "${NET[@]}" --name "$n" \
+        --out "$WORK/$n.json" --pid "${PID[$n]}"
+done
+for n in "${!WATCH[@]}"; do kill "${WATCH[$n]}" 2>/dev/null || true; done
+"${EVIDENCE[@]}" report "$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl \
+    --expect C=$((5 * COIN)) --out "$WORK/report.md" >/dev/null \
+    || { cat "$WORK/report.md"; fail "the evidence report found a problem"; }
+grep -E '^\| 144 |^- ok: every retarget|^No tip|tips seen|^\*\*' "$WORK/report.md"
+# The report fails when it should: another UTXO digest on one node, a
+# block-144 target the rule doesn't give, a wrong expected balance.
+tampered() {
+    python3 -I -c "import json,sys; e=json.load(open(sys.argv[1])); exec(sys.argv[3]); json.dump(e, open(sys.argv[2], 'w'))" \
+        "$WORK/$1.json" "$WORK/$1.bad.json" "$2"
+}
+refuses() {
+    if "${EVIDENCE[@]}" report "$@" >/dev/null; then fail "the report accepted: $*"; fi
+}
+tampered B "e['txout']['utxo_digest'] = '00' * 64"
+refuses "$WORK"/{A,B.bad,C,D}.json
+tampered A "e['headers'][144]['target'] = e['headers'][143]['target']"
+refuses "$WORK"/{A.bad,B,C,D}.json
+refuses "$WORK"/{A,B,C,D}.json --expect C=$((4 * COIN))
+echo "and refuses a changed digest, a wrong block-144 target and a wrong balance"
 
 say "testnet rehearsal OK"

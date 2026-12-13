@@ -13,6 +13,9 @@ jobs:
       # independent computation (standard-library Python). Read-only: a
       # mismatch fails, naming the network and field.
       - run: python3 scripts/reference_vectors.py --check tests/vectors.rs
+      # The evidence tool's independent retarget rule on synthetic
+      # schedules (scripts/testnet_rehearsal.sh runs the rest of it).
+      - run: python3 scripts/evidence.py selftest
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
       - run: cargo test --locked

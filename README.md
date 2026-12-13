@@ -296,7 +296,9 @@ and signing domain, with BTC claims disabled on both. Two multi-node
 rehearsals run in CI: `scripts/rehearsal.sh` on regtest, and
 `scripts/testnet_rehearsal.sh` under the testnet's rules (100-block
 maturity, a retarget at block 144) with a cheap PoW
-(`--network test-rehearsal`), as the hosted runbook runs them.
+(`--network test-rehearsal`), as the hosted runbook runs them, recording
+and checking its evidence with `scripts/evidence.py`, the hosted run's
+tool.
 
 The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
 are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use
