@@ -262,18 +262,25 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     println!("  horizon:    {days} days, {runs} runs (seed {seed})\n");
     let supply = difficulty::total_supply(&params) as f64;
     let last_change = phases.last().map_or(0.0, |q| q.from_seconds);
-    let mut settled_days = vec![];
-    let mut settled_height = vec![];
-    let mut settled_coins = vec![];
-    let mut first_retarget = vec![];
-    let mut longest = vec![];
+    let horizon = days * day;
+    let since = if last_change > 0.0 {
+        format!("hour {}", last_change / 3600.0)
+    } else {
+        "the start".to_string()
+    };
+    // Times over every run, a run that never got there counting as beyond
+    // the horizon; heights and coins only among the runs that settled.
+    let (mut first_retarget, mut settled_after, mut first_block, mut gap) =
+        (vec![], vec![], vec![], vec![]);
+    let (mut settled_height, mut settled_blocks, mut settled_coins, mut longest) =
+        (vec![], vec![], vec![], vec![]);
     let (mut stalled, mut held, mut lead) = (0u64, 0u64, 0f64);
     for i in 0..runs {
         let run = difficulty::simulate(&SimConfig {
             params: &params,
             eval_ms,
             phases: &phases,
-            max_seconds: days * day,
+            max_seconds: horizon,
             max_blocks: 50_000_000,
             seed: seed.wrapping_add(i),
         });
@@ -298,18 +305,30 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             }
             println!();
         }
-        if let Some(q) = run.periods.iter().find(|q| q.complete) {
-            first_retarget.push(q.end);
-        }
-        if let Some(q) = run.settled(&params, last_change) {
-            // Coins mined between the last change and settling.
-            let changed = run.times.partition_point(|&t| t <= last_change) as u32;
-            settled_days.push((q.start - last_change) / day);
-            settled_height.push(q.first_height as f64);
-            settled_coins.push(
-                (difficulty::issued_before(&params, q.first_height)
-                    - difficulty::issued_before(&params, changed.max(1))) as f64,
-            );
+        let never = f64::INFINITY;
+        first_retarget.push(
+            run.periods
+                .iter()
+                .find(|q| q.complete)
+                .map_or(never, |q| q.end),
+        );
+        // The first block after the last change, and the blocks before it.
+        let changed = run.times.partition_point(|&t| t <= last_change);
+        first_block.push(run.times.get(changed).map_or(never, |t| t - last_change));
+        // Measured to the horizon: a stalled run keeps waiting too.
+        gap.push(run.longest_gap(last_change, horizon));
+        match run.settled(&params, last_change) {
+            Some(q) => {
+                settled_after.push(q.start - last_change);
+                settled_height.push(q.first_height as f64);
+                settled_blocks.push((q.first_height as usize).saturating_sub(changed) as f64);
+                settled_coins.push(
+                    (difficulty::issued_before(&params, q.first_height)
+                        - difficulty::issued_before(&params, (changed as u32).max(1)))
+                        as f64,
+                );
+            }
+            None => settled_after.push(never),
         }
         longest.push(run.longest_period());
         stalled += run.stalled as u64;
@@ -318,43 +337,63 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     }
     let spread = |v: &mut Vec<f64>, f: &dyn Fn(f64) -> String| -> String {
         if v.is_empty() {
-            return "never".into();
+            return "none".into();
         }
         v.sort_by(f64::total_cmp);
-        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-        let (lo, mid, hi) = (f(at(0.05)), f(at(0.5)), f(at(0.95)));
+        let at = |q: f64| {
+            let x = v[((v.len() - 1) as f64 * q).round() as usize];
+            if x.is_infinite() {
+                "beyond the horizon".to_string()
+            } else {
+                f(x)
+            }
+        };
+        let (lo, mid, hi) = (at(0.05), at(0.5), at(0.95));
         if lo == hi {
             mid
         } else {
             format!("{mid} [{lo} to {hi}]")
         }
     };
-    let days_fmt = |x: f64| human_secs(x * day);
-    println!("over {runs} runs, median [5% to 95%]:");
+    let n_settled = settled_height.len();
     println!(
-        "  first retarget after     {}{}",
-        spread(&mut first_retarget, &human_secs),
-        if (first_retarget.len() as u64) < runs {
-            format!(" ({} of {runs} runs reach it)", first_retarget.len())
-        } else {
-            String::new()
-        }
+        "over {runs} runs, median [5% to 95%]; a run that never got there counts as beyond the horizon:"
     );
-    let n_settled = settled_days.len();
     println!(
-        "  settled ({:.0} to {:.0} s blocks) {} after {}, at block {}, in {n_settled} of {runs} runs",
+        "  first retarget after          {}",
+        spread(&mut first_retarget, &human_secs)
+    );
+    println!(
+        "  settled ({:.0} to {:.0} s blocks)  {} after {since}; {n_settled} of {runs} runs settled",
         0.75 * spacing,
         spacing * 4.0 / 3.0,
-        spread(&mut settled_days, &days_fmt),
-        if last_change > 0.0 {
-            format!("hour {}", last_change / 3600.0)
-        } else {
-            "the start".into()
-        },
-        spread(&mut settled_height, &|x| format!("{x:.0}")),
+        spread(&mut settled_after, &human_secs),
+    );
+    if last_change > 0.0 {
+        println!(
+            "  first block after {since}     {}",
+            spread(&mut first_block, &human_secs)
+        );
+    }
+    println!(
+        "  longest wait for a block after {since}: {}",
+        spread(&mut gap, &human_secs)
     );
     println!(
-        "  mined until settled      {}",
+        "  longest retarget period       {}",
+        spread(&mut longest, &human_secs)
+    );
+    println!("among the {n_settled} runs that settled:");
+    println!(
+        "  settled at block              {}",
+        spread(&mut settled_height, &|x| format!("{x:.0}"))
+    );
+    println!(
+        "  blocks mined until settled    {}",
+        spread(&mut settled_blocks, &|x| format!("{x:.0}"))
+    );
+    println!(
+        "  coins mined until settled     {}",
         spread(&mut settled_coins, &|x| format!(
             "{:.0} BQP ({:.3}% of supply)",
             x / bqpcoin::tx::COIN as f64,
@@ -362,14 +401,10 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         ))
     );
     println!(
-        "  longest period           {}",
-        spread(&mut longest, &human_secs)
-    );
-    println!(
-        "  timestamps ahead of time up to {}; {held} blocks held for being over 2 h ahead",
+        "timestamps ahead of real time up to {}; {held} blocks held for being over 2 h ahead",
         human_secs(lead)
     );
-    println!("  stalled (no cores left)  {stalled} of {runs} runs");
+    println!("stalled (no cores left within the horizon): {stalled} of {runs} runs");
 }
 
 /// Seconds as the largest sensible unit.

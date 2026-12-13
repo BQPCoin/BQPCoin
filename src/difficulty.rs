@@ -90,9 +90,10 @@ pub struct Run {
     /// When each block was published, in real seconds since mining
     /// started; `times[0]` is 0.
     pub times: Vec<f64>,
-    /// Real time of the last block (or the end of the run, if stalled).
+    /// Real time the last block was published.
     pub seconds: f64,
-    /// The schedule ended with no cores: no further block is ever found.
+    /// The schedule's final phase, which has no cores, began within the
+    /// horizon: no further block is ever found.
     pub stalled: bool,
     /// The furthest any timestamp ran ahead of real time, in seconds.
     pub max_lead: f64,
@@ -105,17 +106,36 @@ impl Run {
         self.stamps.len() as u32 - 1
     }
 
-    /// The first period starting at or after `since` (seconds) whose mean
-    /// interval was within a factor of 4/3 of the target spacing (450–800 s
-    /// for 600 s blocks): where the difficulty matched the network again
-    /// after the schedule's last change at `since`.
+    /// The first finished period starting at or after `since` (seconds)
+    /// whose mean interval was within a factor of 4/3 of the target spacing
+    /// (450–800 s for 600 s blocks): where the difficulty matched the
+    /// network again after the schedule's last change at `since`. An
+    /// unfinished period never counts, however its blocks so far look.
     pub fn settled(&self, params: &Params, since: f64) -> Option<&Period> {
         let s = params.target_spacing_secs as f64;
         self.periods.iter().find(|p| {
-            p.start >= since
-                && p.blocks > 0
+            p.complete
+                && p.start >= since
                 && (0.75 * s..=s * 4.0 / 3.0).contains(&p.mean_interval())
         })
+    }
+
+    /// The longest wait between published blocks after `since` (seconds),
+    /// counting the wait from the last block to `end` (the horizon).
+    pub fn longest_gap(&self, since: f64, end: f64) -> f64 {
+        let after: Vec<f64> = self.times.iter().copied().filter(|&t| t > since).collect();
+        let mut prev = self
+            .times
+            .iter()
+            .copied()
+            .filter(|&t| t <= since)
+            .fold(0.0, f64::max);
+        let mut gap = 0.0f64;
+        for t in after.iter().copied().chain([end]) {
+            gap = gap.max(t - prev);
+            prev = t;
+        }
+        gap
     }
 
     /// The longest period, in real seconds.
@@ -201,7 +221,7 @@ pub fn simulate(cfg: &SimConfig) -> Run {
             let start = (height - interval).max(1) as usize;
             let span = stamps[height as usize - 1].saturating_sub(stamps[start]);
             target = p.next_target(target, span, p.retarget_intervals(height));
-            period.complete = true;
+            debug_assert!(period.complete);
             periods.push(period);
             period = Period {
                 first_height: height,
@@ -212,11 +232,13 @@ pub fn simulate(cfg: &SimConfig) -> Run {
                 complete: false,
             };
         }
-        // Evaluations this block needs, spent across the schedule.
+        // Evaluations this block needs, spent across the schedule up to
+        // the horizon. A stall is reaching the schedule's final, empty
+        // phase within the horizon; running out of horizon is not one.
         let mut work = rng.exponential() * evals_per_block(target);
         let mut found = None;
         let mut now = t;
-        loop {
+        while now <= cfg.max_seconds {
             while phase + 1 < cfg.phases.len() && cfg.phases[phase + 1].from_seconds <= now {
                 phase += 1;
             }
@@ -242,9 +264,6 @@ pub fn simulate(cfg: &SimConfig) -> Run {
             now = next;
         }
         let Some(mut at) = found else { break };
-        if at > cfg.max_seconds {
-            break;
-        }
         // An honest timestamp: the current second, or one past the median
         // time past if that is later.
         let mtp = median_time_past(&stamps, p.median_time_span);
@@ -255,12 +274,19 @@ pub fn simulate(cfg: &SimConfig) -> Run {
             at = (stamp - MAX_FUTURE_BLOCK_TIME - p.genesis_time) as f64;
             held += 1;
         }
+        // Published after the horizon: not part of this run.
+        if at > cfg.max_seconds {
+            break;
+        }
         max_lead = max_lead.max(stamp as f64 - (p.genesis_time as f64 + at));
         stamps.push(stamp);
         times.push(at);
         t = at;
         period.blocks += 1;
         period.end = t;
+        // The period is finished once its last block is published, even if
+        // the run stops before the next one starts.
+        period.complete = (height + 1).is_multiple_of(interval);
     }
     if period.blocks > 0 {
         periods.push(period);
@@ -482,8 +508,12 @@ mod tests {
             retarget_interval: 100_000,
             ..Params::mainnet()
         };
+        const SECONDS: f64 = 1e9;
         for (p, c, held) in [(&long, 1e6, true), (&p, 1e6, false), (&p, 1.2, false)] {
-            let run = simulate(&cfg(p, &cores(c), 60_000, 5));
+            let run = simulate(&SimConfig {
+                max_seconds: SECONDS,
+                ..cfg(p, &cores(c), 60_000, 5)
+            });
             assert_eq!(run.held > 0, held, "{c} cores");
             assert_eq!(run.max_lead > 0.0, c > 1.2, "{c} cores");
             for h in 1..run.stamps.len() {
@@ -492,8 +522,73 @@ mod tests {
                 assert_eq!(run.stamps[h], wall.max(mtp + 1), "{c} cores, height {h}");
                 assert!(run.stamps[h] <= wall + MAX_FUTURE_BLOCK_TIME);
                 assert!(run.times[h] >= run.times[h - 1]);
+                assert!(run.times[h] <= SECONDS);
             }
         }
+    }
+
+    #[test]
+    fn only_a_finished_period_settles() {
+        let p = Params::mainnet();
+        let c = calibrated(&p);
+        // A horizon of 518.4 s: one block, a period barely begun.
+        let run = simulate(&SimConfig {
+            max_seconds: 518.4,
+            ..cfg(&p, &cores(c), u32::MAX, 1)
+        });
+        assert_eq!(run.height(), 1);
+        assert!(!run.periods[0].complete);
+        assert_eq!(run.settled(&p, 0.0), None);
+        // Stopping at block 2,015, the first period's last, finishes it
+        // although height 2,016 never starts.
+        let run = simulate(&cfg(&p, &cores(c), 2015, 1));
+        assert_eq!(run.periods.len(), 1);
+        assert!(run.periods[0].complete);
+        assert_eq!(run.settled(&p, 0.0), run.periods.first());
+    }
+
+    #[test]
+    fn a_stall_is_only_one_inside_the_horizon() {
+        // One hundredth of a core (no block for hours), then none from
+        // hour 1: a stall only if the run lasts past hour 1.
+        let p = Params::mainnet();
+        let phases = [
+            Phase {
+                from_seconds: 0.0,
+                cores: 0.01,
+            },
+            Phase {
+                from_seconds: 3600.0,
+                cores: 0.0,
+            },
+        ];
+        for (horizon, stalled) in [(864.0, false), (3599.0, false), (3601.0, true)] {
+            let run = simulate(&SimConfig {
+                max_seconds: horizon,
+                ..cfg(&p, &phases, u32::MAX, 1)
+            });
+            assert_eq!(run.height(), 0);
+            assert_eq!(run.stalled, stalled, "horizon {horizon}");
+        }
+    }
+
+    #[test]
+    fn a_held_block_published_after_the_horizon_is_left_out() {
+        let long = Params {
+            retarget_interval: 100_000,
+            ..Params::mainnet()
+        };
+        let run = simulate(&SimConfig {
+            max_seconds: 86.4,
+            ..cfg(&long, &cores(1e6), u32::MAX, 1)
+        });
+        assert!(run.held > 0);
+        assert!(
+            run.times.iter().all(|&t| t <= 86.4),
+            "{:?}",
+            run.times.last()
+        );
+        assert!(run.seconds <= 86.4);
     }
 
     #[test]

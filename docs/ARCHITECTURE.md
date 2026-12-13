@@ -1073,8 +1073,9 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   **[decision]** Set this to the intended launch hash rate before any real
   launch. The genesis timestamp no longer affects difficulty, but should
   still be set at launch. The simulation below makes the stronger case for
-  a per-block difficulty algorithm, which adapts within hours instead of
-  2,016-block periods.
+  a per-block difficulty algorithm, which would aim to adapt within hours
+  instead of 2,016-block periods. That is a goal, not simulated here: a
+  per-block rule still adjusts only when a block arrives.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
@@ -1096,9 +1097,14 @@ instant propagation and no strategic miners: no timestamp games, no miners
 hopping between chains as difficulty lags.
 
 All figures are medians of 100 runs at 176 ms an evaluation, over ten
-years. "Settled" is the first retarget period, after the schedule's last
-change, whose blocks average 450–800 s; "mined" is the coins issued
-between that change and settling, against the total supply.
+years. "Settled" (back to the target cadence) is the first *finished*
+retarget period, after the schedule's last change, whose blocks average
+450–800 s; "mined" is the coins issued between that change and settling,
+against the total supply. The command counts a run that never gets there
+as beyond the horizon in its time figures, and gives heights and coins
+among the runs that settled, with their count. Here every scenario either
+settled in all 100 runs or in none, so the medians below are over all
+runs.
 
 **A launch network of constant size** (genesis assumes 1.2 cores):
 
@@ -1129,22 +1135,29 @@ between that change and settling, against the total supply.
 
 **A network that changes size** (the testnet's 144-block window is also
 what mainnet would get from that window alone, since the floor is never
-reached here):
+reached here). "Blocks" are those mined between the change and settling;
+"longest wait" is the longest time between blocks after the change, to
+the ten-year horizon:
 
-| Change | Mainnet (2,016-block window): settled after | longest period | Testnet (144): settled after | longest period |
-|---|---:|---:|---:|---:|
-| 1.2 → 1,000 cores at day 30 | 5.7 days, 2.33% mined | 15 days | 12 h, 0.18% mined | 36 h |
-| 1,000 → 100 at day 10 (−90%) | 132 days | 102 days | 7.3 days | 5.4 days |
-| 1,000 → 10 at day 10 (−99%) | 3.9 years | 2.7 years | 81 days | 49 days |
-| 1,000 → 1 at day 10 (−99.9%) | not in 10 years | 10 years | 2.2 years | 487 days |
-| 1,000 → 0.1 at day 10 | not in 10 years | — | not in 10 years | — |
+| Change | Mainnet (2,016): settled after | blocks | longest wait | Testnet (144): settled after | blocks | longest wait |
+|---|---:|---:|---:|---:|---:|---:|
+| 1.2 → 1,000 cores at day 30 | 5.7 days, 2.33% mined | 9,792 | 2.3 h | 12 h, 0.18% mined | 748 | 2.4 h |
+| 1,000 → 100 at day 10 (−90%) | 132 days | 3,412 | 12.6 h | 7.3 days | 214 | 8.1 h |
+| 1,000 → 10 at day 10 (−99%) | 3.9 years | 7,444 | 5.3 days | 81 days | 500 | 3.4 days |
+| 1,000 → 1 at day 10 (−99.9%) | not in 10 years | — | 45 days | 2.2 years | 646 | 34 days |
+| 1,000 → 0.1 at day 10 | not in 10 years | — | 296 days | not in 10 years | — | 304 days |
+
+(A steady network's longest wait over ten years is about 2.3 h: the tail
+of the exponential, not a fault.)
 
 **Miners leaving is the larger risk.** The retarget only runs once a
 period's blocks are mined, at the old difficulty. A small early network is
 exactly where a burst of rented hash rate can arrive, mine through the
-cheap periods and leave: on mainnet, a 99% drop after launch then freezes
-the chain for about four years. The testnet recovers about 18× faster and
-still takes over two years from a 99.9% drop. Choosing the genesis target
+cheap periods and leave: on mainnet, a 99% drop after launch then takes
+about 3.9 years to return to the target cadence. The chain doesn't stop:
+7,444 blocks come over those years, the first about 10 hours after the
+drop, about one every 4.6 hours, with waits of up to about 5 days. The testnet recovers about 18× faster and still takes over two
+years from a 99.9% drop. Choosing the genesis target
 can't fix this; only the retarget rule can.
 
 **[decision]** Before a mainnet launch: replace the 2,016-block retarget
@@ -2804,7 +2817,8 @@ path. That is a policy outcome for the snapshot **[decision]**.
     real wallet keys are used.
 11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
     and network growth"). Simulated: with 2,016-block windows and a 4×
-    clamp, a 99% drop in hash rate after launch leaves mainnet about four
-    years from recovering (the testnet's 144-block window: 81 days). A
+    clamp, a 99% drop in hash rate after launch takes mainnet about 3.9
+    years to return to the target cadence, with blocks about 4.6 hours
+    apart meanwhile (the testnet's 144-block window: 81 days). A
     per-block retarget rule should replace it before a mainnet launch, and
     be judged on departures and strategic miners.
