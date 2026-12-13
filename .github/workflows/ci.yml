@@ -16,6 +16,11 @@ jobs:
       # The evidence tool's independent retarget rule on synthetic
       # schedules (scripts/testnet_rehearsal.sh runs the rest of it).
       - run: python3 scripts/evidence.py selftest
+      # ASERT arithmetic: an independent Python implementation against
+      # Bitcoin Cash's aserti3-2d vectors, and the 128-bit vectors pinned
+      # in tests/asert.rs against it.
+      - run: python3 scripts/asert_reference.py bch tests/data/aserti3-2d
+      - run: python3 scripts/asert_reference.py --check tests/asert.rs
       # The release qualification report on synthetic release directories.
       - run: python3 scripts/qualification_report.py selftest
       - run: cargo clippy --locked --all-targets -- -D warnings

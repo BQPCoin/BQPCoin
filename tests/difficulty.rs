@@ -16,6 +16,9 @@ fn cross_check(p: &Params, phases: &[Phase], seed: u64) -> Vec<u128> {
         max_seconds: f64::INFINITY,
         max_blocks: 90,
         seed,
+        rule: bqpcoin::difficulty::Rule::Window,
+        launch_delay: 0,
+        clock_jitter: 0,
     });
     assert_eq!(run.height(), 90);
     let mut chain = Chain::new(p.clone());

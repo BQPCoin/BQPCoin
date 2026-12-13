@@ -52,6 +52,40 @@ pub struct SimConfig<'a> {
     /// ...or after this many blocks, whichever comes first.
     pub max_blocks: u32,
     pub seed: u64,
+    /// How each block's target is set.
+    pub rule: Rule,
+    /// Seconds from the genesis timestamp to the start of mining. The window
+    /// rule never looks at genesis's time; ASERT anchored at genesis does.
+    pub launch_delay: u64,
+    /// Each block's timestamp is off from the true time by up to this many
+    /// seconds either way (uniform; still subject to the median-time-past
+    /// and two-hour rules). 0 for exact clocks.
+    pub clock_jitter: u64,
+}
+
+/// How a simulated chain sets each block's target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// The network's rule today: a retarget every `retarget_interval`
+    /// blocks, clamped 4× ([`Params::next_target`]).
+    Window,
+    /// ASERT (src/asert.rs, not consensus): an exponential adjustment at
+    /// every block towards the ideal schedule, by `half_life` seconds.
+    Asert { half_life: u64, anchor: Anchor },
+}
+
+/// The block ASERT's schedule is measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// Genesis, with its parent's time taken as one spacing before the
+    /// genesis timestamp: a launch after the genesis timestamp counts as
+    /// the chain being behind, so early blocks get easier by a factor of 2
+    /// per half-life of delay, down to the floor.
+    Genesis,
+    /// Block 1 (mined at the genesis target), with its parent's time taken
+    /// as one spacing before block 1's own: the schedule starts when mining
+    /// does.
+    FirstBlock,
 }
 
 /// One retarget period: the blocks mined at one target.
@@ -99,6 +133,10 @@ pub struct Run {
     pub max_lead: f64,
     /// Blocks held because their timestamp was too far ahead.
     pub held: u32,
+    /// The target of each block by height: `targets[0]` is genesis's, and
+    /// if the run ended while searching, the last entry is the target the
+    /// next block would have needed.
+    pub targets: Vec<Target>,
 }
 
 impl Run {
@@ -141,6 +179,97 @@ impl Run {
         Some(gap)
     }
 
+    /// The expected interval for the next block, from `since` on: one point
+    /// at `since` (the target pending then) and one at each block published
+    /// after it (the target of the block after it), as (time, seconds). An
+    /// empty network's expected interval is infinite.
+    pub fn expected_intervals(&self, cfg: &SimConfig, since: f64) -> Vec<(f64, f64)> {
+        let per_core = 1000.0 / cfg.eval_ms;
+        let expected = |h: usize, t: f64| -> Option<(f64, f64)> {
+            let target = *self.targets.get(h + 1)?;
+            let rate = cores_at(cfg.phases, t) * per_core;
+            Some((
+                t,
+                if rate > 0.0 {
+                    evals_per_block(target) / rate
+                } else {
+                    f64::INFINITY
+                },
+            ))
+        };
+        let last_before = self.times.partition_point(|&t| t <= since) - 1;
+        let mut out: Vec<(f64, f64)> = expected(last_before, since).into_iter().collect();
+        for h in last_before + 1..self.times.len() {
+            out.extend(expected(h, self.times[h]));
+        }
+        out
+    }
+
+    /// How the run recovered after `since` (see [`Recovery`]); `sustain` is
+    /// how long the expected interval must stay in band.
+    pub fn recovery(&self, cfg: &SimConfig, since: f64, sustain: f64) -> Recovery {
+        let s = cfg.params.target_spacing_secs as f64;
+        let band = 0.75 * s..=s * 4.0 / 3.0;
+        let end = if cfg.max_seconds.is_finite() {
+            cfg.max_seconds
+        } else {
+            self.seconds
+        };
+        let points = self.expected_intervals(cfg, since);
+        let ok: Vec<bool> = points.iter().map(|(_, e)| band.contains(e)).collect();
+        // The next out-of-band point at or after each point.
+        let mut next_bad = vec![usize::MAX; points.len() + 1];
+        for i in (0..points.len()).rev() {
+            next_bad[i] = if ok[i] { next_bad[i + 1] } else { i };
+        }
+        let first = (0..points.len())
+            .find(|&i| ok[i])
+            .map(|i| points[i].0 - since);
+        let sustained = (0..points.len())
+            .find(|&i| {
+                let t = points[i].0;
+                let stays = next_bad[i] == usize::MAX || points[next_bad[i]].0 > t + sustain;
+                ok[i] && t + sustain <= end && stays
+            })
+            .map(|i| points[i].0);
+        let published = |to: f64| {
+            self.times
+                .iter()
+                .skip(1)
+                .filter(|&&t| t > since && t <= to)
+                .count() as u32
+        };
+        Recovery {
+            first_block: self
+                .times
+                .iter()
+                .copied()
+                .find(|&t| t > since)
+                .map(|t| t - since),
+            first,
+            sustained: sustained.map(|t| t - since),
+            blocks_until_sustained: sustained.map(published),
+            longest_wait: self.longest_gap(since, end),
+            blocks_30_days: (since + 30.0 * 86_400.0 <= end)
+                .then(|| published(since + 30.0 * 86_400.0)),
+        }
+    }
+
+    /// Blocks published in each whole day from `from` to `to` (seconds).
+    pub fn blocks_per_day(&self, from: f64, to: f64) -> Vec<u32> {
+        let days = ((to - from) / 86_400.0).floor().max(0.0) as usize;
+        let mut out = vec![0u32; days];
+        for &t in self.times.iter().skip(1) {
+            if t > from {
+                let d = ((t - from) / 86_400.0) as usize;
+                if d < days {
+                    out[d] += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// The longest finished period, in real seconds; `None` if no period
     /// finished. An unfinished period ends at its last block, so its
     /// duration says nothing about how long the run went on waiting.
@@ -151,6 +280,40 @@ impl Run {
             .map(|p| p.end - p.start)
             .reduce(f64::max)
     }
+}
+
+/// Cores mining at `t` seconds after mining started (0 before the first
+/// phase).
+pub fn cores_at(phases: &[Phase], t: f64) -> f64 {
+    phases
+        .iter()
+        .rev()
+        .find(|q| q.from_seconds <= t)
+        .map_or(0.0, |q| q.cores)
+}
+
+/// How a run recovered after the schedule's last change at `since`,
+/// judged by the *expected* block interval: the evaluations the next block
+/// needs at its target, over the evaluations a second the network then
+/// mines. That is the same measure for every rule, and doesn't depend on
+/// any one block's luck. Times are in seconds after `since`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recovery {
+    /// The first block published after `since`.
+    pub first_block: Option<f64>,
+    /// The first moment the expected interval is within 450–800 s (for
+    /// 600 s blocks): at `since` itself, or at a block after it.
+    pub first: Option<f64>,
+    /// The first moment it is in that band and stays there for `sustain`
+    /// seconds, all within the run.
+    pub sustained: Option<f64>,
+    /// Blocks published between `since` and `sustained`.
+    pub blocks_until_sustained: Option<u32>,
+    /// The longest wait for a block after `since`, to the end of the run.
+    pub longest_wait: Option<f64>,
+    /// Blocks published in the 30 days after `since` (ideal: 4,320 for
+    /// 600 s blocks), if the run lasts that long.
+    pub blocks_30_days: Option<u32>,
 }
 
 /// Expected evaluations for one block at `target`: `2^128 / (target + 1)`.
@@ -209,7 +372,9 @@ pub fn simulate(cfg: &SimConfig) -> Run {
     let mut times = vec![0.0f64];
     let mut periods: Vec<Period> = vec![];
     let mut target = p.genesis_target;
+    let mut targets = vec![p.genesis_target];
     let mut t = 0.0f64;
+    let start = p.genesis_time + cfg.launch_delay;
     let mut period = Period {
         first_height: 1,
         blocks: 0,
@@ -222,11 +387,24 @@ pub fn simulate(cfg: &SimConfig) -> Run {
     let mut phase = 0usize;
     while stamps.len() as u32 <= cfg.max_blocks {
         let height = stamps.len() as u32;
-        // The target for this block, exactly as Chain::expected_target.
-        if height.is_multiple_of(interval) {
-            let start = (height - interval).max(1) as usize;
-            let span = stamps[height as usize - 1].saturating_sub(stamps[start]);
-            target = p.next_target(target, span, p.retarget_intervals(height));
+        let new_period = height.is_multiple_of(interval);
+        target = match cfg.rule {
+            // Exactly as Chain::expected_target.
+            Rule::Window if new_period => {
+                let first = (height - interval).max(1) as usize;
+                let span = stamps[height as usize - 1].saturating_sub(stamps[first]);
+                p.next_target(target, span, p.retarget_intervals(height))
+            }
+            Rule::Window => target,
+            Rule::Asert { half_life, anchor } => {
+                asert_target(p, &stamps, height, half_life, anchor)
+            }
+        };
+        targets.push(target);
+        // Under ASERT the target moves at every block; periods are then
+        // just runs of `retarget_interval` blocks, each reported at its
+        // first block's target.
+        if new_period {
             debug_assert!(period.complete);
             periods.push(period);
             period = Period {
@@ -272,24 +450,31 @@ pub fn simulate(cfg: &SimConfig) -> Run {
         let Some(mut at) = found else { break };
         // Found after the horizon, or later than any header timestamp can
         // say: not part of this run.
-        if at > cfg.max_seconds || at >= (u64::MAX / 2 - p.genesis_time) as f64 {
+        if at > cfg.max_seconds || at >= (u64::MAX / 2 - start) as f64 {
             break;
         }
-        // An honest timestamp: the current second, or one past the median
-        // time past if that is later.
+        // An honest timestamp: the current second (off by the miner's
+        // clock, if jittered), or one past the median time past if that is
+        // later.
         let mtp = median_time_past(&stamps, p.median_time_span);
-        let wall = p.genesis_time + at.floor() as u64;
-        let stamp = wall.max(mtp + 1);
+        let wall = start + at.floor() as u64;
+        let clock = if cfg.clock_jitter == 0 {
+            wall
+        } else {
+            let off = (rng.uniform() * (2 * cfg.clock_jitter + 1) as f64).floor() as u64;
+            (wall + off).saturating_sub(cfg.clock_jitter)
+        };
+        let stamp = clock.max(mtp + 1);
         if stamp > wall + MAX_FUTURE_BLOCK_TIME {
             // Too far ahead for any node: held until it is not.
-            at = (stamp - MAX_FUTURE_BLOCK_TIME - p.genesis_time) as f64;
+            at = (stamp - MAX_FUTURE_BLOCK_TIME - start) as f64;
             held += 1;
         }
         // Published after the horizon, once held: not part of this run.
         if at > cfg.max_seconds {
             break;
         }
-        max_lead = max_lead.max(stamp as f64 - (p.genesis_time as f64 + at));
+        max_lead = max_lead.max(stamp as f64 - (start as f64 + at));
         stamps.push(stamp);
         times.push(at);
         t = at;
@@ -310,15 +495,47 @@ pub fn simulate(cfg: &SimConfig) -> Run {
         stalled,
         max_lead,
         held,
+        targets,
     }
+}
+
+/// The ASERT target for block `height` (its tip at `height - 1`).
+fn asert_target(p: &Params, stamps: &[u64], height: u32, half_life: u64, anchor: Anchor) -> Target {
+    let tip = height - 1;
+    let spacing = p.target_spacing_secs;
+    let (anchor_height, parent_time) = match anchor {
+        Anchor::Genesis => (0, p.genesis_time - spacing),
+        // Block 1 is mined at the genesis target; the schedule starts there.
+        Anchor::FirstBlock if height <= 1 => return p.genesis_target,
+        Anchor::FirstBlock => (1, stamps[1] - spacing),
+    };
+    crate::asert::next_target(
+        p.genesis_target,
+        p.pow_limit,
+        anchor_height,
+        parent_time,
+        tip,
+        stamps[tip as usize],
+        spacing,
+        half_life,
+    )
 }
 
 /// Median of the last `span` timestamps (fewer near genesis), as
 /// `Chain::median_time_past` computes it.
 fn median_time_past(stamps: &[u64], span: usize) -> u64 {
-    let mut last: Vec<u64> = stamps[stamps.len().saturating_sub(span)..].to_vec();
-    last.sort_unstable();
-    last[last.len() / 2]
+    let last = &stamps[stamps.len().saturating_sub(span)..];
+    if last.len() <= 16 {
+        // The usual case (span 11): sort on the stack.
+        let mut buf = [0u64; 16];
+        buf[..last.len()].copy_from_slice(last);
+        let sorted = &mut buf[..last.len()];
+        sorted.sort_unstable();
+        return sorted[sorted.len() / 2];
+    }
+    let mut v = last.to_vec();
+    v.sort_unstable();
+    v[v.len() / 2]
 }
 
 /// splitmix64, as the block-race simulator uses.
@@ -386,6 +603,9 @@ mod tests {
             max_seconds: f64::INFINITY,
             max_blocks: blocks,
             seed,
+            rule: Rule::Window,
+            launch_delay: 0,
+            clock_jitter: 0,
         }
     }
 
@@ -676,6 +896,229 @@ mod tests {
         let two = simulate(&cfg(&p, &cores(calibrated(&p)), 2 * 2016, 1));
         let first = &two.periods[0];
         assert!(two.longest_period().unwrap() >= first.end - first.start);
+    }
+
+    fn asert(h: u64, anchor: Anchor) -> Rule {
+        Rule::Asert {
+            half_life: h * 3600,
+            anchor,
+        }
+    }
+
+    #[test]
+    fn asert_targets_are_the_asert_modules() {
+        // Every simulated target, recomputed from the run's own timestamps
+        // with src/asert.rs, under both anchors, a launch delay and a
+        // changing network.
+        let p = Params::mainnet();
+        let phases = [
+            Phase {
+                from_seconds: 0.0,
+                cores: 50.0,
+            },
+            Phase {
+                from_seconds: 86_400.0,
+                cores: 0.3,
+            },
+        ];
+        for anchor in [Anchor::FirstBlock, Anchor::Genesis] {
+            let run = simulate(&SimConfig {
+                rule: asert(12, anchor),
+                launch_delay: 3 * 86_400,
+                max_seconds: 10.0 * 86_400.0,
+                ..cfg(&p, &phases, u32::MAX, 7)
+            });
+            assert!(run.height() > 500, "{}", run.height());
+            for h in 1..=run.height() as usize {
+                let want = match anchor {
+                    Anchor::FirstBlock if h == 1 => p.genesis_target,
+                    Anchor::FirstBlock => crate::asert::next_target(
+                        p.genesis_target,
+                        p.pow_limit,
+                        1,
+                        run.stamps[1] - 600,
+                        h as u32 - 1,
+                        run.stamps[h - 1],
+                        600,
+                        12 * 3600,
+                    ),
+                    Anchor::Genesis => crate::asert::next_target(
+                        p.genesis_target,
+                        p.pow_limit,
+                        0,
+                        p.genesis_time - 600,
+                        h as u32 - 1,
+                        run.stamps[h - 1],
+                        600,
+                        12 * 3600,
+                    ),
+                };
+                assert_eq!(run.targets[h], want, "{anchor:?}, height {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn asert_holds_a_calibrated_network_on_schedule() {
+        let p = Params::mainnet();
+        let c = calibrated(&p);
+        let run = simulate(&SimConfig {
+            rule: asert(12, Anchor::FirstBlock),
+            max_seconds: 365.0 * 86_400.0,
+            ..cfg(&p, &cores(c), u32::MAX, 3)
+        });
+        // A year of blocks within 1%, and no target ever far from genesis.
+        let ideal = 365.0 * 86_400.0 / 600.0;
+        assert!(
+            (run.height() as f64 / ideal - 1.0).abs() < 0.01,
+            "{}",
+            run.height()
+        );
+        for &t in &run.targets[1..] {
+            let r = t as f64 / p.genesis_target as f64;
+            assert!((0.7..1.4).contains(&r), "{r}");
+        }
+        let steady = cores(c);
+        let rec = run.recovery(&cfg(&p, &steady, u32::MAX, 3), 0.0, 7.0 * 86_400.0);
+        assert_eq!(rec.first, Some(0.0));
+    }
+
+    #[test]
+    fn asert_recovers_from_a_99_percent_drop_in_about_four_days() {
+        // 1,000 cores, then 10 from day 30: a 12-hour half-life brings the
+        // expected interval back into 450–800 s in about 4 days (an
+        // independent Python model of the same rule gave 4.0); the window
+        // rule takes years.
+        let p = Params::mainnet();
+        let phases = [
+            Phase {
+                from_seconds: 0.0,
+                cores: 1000.0,
+            },
+            Phase {
+                from_seconds: 30.0 * 86_400.0,
+                cores: 10.0,
+            },
+        ];
+        let since = 30.0 * 86_400.0;
+        let mut firsts = vec![];
+        for seed in 0..40 {
+            let c = SimConfig {
+                rule: asert(12, Anchor::FirstBlock),
+                max_seconds: 120.0 * 86_400.0,
+                ..cfg(&p, &phases, u32::MAX, seed)
+            };
+            let r = simulate(&c).recovery(&c, since, 7.0 * 86_400.0);
+            firsts.push(r.first.unwrap() / 86_400.0);
+            assert!(r.sustained.is_some());
+        }
+        firsts.sort_by(f64::total_cmp);
+        let median = firsts[20];
+        assert!((3.6..4.5).contains(&median), "{median}");
+        let c = SimConfig {
+            max_seconds: 120.0 * 86_400.0,
+            ..cfg(&p, &phases, u32::MAX, 1)
+        };
+        assert_eq!(simulate(&c).recovery(&c, since, 7.0 * 86_400.0).first, None);
+    }
+
+    #[test]
+    fn a_launch_delay_matters_only_with_a_genesis_anchor() {
+        let p = Params::mainnet();
+        let c = calibrated(&p);
+        let first_day = |anchor, delay| {
+            let run = simulate(&SimConfig {
+                rule: asert(12, anchor),
+                launch_delay: delay,
+                max_seconds: 86_400.0,
+                ..cfg(&p, &cores(c), u32::MAX, 5)
+            });
+            run.height()
+        };
+        let base = first_day(Anchor::FirstBlock, 0);
+        assert_eq!(first_day(Anchor::FirstBlock, 30 * 86_400), base);
+        assert_eq!(first_day(Anchor::Genesis, 0), base);
+        // 30 days late: genesis-anchored ASERT is 60 half-lives behind, so
+        // it mines at the floor (16× easier) until it catches up.
+        assert!(
+            first_day(Anchor::Genesis, 30 * 86_400) > 10 * base,
+            "{}",
+            first_day(Anchor::Genesis, 30 * 86_400)
+        );
+        // The window rule never looks at genesis's time.
+        let window = |delay| {
+            simulate(&SimConfig {
+                launch_delay: delay,
+                max_seconds: 86_400.0,
+                ..cfg(&p, &cores(c), u32::MAX, 5)
+            })
+            .height()
+        };
+        assert_eq!(window(0), window(30 * 86_400));
+    }
+
+    #[test]
+    fn jittered_clocks_stay_within_the_rules() {
+        let p = Params::mainnet();
+        let c = calibrated(&p);
+        let run = simulate(&SimConfig {
+            rule: asert(12, Anchor::FirstBlock),
+            clock_jitter: 3600,
+            max_seconds: 30.0 * 86_400.0,
+            ..cfg(&p, &cores(c), u32::MAX, 9)
+        });
+        let mut off = 0u64;
+        for h in 1..run.stamps.len() {
+            let wall = p.genesis_time + run.times[h].floor() as u64;
+            let mtp = median_time_past(&run.stamps[..h], 11);
+            assert!(run.stamps[h] > mtp);
+            assert!(
+                run.stamps[h] <= wall + 3600 || run.stamps[h] == mtp + 1,
+                "{h}"
+            );
+            assert!(run.stamps[h] + 3600 >= wall, "{h}");
+            off = off.max(run.stamps[h].abs_diff(wall));
+        }
+        assert!(off > 3000, "jitter used: {off}");
+    }
+
+    #[test]
+    fn recovery_and_daily_counts_on_a_known_run() {
+        let p = Params::mainnet();
+        let steady = cores(calibrated(&p));
+        let cf = SimConfig {
+            max_seconds: 20.0 * 86_400.0,
+            ..cfg(&p, &steady, u32::MAX, 2)
+        };
+        let run = simulate(&cf);
+        let days = run.blocks_per_day(0.0, 20.0 * 86_400.0);
+        assert_eq!(days.len(), 20);
+        let in_days: u32 = days.iter().sum();
+        assert_eq!(
+            in_days as usize,
+            run.times
+                .iter()
+                .skip(1)
+                .filter(|&&t| t <= 20.0 * 86_400.0)
+                .count()
+        );
+        // Calibrated: in band from the start, for good.
+        let r = run.recovery(&cf, 0.0, 7.0 * 86_400.0);
+        assert_eq!(
+            (r.first, r.sustained, r.blocks_until_sustained),
+            (Some(0.0), Some(0.0), Some(0))
+        );
+        assert_eq!(r.blocks_30_days, None, "the run is only 20 days");
+        // Too short to sustain 30 days.
+        assert_eq!(run.recovery(&cf, 0.0, 30.0 * 86_400.0).sustained, None);
+        // No cores: never in band.
+        let empty = cores(0.0);
+        let none = SimConfig {
+            max_seconds: 86_400.0,
+            ..cfg(&p, &empty, u32::MAX, 2)
+        };
+        let r = simulate(&none).recovery(&none, 0.0, 3600.0);
+        assert_eq!((r.first, r.first_block), (None, None));
     }
 
     #[test]
