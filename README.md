@@ -71,6 +71,12 @@ an output can never be reinterpreted under a different parameter set.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
   signatures, PoW and its Grover cost model, P2P transport, BTC migration
   by key-possession proof), v0.1 parameters, open decisions and research problems.
+* **[docs/OPERATING.md](docs/OPERATING.md)**: running a testnet node:
+  verifying and installing a release, the data directory, backups,
+  recovery and upgrades.
+* **[docs/RELEASE.md](docs/RELEASE.md)**: how a testnet release is built
+  (reproducibly, on x86-64 and ARM64, with build provenance), qualified and
+  signed off.
 
 ## Quick start
 
@@ -230,6 +236,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
+| `src/pow_quantum.rs` | Grover mining cost model and block race (`bqpcoin pow-quantum`; not consensus) |
+| `src/difficulty.rs` | Retarget simulation under a changing network (`bqpcoin difficulty-sim`; not consensus) |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
 | `src/rpc.rs` | The node's JSON-RPC: HTTP on loopback with a cookie, the wallet (lock/unlock with a timeout), policies, co-signing, raw transactions; and its client |
 | `src/wallet_file.rs` | The wallet file: public data in the clear, seed and preimages sealed with ChaCha20-Poly1305 under an Argon2id passphrase key |

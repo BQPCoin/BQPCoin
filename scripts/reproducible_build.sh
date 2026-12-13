@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Builds the release binary from the committed source, in a way anyone can
+# repeat byte for byte: the same commit, Rust toolchain and architecture
+# give the same binary, whatever directory or machine builds it.
+#
+#   scripts/reproducible_build.sh [--check] [OUTDIR]
+#
+# Builds from `git archive HEAD` (the tracked files at HEAD; a checkout
+# with uncommitted changes is refused) in a fresh directory, with:
+#   * the lock file (`--locked`) and no incremental compilation;
+#   * the rustflags from .cargo/config.toml plus path remapping, so neither
+#     the build directory nor CARGO_HOME ends up in the binary;
+#   * BQPCOIN_BUILD_COMMIT set to the commit (`rpc getinfo` reports it) and
+#     SOURCE_DATE_EPOCH to its commit time.
+# With --check it builds twice, in two differently named directories, and
+# fails unless the binaries are identical.
+#
+# Writes to OUTDIR (default dist/): bqpcoin-VERSION-ARCH-linux, its
+# .sha256, and a .buildinfo naming the commit, toolchain and flags.
+set -euo pipefail
+
+check=0
+if [ "${1:-}" = "--check" ]; then
+    check=1
+    shift
+fi
+root=$(git rev-parse --show-toplevel)
+out=$(realpath -m "${1:-$root/dist}")
+cd "$root"
+
+if ! git diff --quiet HEAD --; then
+    echo "reproducible_build: uncommitted changes; build from a clean checkout" >&2
+    exit 1
+fi
+
+commit=$(git rev-parse HEAD)
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+config_flags=$(python3 -c 'import tomllib; print(" ".join(tomllib.load(open(".cargo/config.toml", "rb"))["build"]["rustflags"]))')
+arch=$(uname -m)
+cargo_home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+name="bqpcoin-$version-$arch-linux"
+
+export SOURCE_DATE_EPOCH
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+export BQPCOIN_BUILD_COMMIT=$commit
+export CARGO_INCREMENTAL=0
+export LC_ALL=C TZ=UTC
+unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+# build DIR: builds HEAD under DIR and prints the binary's path.
+build() {
+    local dir=$1
+    mkdir -p "$dir/src"
+    git archive HEAD | tar -x -C "$dir/src"
+    (
+        cd "$dir/src"
+        RUSTFLAGS="$config_flags --remap-path-prefix=$dir/src=/bqpcoin --remap-path-prefix=$cargo_home=/cargo" \
+            cargo build --quiet --locked --release --target-dir "$dir/target" >&2
+    )
+    echo "$dir/target/release/bqpcoin"
+}
+
+first=$(build "$work/a")
+if [ "$check" = 1 ]; then
+    second=$(build "$work/second-build")
+    a=$(sha256sum "$first" | cut -d' ' -f1)
+    b=$(sha256sum "$second" | cut -d' ' -f1)
+    if [ "$a" != "$b" ]; then
+        echo "reproducible_build: two builds of $commit differ: $a vs $b" >&2
+        exit 1
+    fi
+    echo "reproducible_build: two builds in different directories match"
+fi
+
+mkdir -p "$out"
+cp "$first" "$out/$name"
+(cd "$out" && sha256sum "$name" > "$name.sha256")
+{
+    echo "name:              $name"
+    echo "sha256:            $(cut -d' ' -f1 < "$out/$name.sha256")"
+    echo "commit:            $commit"
+    echo "version:           $version"
+    echo "source_date_epoch: $SOURCE_DATE_EPOCH"
+    echo "rustflags:         $config_flags (+ path remapping)"
+    if [ "$check" = 1 ]; then
+        echo "reproduced:        yes (two builds in different directories matched)"
+    else
+        echo "reproduced:        not checked"
+    fi
+    # The newest glibc symbol version the binary needs.
+    glibc=$(objdump -T "$out/$name" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)
+    echo "glibc:             ${glibc#GLIBC_}"
+    echo "linker:            $(ld --version 2>/dev/null | head -1 || echo unknown)"
+    echo "cargo:             $(cargo -V)"
+    rustc -vV | sed 's/^/rustc /'
+} > "$out/$name.buildinfo"
+cat "$out/$name.sha256"

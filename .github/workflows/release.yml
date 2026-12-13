@@ -1,0 +1,109 @@
+name: Release
+# A tag vVERSION (Cargo.toml's version, e.g. v0.1.0 or v0.1.0-rc.1) builds
+# the Linux binaries for x86-64 and ARM64. Each is built twice in different
+# directories and compared byte for byte (scripts/reproducible_build.sh),
+# tested with the release toolchain, and given a signed build-provenance
+# attestation. Then a *draft* release is opened with the binaries,
+# SHA256SUMS, their build info and a qualification report
+# (scripts/qualification_report.py). A person checks the report's manual
+# gates and publishes it; nothing here publishes.
+#
+# Run by hand (workflow_dispatch), on a branch or even a tag, it builds,
+# tests, attests and uploads the binaries as workflow artifacts, without
+# opening a release: always a dry run. Re-running the release job of a tag
+# run refreshes that tag's draft (after CI finishes, say), never a
+# published release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  # The toolchain release binaries are built with. Rebuilding one to check
+  # it needs this exact version (and the same architecture).
+  RELEASE_TOOLCHAIN: "1.97.0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
+      - name: The tag names Cargo.toml's version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/qualification_report.py tag "$GITHUB_REF_NAME"
+      - name: Build twice and compare
+        run: scripts/reproducible_build.sh --check dist
+      - name: Test with the release toolchain
+        run: cargo test --locked --release
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/bqpcoin-*-linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bqpcoin-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # Only a pushed tag: a manual run, even against a tag, is a dry run.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        # A missing artifact is the report's failure, not a reason to skip
+        # the report.
+        continue-on-error: true
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Wait for CI on the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The tag push starts ordinary CI on this commit too. Wait (up to
+        # about 90 minutes) until every required job has finished; the
+        # report counts anything unfinished as not green.
+        run: |
+          # Each poll fetches every page of check runs (a partial response
+          # is never certified).
+          for _ in $(seq 1 90); do
+            python3 scripts/qualification_report.py fetch-checks "$GITHUB_REPOSITORY" "$GITHUB_SHA" checks.json || true
+            if python3 scripts/qualification_report.py ci-settled checks.json "$GITHUB_SHA"; then
+              break
+            fi
+            sleep 60
+          done
+      - name: Checksums and qualification report
+        # Never fails before the report exists; a failed automatic check
+        # fails the last step, after the draft is written, so it is seen.
+        run: |
+          status=0
+          scripts/assemble_release.sh dist checks.json "$GITHUB_REF_NAME" "$GITHUB_SHA" \
+            release-files.txt "$GITHUB_REPOSITORY" || status=$?
+          cat dist/QUALIFICATION.md >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_ENV"
+      - name: Draft release (or refresh this tag's draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Attaches exactly the files assemble_release.sh listed: the tag's
+        # two binaries and their sidecars, SHA256SUMS and the report.
+        # Re-running this job (after CI finishes, or after fixing an
+        # artifact) refreshes the draft, removing release files the new set
+        # lacks; a published release is never touched.
+        run: scripts/draft_release.sh "$GITHUB_REF_NAME" release-files.txt
+      - name: Automatic checks passed
+        run: test "$status" = 0

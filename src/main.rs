@@ -475,6 +475,12 @@ fn params() {
             p.initial_subsidy / COIN,
             p.halving_interval
         );
+        println!(
+            "  default port:      {} (RPC {})",
+            p.default_port,
+            p.default_port + 1
+        );
+        println!("  default seeds:     {}", p.default_seeds.len());
     }
     println!("\nsignature schemes:");
     for s in SigScheme::ALL {
