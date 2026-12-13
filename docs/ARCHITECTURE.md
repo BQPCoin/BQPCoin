@@ -1136,7 +1136,8 @@ runs.
 **A network that changes size** (the testnet's 144-block window is also
 what mainnet would get from that window alone, since the floor is never
 reached here). "Blocks" are those mined between the change and settling;
-"longest wait" is the longest time between blocks after the change, to
+"longest wait" is the longest time without a block after the change:
+from the change to the first block, between blocks, and from the last to
 the ten-year horizon:
 
 | Change | Mainnet (2,016): settled after | blocks | longest wait | Testnet (144): settled after | blocks | longest wait |

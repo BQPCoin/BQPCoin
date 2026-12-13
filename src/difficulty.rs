@@ -120,30 +120,36 @@ impl Run {
         })
     }
 
-    /// The longest wait between published blocks after `since` (seconds),
-    /// counting the wait from the last block to `end` (the horizon).
-    pub fn longest_gap(&self, since: f64, end: f64) -> f64 {
-        let after: Vec<f64> = self.times.iter().copied().filter(|&t| t > since).collect();
-        let mut prev = self
+    /// The longest wait for a block within `(since, end]`: from `since` to
+    /// the first block published after it, between blocks, and from the
+    /// last to `end` (the horizon). `None` if there is no such window.
+    pub fn longest_gap(&self, since: f64, end: f64) -> Option<f64> {
+        if since >= end {
+            return None;
+        }
+        let mut prev = since;
+        let mut gap = 0.0f64;
+        let published = self
             .times
             .iter()
             .copied()
-            .filter(|&t| t <= since)
-            .fold(0.0, f64::max);
-        let mut gap = 0.0f64;
-        for t in after.iter().copied().chain([end]) {
+            .filter(|&t| t > since && t <= end);
+        for t in published.chain([end]) {
             gap = gap.max(t - prev);
             prev = t;
         }
-        gap
+        Some(gap)
     }
 
-    /// The longest period, in real seconds.
-    pub fn longest_period(&self) -> f64 {
+    /// The longest finished period, in real seconds; `None` if no period
+    /// finished. An unfinished period ends at its last block, so its
+    /// duration says nothing about how long the run went on waiting.
+    pub fn longest_period(&self) -> Option<f64> {
         self.periods
             .iter()
+            .filter(|p| p.complete)
             .map(|p| p.end - p.start)
-            .fold(0.0, f64::max)
+            .reduce(f64::max)
     }
 }
 
@@ -264,6 +270,11 @@ pub fn simulate(cfg: &SimConfig) -> Run {
             now = next;
         }
         let Some(mut at) = found else { break };
+        // Found after the horizon, or later than any header timestamp can
+        // say: not part of this run.
+        if at > cfg.max_seconds || at >= (u64::MAX / 2 - p.genesis_time) as f64 {
+            break;
+        }
         // An honest timestamp: the current second, or one past the median
         // time past if that is later.
         let mtp = median_time_past(&stamps, p.median_time_span);
@@ -274,7 +285,7 @@ pub fn simulate(cfg: &SimConfig) -> Run {
             at = (stamp - MAX_FUTURE_BLOCK_TIME - p.genesis_time) as f64;
             held += 1;
         }
-        // Published after the horizon: not part of this run.
+        // Published after the horizon, once held: not part of this run.
         if at > cfg.max_seconds {
             break;
         }
@@ -589,6 +600,82 @@ mod tests {
             run.times.last()
         );
         assert!(run.seconds <= 86.4);
+    }
+
+    #[test]
+    fn the_longest_wait_starts_at_the_change() {
+        let p = Params::mainnet();
+        // No cores until hour 23, then 1.2 cores: one hour observed after
+        // the change.
+        let phases = [
+            Phase {
+                from_seconds: 0.0,
+                cores: 0.0,
+            },
+            Phase {
+                from_seconds: 23.0 * 3600.0,
+                cores: 1.2,
+            },
+        ];
+        let end = 86_400.0;
+        let since = 23.0 * 3600.0;
+        for seed in 0..50 {
+            let run = simulate(&SimConfig {
+                max_seconds: end,
+                ..cfg(&p, &phases, u32::MAX, seed)
+            });
+            let gap = run.longest_gap(since, end).unwrap();
+            assert!(gap <= end - since, "seed {seed}: {gap}");
+            if seed == 1 {
+                assert!((gap - 2126.98).abs() < 0.01, "{gap}");
+            }
+        }
+        // No window, no wait.
+        let run = simulate(&cfg(&p, &phases, 10, 1));
+        assert_eq!(run.longest_gap(end, end), None);
+        assert_eq!(run.longest_gap(end + 1.0, end), None);
+    }
+
+    #[test]
+    fn a_discovery_after_the_horizon_is_never_held() {
+        let long = Params {
+            retarget_interval: 100_000,
+            ..Params::mainnet()
+        };
+        let run = simulate(&SimConfig {
+            max_seconds: 0.00099543 * 86_400.0,
+            ..cfg(&long, &cores(1e6), u32::MAX, 1)
+        });
+        assert_eq!(run.held, 55);
+        // A discovery past any timestamp: no overflow, nothing recorded.
+        let p = Params::mainnet();
+        let run = simulate(&SimConfig {
+            max_seconds: 86_400.0,
+            ..cfg(&p, &cores(1e-18), u32::MAX, 1)
+        });
+        assert_eq!(run.height(), 0);
+        // With no horizon, the discovery is later than any timestamp.
+        let run = simulate(&cfg(&p, &cores(1e-18), 1, 1));
+        assert_eq!(run.height(), 0);
+    }
+
+    #[test]
+    fn only_finished_periods_count_as_longest() {
+        let p = Params::mainnet();
+        let none = simulate(&SimConfig {
+            max_seconds: 86_400.0,
+            ..cfg(&p, &cores(0.0), u32::MAX, 1)
+        });
+        assert_eq!(none.longest_period(), None);
+        let one = simulate(&SimConfig {
+            max_seconds: 518.4,
+            ..cfg(&p, &cores(calibrated(&p)), u32::MAX, 1)
+        });
+        assert_eq!(one.height(), 1);
+        assert_eq!(one.longest_period(), None);
+        let two = simulate(&cfg(&p, &cores(calibrated(&p)), 2 * 2016, 1));
+        let first = &two.periods[0];
+        assert!(two.longest_period().unwrap() >= first.end - first.start);
     }
 
     #[test]

@@ -316,7 +316,7 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         let changed = run.times.partition_point(|&t| t <= last_change);
         first_block.push(run.times.get(changed).map_or(never, |t| t - last_change));
         // Measured to the horizon: a stalled run keeps waiting too.
-        gap.push(run.longest_gap(last_change, horizon));
+        gap.extend(run.longest_gap(last_change, horizon));
         match run.settled(&params, last_change) {
             Some(q) => {
                 settled_after.push(q.start - last_change);
@@ -330,7 +330,7 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             }
             None => settled_after.push(never),
         }
-        longest.push(run.longest_period());
+        longest.extend(run.longest_period());
         stalled += run.stalled as u64;
         held += run.held as u64;
         lead = lead.max(run.max_lead);
@@ -375,14 +375,23 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             spread(&mut first_block, &human_secs)
         );
     }
-    println!(
-        "  longest wait for a block after {since}: {}",
-        spread(&mut gap, &human_secs)
-    );
-    println!(
-        "  longest retarget period       {}",
-        spread(&mut longest, &human_secs)
-    );
+    if gap.is_empty() {
+        println!("  longest wait for a block after {since}: no time observed after it");
+    } else {
+        println!(
+            "  longest wait for a block after {since}: {}",
+            spread(&mut gap, &human_secs)
+        );
+    }
+    let finished = longest.len();
+    if finished == 0 {
+        println!("  longest finished period       none finished");
+    } else {
+        println!(
+            "  longest finished period       {}, among the {finished} of {runs} runs that finished one",
+            spread(&mut longest, &human_secs)
+        );
+    }
     println!("among the {n_settled} runs that settled:");
     println!(
         "  settled at block              {}",
