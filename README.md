@@ -120,6 +120,10 @@ cargo run --release -- pow-quantum
 cargo run --release -- difficulty-sim --cores 1000,10@240
 ```
 
+```bash
+cargo run --release -- difficulty-sim --rule asert --half-life 12 --cores 1000,10@720
+```
+
 Run a small local network: two nodes, a payment between their wallets,
 and a restart. [`scripts/quickstart.sh`](scripts/quickstart.sh) runs
 exactly these steps from empty data directories, and CI runs it. Build
@@ -237,7 +241,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/pow_quantum.rs` | Grover mining cost model and block race (`bqpcoin pow-quantum`; not consensus) |
-| `src/difficulty.rs` | Retarget simulation under a changing network (`bqpcoin difficulty-sim`; not consensus) |
+| `src/difficulty.rs` | Retarget simulation under a changing network: the window rules and ASERT (`bqpcoin difficulty-sim`, `--compare`; not consensus) |
+| `src/asert.rs` | ASERT (aserti3-2d) target arithmetic in integers, 128- and 256-bit; checked against Bitcoin Cash's vectors (not yet consensus) |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
 | `src/rpc.rs` | The node's JSON-RPC: HTTP on loopback with a cookie, the wallet (lock/unlock with a timeout), policies, co-signing, raw transactions; and its client |
 | `src/wallet_file.rs` | The wallet file: public data in the clear, seed and preimages sealed with ChaCha20-Poly1305 under an Argon2id passphrase key |
@@ -280,7 +285,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
 | `tests/signing_lock.rs` | Signing without the chain lock: `send`, `partialsign` and `sweeppolicy` paused at their first signature while the lock is free and a block is mined; a payment whose input is spent meanwhile refused on submission, and a hybrid one keeping its reserved leaf consumed; a busy signing state never holding up the chain; a measurement of lock waits (ignored) |
-| `tests/difficulty.rs` | The difficulty simulator against the chain: twenty simulated regtest histories (clamped and unclamped retargets both ways, the floor, bunched timestamps) mined as real blocks, each needing the simulated target at every height |
+| `tests/asert.rs` | ASERT arithmetic: all 14,000 rows of Bitcoin Cash's aserti3-2d test vectors (`tests/data/aserti3-2d`), and 70 128-bit vectors from an independent Python implementation (`scripts/asert_reference.py`, which CI also runs against the Bitcoin Cash vectors and with `--check`) |
+| `tests/difficulty.rs` | The difficulty simulator against the chain: twenty simulated regtest histories (clamped and unclamped retargets both ways, the floor, bunched timestamps) mined as real blocks, each needing the simulated target at every height; the command line reporting ASERT runs by their first target change and refusing short or fractional `--compare` horizons |
 | `tests/scale.rs` | The streaming UTXO digest equal to the buffered one; measurements of restart, the digest, the funded-address set and a new block at 100,000 and 1,000,000 UTXOs (ignored) |
 | `tests/scale_mixed.rs` | A mixed history's coin plan checked for 100,000 blocks; measurements of signed payments with policy outputs, wallet queries, restarts and a checked three-block reorg at increasing sizes (ignored) |
 | `tests/proof_exchange.rs` | A claim-style proof made by one build verified by another (serial and parallel provers), run by `scripts/cross_build_proofs.sh`; ignored in ordinary runs |

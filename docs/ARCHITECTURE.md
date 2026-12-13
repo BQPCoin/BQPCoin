@@ -1073,8 +1073,8 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   **[decision]** Set this to the intended launch hash rate before any real
   launch. The genesis timestamp no longer affects difficulty, but should
   still be set at launch. The simulation below makes the stronger case for
-  a per-block difficulty algorithm, which would aim to adapt within hours
-  instead of 2,016-block periods. That is a goal, not simulated here: a
+  a per-block difficulty algorithm, which adapts within hours or days
+  instead of 2,016-block periods ("ASERT" below simulates one); a
   per-block rule still adjusts only when a block arrives.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
@@ -1169,6 +1169,168 @@ new rule needs its own `next_target`). Then set the genesis target from
 measured hosted-testnet hash rate, erring low. Departures and strategic
 miners (timestamp manipulation, hash rate hopping when difficulty lags)
 are what the replacement rule should be judged on.
+
+### ASERT **[modelled; not consensus]**
+
+The replacement candidate is ASERT (aserti3-2d), the rule Bitcoin Cash
+has used since November 2020: every block's target is computed from one
+fixed anchor block and the tip, doubling for each half-life the chain
+falls behind its ideal schedule (one block per 600 s since the anchor)
+and halving for each half-life it gets ahead. There is no window and no
+clamp; a hash-rate change is answered within hours. Consensus still uses
+the window rule; this section is the arithmetic and a comparison, so the
+choice can be made before PR #38 wires it in.
+
+**Arithmetic** (`src/asert.rs`): all integers. The exponent, in 1/65536ths
+of a half-life, is `((tip time − anchor's parent time) − 600 · (tip height
+− anchor height + 1)) · 65536 / half-life`, truncated toward zero. Its
+whole part is a shift; its fractional part goes through the
+specification's cubic approximation of `2^x` (within 0.013%); the product
+with the anchor's target is taken in 256 bits, floored, and clamped to
+`[1, floor]`. Three checks:
+* all 14,000 rows of Bitcoin Cash's published aserti3-2d test vectors
+  (`tests/data/aserti3-2d`, MIT, with their source commit), at their
+  256-bit targets and 2-day half-life, through `next_target_wide`
+  (`tests/asert.rs`);
+* an independent Python implementation written from the specification
+  (`scripts/asert_reference.py`), which also passes all 14,000 rows and
+  generates 70 vectors on BQPCoin's 128-bit targets (half-lives of 6 to
+  48 hours, on and off schedule, at and without mainnet's floor, the
+  extremes), pinned in `tests/asert.rs`; CI runs both checks;
+* mutations: flooring the division instead of truncating, or dropping the
+  cubic's rounding term, fails both the vectors and the Python check.
+
+**Anchor.** Block 1, mined at the genesis target, with its parent's time
+taken as one spacing before block 1's own: the schedule starts when mining
+does. Anchored at genesis instead, a launch after the genesis timestamp
+counts as the chain being behind: 30 days late, the first day mines about
+2,290 blocks at the floor (table below).
+
+**Simulation.** `bqpcoin difficulty-sim --rule asert --half-life H
+[--anchor first|genesis]`, with the window rules kept as baselines. The
+simulator also takes `--floor EVALS`, `--launch-delay HOURS` and
+`--jitter SECS` (each block's clock off by up to that much, within the
+median-time-past and two-hour rules). Its tests recompute every simulated
+ASERT target from the run's timestamps with `src/asert.rs`, under both
+anchors. Every rule is judged the same way, by the **expected** block
+interval (the evaluations the next block needs, over the network's
+evaluations a second): *in band* when it is within 450–800 s; the *7-day
+stretch* is the first time it then stays in band for 7 days on end. That
+a stretch starts says nothing about afterwards, so the simulator also
+reports, from its start to the end of the run, whether the expected
+interval left the band again, the share of the time it spent outside,
+and the furthest it went. `bqpcoin difficulty-sim --compare` prints every
+table below (1,000 runs a cell, a year each, mainnet's parameters;
+medians, 95th percentile in brackets; 97 s on 4 cores).
+
+_Miners leaving: 1,000 cores from launch, a drop at day 30 (times after
+the drop)._
+
+| Rule | 1,000 → 100: stretch starts | 1,000 → 10: first block | in band | stretch starts | left the band again after | time out of band after | blocks in 30 days (ideal 4,320) | 1,000 → 1: stretch starts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2,016-block window | 78.8 days (81.1) | 11.2 h (2.0 days) | never | never | — | — | 43 | never |
+| 144-block window | 8.5 days (11.0) | 11.4 h (46.4 h) | 92.7 days | 92.7 days (118.8) | 151 of 1,000 | 0.00% (0.59%) | 43 | never |
+| ASERT, 6 h | 32.3 h (10.7 days) | 11.6 h (2.1 days) | 47.6 h | 2.2 days (11.5) | 1,000 of 1,000 | 0.35% (0.62%) | 4,081 | 7.8 days (25.8) |
+| ASERT, 12 h | 2.4 days (2.8) | 11.4 h (2.3 days) | 4.0 days | 4.1 days (4.6) | 168 of 1,000 | 0.00% (0.03%) | 3,841 | 6.5 days (25.3) |
+| ASERT, 24 h | 4.8 days (5.3) | 11.3 h (2.1 days) | 8.1 days | 8.2 days (8.8) | 0 of 1,000 | 0 | 3,363 | 11.6 days (24.2) |
+| ASERT, 48 h | 9.5 days (10.3) | 12.3 h (2.0 days) | 16.4 days | 16.4 days (17.2) | 0 of 1,000 | 0 | 2,408 | 23.0 days (24.2) |
+
+After a 99% drop, the excursions after the stretch began went furthest to
+a median 13.4 min at 12 h (5th–95th percentile 7.2–13.9 min, against the
+band's 7.5–13.3), 7.1 min at 6 h (6.5–15.5), and 13.5 min for the 144-block
+window (7.4–14.5).
+
+_Launching at the wrong size (genesis assumes 1.2 cores)._
+
+| Rule | 1,000 cores: stretch starts | blocks until then | blocks in the first 30 days (ideal 4,320) | 0.1 cores: stretch starts | blocks in the first 30 days |
+|---|---:|---:|---:|---:|---:|
+| 2,016-block window | 5.7 days | 10,079 | 13,575 | 210 days | 359 |
+| 144-block window | 9.8 h | 719 | 4,951 | 14.9 days | 2,446 |
+| ASERT, 6 h | 15.0 h (8.5 days) | 426 | 4,669 | 34.3 h (6.9 days) | 4,182 |
+| ASERT, 12 h | 24.4 h (33.0 h) | 817 | 5,019 | 2.6 days (3.1) | 4,052 |
+| ASERT, 24 h | 2.0 days | 1,630 | 5,717 | 5.2 days | 3,793 |
+| ASERT, 48 h | 4.0 days | 3,255 | 7,114 | 10.2 days | 3,277 |
+
+_Steady state, clocks and intermittent mining: blocks per day over days
+31–365 for every rule (mean ± sd; ideal 144, and a steady Poisson rate
+alone gives ± 12.0), and for intermittent mining also over the whole
+year, launch transient included._
+
+| Rule | steady 1.2 cores | clocks ± 3,600 s | 100 cores 6 h a day, 1 core otherwise | the same, whole year |
+|---|---:|---:|---:|---:|
+| 2,016-block window | 143.9 ± 12.4 | 143.9 ± 12.4 | 143.9 ± 12.8 | 154.9 ± 122.2 |
+| 144-block window | 143.0 ± 13.8 | 142.9 ± 14.4 | 129.7 ± 39.1 | 129.9 ± 42.6 |
+| ASERT, 6 h | 144.0 ± 7.1 | 144.0 ± 7.1 | 144.0 ± 7.4 | 144.3 ± 8.8 |
+| ASERT, 12 h | 144.0 ± 8.9 | 144.0 ± 8.9 | 144.0 ± 8.9 | 144.7 ± 15.1 |
+| ASERT, 24 h | 144.0 ± 10.2 | 144.0 ± 10.3 | 144.0 ± 10.2 | 145.6 ± 26.0 |
+| ASERT, 48 h | 144.0 ± 11.1 | 144.0 ± 11.1 | 144.0 ± 11.0 | 147.3 ± 42.9 |
+
+_The floor (the easiest target, in evaluations a block; mainnet's is
+256)._
+
+| Rule | floor | 1.2 → 0.01 cores at day 30: stretch starts | launch at 0.01 cores: stretch starts |
+|---|---:|---:|---:|
+| 2,016-block window | 256, 16 or 1 | never | never |
+| ASERT, 12 h | 256 | never | never |
+| ASERT, 12 h | 16 | 4.2 days (4.7) | 4.9 days (6.8) |
+| ASERT, 12 h | 1 | 4.2 days (4.7) | 4.9 days (6.7) |
+
+_Launch delay (ASERT, 12 h, a steady 1.2 cores)._
+
+| Anchor | mining starts after the genesis timestamp | blocks in the first day (ideal 144) | in the first 30 days (ideal 4,320) |
+|---|---|---:|---:|
+| block 1 | 0, 1 or 30 days | 144 | 4,319 |
+| genesis | 1 day | 266 | 4,463 |
+| genesis | 30 days | 2,290 | 8,639 |
+
+What this says:
+* **ASERT answers in days what the window rule answers in months or
+  years.** After a 99% drop, a 12-hour half-life is back in band in 4.0
+  days (95th percentile 4.4) and its first 7-day stretch starts at 4.1;
+  the 144-block window takes 93 days, the 2,016-block window more than
+  the year. A 90% drop: 2.4 days against 79.
+* **The half-life trades speed for stability.** Each doubling of it
+  doubles the recovery time and the excess issuance after a large launch
+  (817 extra-fast blocks at 12 h, 3,255 at 48 h). At 6 h the expected
+  interval keeps leaving the band once few miners remain: every run does
+  after its stretch begins, 0.35% of the time, and the stretch itself has
+  a long tail (95th percentile 10.7–11.5 days). At 12 h, 17% of runs
+  (168 of 1,000) leave the band again, but slightly: a median 0.00% of
+  the remaining year outside (95th percentile 0.03%), to about 13.4
+  minutes against the band's 13.3. At 24 and 48 h no run leaves it
+  within the year, at twice and four times the recovery time. **12 hours
+  is the shortest half-life tested whose excursions after recovery stay
+  marginal**; 24 hours if no excursion at all is required.
+* **No rule shortens the wait for the first block after a drop.** It is
+  mined at the old difficulty: about 11 hours (median) after a 99% drop,
+  4.7 days after a 99.9% drop, under every rule. ASERT starts adjusting
+  only when that block arrives.
+* **Steady state is calmer, not noisier.** ASERT's daily block count
+  varies less than a constant rate would (± 8.9 at 12 h against ± 12),
+  because each block's target pulls the chain back to its schedule; the
+  window rules vary more. Hour-scale clock errors change nothing at these
+  half-lives. Under daily intermittent mining (counted from day 31, after
+  the launch transient), the 2,016-block window settles at ± 12.8, close
+  to a steady rate, because each window averages whole days; the
+  144-block window, one day long, swings ± 39 and runs 10% slow; ASERT at
+  12 h holds ± 8.9. Including the launch transient, the 2,016-block
+  window's year is ± 122.
+* **The floor must come down as well.** At mainnet's floor of 256
+  evaluations, a network of 0.01 cores cannot get below 75-minute blocks
+  under any rule. A floor of 16 (the testnet's) recovers it in about 4
+  days; going lower to 1 adds nothing for these sizes.
+* **Anchor at block 1.** A genesis anchor turns any launch delay into a
+  burst of floor-difficulty blocks.
+
+**[decision]** for PR #38 (consensus): ASERT with a 12-hour half-life
+(or 24 hours, if marginal excursions after recovery are unacceptable),
+anchored at block 1, and mainnet's floor lowered from 256 to 16
+evaluations a block, as one consensus-rules version. To settle there: a
+lower floor makes low-work header chains cheaper, so the header gate's
+anti-spam bound must be rechecked; the anchor and its parent time must be
+specified exactly for the chain's own headers; and strategic miners
+(timestamps at the edge of the median-time-past and two-hour rules,
+hash-rate hopping) are not modelled here.
 
 ## 5. P2P transport **[built]**
 
@@ -2817,9 +2979,13 @@ path. That is a policy outcome for the snapshot **[decision]**.
     and indexes tables by secret windows. It must be constant-time before
     real wallet keys are used.
 11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
-    and network growth"). Simulated: with 2,016-block windows and a 4×
-    clamp, a 99% drop in hash rate after launch takes mainnet about 3.9
-    years to return to the target cadence, with blocks about 4.6 hours
-    apart meanwhile (the testnet's 144-block window: 81 days). A
-    per-block retarget rule should replace it before a mainnet launch, and
-    be judged on departures and strategic miners.
+    and network growth" and "ASERT"). Simulated: with 2,016-block windows
+    and a 4× clamp, a 99% drop in hash rate after launch takes mainnet
+    about 3.9 years to return to the target cadence, with blocks about
+    4.6 hours apart meanwhile (the testnet's 144-block window: 81 days).
+    ASERT with a 12-hour half-life, anchored at block 1, recovers in 4
+    days (with marginal later excursions in 17% of runs; none at 24 h),
+    and mainnet's floor must come down to 16 evaluations for very small
+    networks; implemented and checked against Bitcoin Cash's
+    vectors, not yet consensus. Open: wiring it in (PR #38), the header
+    gate under a lower floor, and strategic miners.

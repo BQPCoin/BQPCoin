@@ -16,6 +16,9 @@ fn cross_check(p: &Params, phases: &[Phase], seed: u64) -> Vec<u128> {
         max_seconds: f64::INFINITY,
         max_blocks: 90,
         seed,
+        rule: bqpcoin::difficulty::Rule::Window,
+        launch_delay: 0,
+        clock_jitter: 0,
     });
     assert_eq!(run.height(), 90);
     let mut chain = Chain::new(p.clone());
@@ -109,4 +112,69 @@ fn the_simulators_targets_are_the_chains() {
         rise >= 10 && fall >= 5 && free >= 50,
         "{rise} {fall} {free}"
     );
+}
+
+/// The command line: ASERT runs report its first target change, not the
+/// window rule's retargets or settling; `--compare` refuses horizons too
+/// short or fractional for its scenarios.
+#[test]
+fn difficulty_sim_reports_asert_on_its_own_terms() {
+    let bin = env!("CARGO_BIN_EXE_bqpcoin");
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).output().unwrap();
+    let out = run(&[
+        "difficulty-sim",
+        "--rule",
+        "asert",
+        "--cores",
+        "1.2",
+        "--days",
+        "1",
+        "--runs",
+        "1",
+        "--seed",
+        "1",
+    ]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Block 2 is published at 1,324.99 s; block 3's target differs.
+    assert!(
+        text.contains("first target change after     22.1 min"),
+        "{text}"
+    );
+    for window_only in [
+        "first retarget after",
+        "settled (",
+        "runs that settled",
+        "by retarget period",
+    ] {
+        assert!(!text.contains(window_only), "{window_only}: {text}");
+    }
+    assert!(
+        text.contains("by reporting interval of 2016 blocks"),
+        "{text}"
+    );
+    // The window rule keeps its own summary.
+    let out = run(&[
+        "difficulty-sim",
+        "--cores",
+        "1.2",
+        "--days",
+        "1",
+        "--runs",
+        "1",
+    ]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("first retarget after") && !text.contains("first target change"),
+        "{text}"
+    );
+    for days in ["0.5", "59", "90.5"] {
+        let out = run(&["difficulty-sim", "--compare", "--days", days, "--runs", "1"]);
+        assert!(!out.status.success(), "{days}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--days must be a whole number of at least 60"),
+            "{days}: {err}"
+        );
+    }
 }
