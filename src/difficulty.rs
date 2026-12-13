@@ -199,8 +199,8 @@ impl Run {
         };
         let last_before = self.times.partition_point(|&t| t <= since) - 1;
         let mut out: Vec<(f64, f64)> = expected(last_before, since).into_iter().collect();
-        for h in last_before + 1..self.times.len() {
-            out.extend(expected(h, self.times[h]));
+        for (h, &time) in self.times.iter().enumerate().skip(last_before + 1) {
+            out.extend(expected(h, time));
         }
         out
     }
@@ -239,6 +239,32 @@ impl Run {
                 .filter(|&&t| t > since && t <= to)
                 .count() as u32
         };
+        // After the stretch begins: excursions, the time out of band (each
+        // point holds until the next, the last until the end), and the
+        // furthest point.
+        let (mut left_after, mut time_out_after, mut worst_after) = (None, None, None);
+        if let Some(start) = sustained {
+            let i0 = points.iter().position(|p| p.0 == start).unwrap();
+            let mut out_time = 0.0;
+            let mut worst: Option<f64> = None;
+            let far = |e: f64| (e / s).ln().abs();
+            for i in i0..points.len() {
+                let until = points.get(i + 1).map_or(end, |p| p.0).min(end);
+                if !ok[i] {
+                    out_time += (until - points[i].0).max(0.0);
+                    if worst.is_none_or(|w| far(points[i].1) > far(w)) {
+                        worst = Some(points[i].1);
+                    }
+                }
+            }
+            left_after = Some(ok[i0..].iter().any(|&b| !b));
+            time_out_after = Some(if end > start {
+                out_time / (end - start)
+            } else {
+                0.0
+            });
+            worst_after = worst;
+        }
         Recovery {
             first_block: self
                 .times
@@ -249,6 +275,9 @@ impl Run {
             first,
             sustained: sustained.map(|t| t - since),
             blocks_until_sustained: sustained.map(published),
+            left_after,
+            time_out_after,
+            worst_after,
             longest_wait: self.longest_gap(since, end),
             blocks_30_days: (since + 30.0 * 86_400.0 <= end)
                 .then(|| published(since + 30.0 * 86_400.0)),
@@ -304,9 +333,18 @@ pub struct Recovery {
     /// The first moment the expected interval is within 450–800 s (for
     /// 600 s blocks): at `since` itself, or at a block after it.
     pub first: Option<f64>,
-    /// The first moment it is in that band and stays there for `sustain`
-    /// seconds, all within the run.
+    /// The start of the first stretch of `sustain` seconds (within the run)
+    /// with the expected interval in that band throughout. That it starts
+    /// says nothing about afterwards: see `left_after`.
     pub sustained: Option<f64>,
+    /// After that stretch began: whether the expected interval ever left
+    /// the band again, the share of the time to the end of the run it spent
+    /// outside, and the furthest it went outside (the out-of-band expected
+    /// interval furthest from the spacing, by ratio; `None` if it never
+    /// left).
+    pub left_after: Option<bool>,
+    pub time_out_after: Option<f64>,
+    pub worst_after: Option<f64>,
     /// Blocks published between `since` and `sustained`.
     pub blocks_until_sustained: Option<u32>,
     /// The longest wait for a block after `since`, to the end of the run.
@@ -554,6 +592,31 @@ impl SplitMix {
     fn exponential(&mut self) -> f64 {
         -(1.0 - self.uniform()).ln()
     }
+}
+
+/// A daily burst schedule over `days` (any positive length, fractional
+/// included): `burst` cores for the first `hours` of each day, `base` cores
+/// for the rest. Only phases starting within the horizon are kept, and the
+/// schedule always starts at time 0.
+pub fn daily_bursts(days: f64, burst: f64, hours: f64, base: f64) -> Vec<Phase> {
+    assert!(
+        days > 0.0 && (0.0..24.0).contains(&hours),
+        "daily_bursts: bad days or hours"
+    );
+    let horizon = days * 86_400.0;
+    let mut out = vec![];
+    for d in 0..days.ceil() as u64 {
+        let start = d as f64 * 86_400.0;
+        for (from, cores) in [(start, burst), (start + hours * 3600.0, base)] {
+            if from < horizon {
+                out.push(Phase {
+                    from_seconds: from,
+                    cores,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Parses a core schedule: `CORES[@HOURS],...`, such as `100,1@720`
@@ -1023,6 +1086,41 @@ mod tests {
     }
 
     #[test]
+    fn the_half_life_decides_whether_recovery_holds() {
+        // After a 99% drop, a 6-hour half-life finds a 7-day in-band
+        // stretch but then leaves the band again; 24 hours never does
+        // within the year. The stretch starting is not the same as staying.
+        let p = Params::mainnet();
+        let phases = [
+            Phase {
+                from_seconds: 0.0,
+                cores: 1000.0,
+            },
+            Phase {
+                from_seconds: 30.0 * 86_400.0,
+                cores: 10.0,
+            },
+        ];
+        let since = 30.0 * 86_400.0;
+        let left = |h| {
+            (0..10)
+                .filter(|&seed| {
+                    let c = SimConfig {
+                        rule: asert(h, Anchor::FirstBlock),
+                        max_seconds: 365.0 * 86_400.0,
+                        ..cfg(&p, &phases, u32::MAX, seed)
+                    };
+                    let r = simulate(&c).recovery(&c, since, 7.0 * 86_400.0);
+                    assert!(r.sustained.is_some() && r.time_out_after.unwrap() < 0.2);
+                    r.left_after.unwrap()
+                })
+                .count()
+        };
+        assert_eq!(left(6), 10);
+        assert_eq!(left(24), 0);
+    }
+
+    #[test]
     fn a_launch_delay_matters_only_with_a_genesis_anchor() {
         let p = Params::mainnet();
         let c = calibrated(&p);
@@ -1109,6 +1207,8 @@ mod tests {
             (Some(0.0), Some(0.0), Some(0))
         );
         assert_eq!(r.blocks_30_days, None, "the run is only 20 days");
+        // The window rule with a calibrated network never leaves the band.
+        assert_eq!((r.left_after, r.time_out_after), (Some(false), Some(0.0)));
         // Too short to sustain 30 days.
         assert_eq!(run.recovery(&cf, 0.0, 30.0 * 86_400.0).sustained, None);
         // No cores: never in band.
@@ -1119,6 +1219,32 @@ mod tests {
         };
         let r = simulate(&none).recovery(&none, 0.0, 3600.0);
         assert_eq!((r.first, r.first_block), (None, None));
+    }
+
+    #[test]
+    fn daily_bursts_cover_fractional_horizons() {
+        for days in [0.1, 0.5, 1.0, 1.5, 2.25, 365.0] {
+            let phases = daily_bursts(days, 100.0, 6.0, 1.0);
+            check_phases(&phases).unwrap();
+            assert!(
+                phases.iter().all(|p| p.from_seconds < days * 86_400.0),
+                "{days}"
+            );
+            // Every day that starts within the horizon has its burst.
+            let bursts = phases.iter().filter(|p| p.cores == 100.0).count();
+            assert_eq!(bursts as f64, days.ceil(), "{days}");
+        }
+        assert_eq!(
+            daily_bursts(0.1, 100.0, 6.0, 1.0).len(),
+            1,
+            "2.4 h: the burst only"
+        );
+        let one_and_a_half = daily_bursts(1.5, 100.0, 6.0, 1.0);
+        assert_eq!(
+            one_and_a_half.len(),
+            4,
+            "day 2's burst and its end are both inside"
+        );
     }
 
     #[test]

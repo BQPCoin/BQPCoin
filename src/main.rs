@@ -367,6 +367,8 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         (vec![], vec![], vec![], vec![]);
     let (mut stalled, mut held, mut lead) = (0u64, 0u64, 0f64);
     let mut rec = Recoveries::default();
+    let mut first_change = vec![];
+    let window = rule == difficulty::Rule::Window;
     for i in 0..runs {
         let cfg = SimConfig {
             params: &params,
@@ -381,7 +383,14 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         };
         let run = difficulty::simulate(&cfg);
         if i == 0 {
-            println!("run 1, by retarget period:");
+            if window {
+                println!("run 1, by retarget period:");
+            } else {
+                println!(
+                    "run 1, by reporting interval of {} blocks (ASERT moves the target at every block; each interval shows its first block's):",
+                    params.retarget_interval
+                );
+            }
             println!("  period  first block    day  evals/block  mean interval");
             let n = run.periods.len();
             for (k, q) in run.periods.iter().enumerate() {
@@ -427,7 +436,15 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             None => settled_after.push(never),
         }
         longest.extend(run.longest_period());
-        rec.add(&run, &cfg, last_change, sustain);
+        rec.add(&run, &cfg, last_change, sustain, None);
+        // Under ASERT the first target change is the first block whose
+        // target differs from its parent's (set when the parent was
+        // published).
+        first_change.push(
+            (2..run.targets.len())
+                .find(|&h| run.targets[h] != run.targets[h - 1])
+                .map_or(f64::INFINITY, |h| run.times[h - 1]),
+        );
         stalled += run.stalled as u64;
         held += run.held as u64;
         lead = lead.max(run.max_lead);
@@ -436,16 +453,23 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     println!(
         "over {runs} runs, median [5% to 95%]; a run that never got there counts as beyond the horizon:"
     );
-    println!(
-        "  first retarget after          {}",
-        spread(&mut first_retarget, &human_secs)
-    );
-    println!(
-        "  settled ({:.0} to {:.0} s blocks)  {} after {since}; {n_settled} of {runs} runs settled",
-        0.75 * spacing,
-        spacing * 4.0 / 3.0,
-        spread(&mut settled_after, &human_secs),
-    );
+    if window {
+        println!(
+            "  first retarget after          {}",
+            spread(&mut first_retarget, &human_secs)
+        );
+        println!(
+            "  settled ({:.0} to {:.0} s blocks)  {} after {since}; {n_settled} of {runs} runs settled",
+            0.75 * spacing,
+            spacing * 4.0 / 3.0,
+            spread(&mut settled_after, &human_secs),
+        );
+    } else {
+        println!(
+            "  first target change after     {}",
+            spread(&mut first_change, &human_secs)
+        );
+    }
     if last_change > 0.0 {
         println!(
             "  first block after {since}     {}",
@@ -461,7 +485,10 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         );
     }
     let finished = longest.len();
-    if finished == 0 {
+    if !window {
+        // Periods, settling and their coins are the window rule's; ASERT's
+        // recovery is in the expected-interval summary below.
+    } else if finished == 0 {
         println!("  longest finished period       none finished");
     } else {
         println!(
@@ -469,23 +496,25 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             spread(&mut longest, &human_secs)
         );
     }
-    println!("among the {n_settled} runs that settled:");
-    println!(
-        "  settled at block              {}",
-        spread(&mut settled_height, &|x| format!("{x:.0}"))
-    );
-    println!(
-        "  blocks mined until settled    {}",
-        spread(&mut settled_blocks, &|x| format!("{x:.0}"))
-    );
-    println!(
-        "  coins mined until settled     {}",
-        spread(&mut settled_coins, &|x| format!(
-            "{:.0} BQP ({:.3}% of supply)",
-            x / bqpcoin::tx::COIN as f64,
-            100.0 * x / supply
-        ))
-    );
+    if window {
+        println!("among the {n_settled} runs that settled:");
+        println!(
+            "  settled at block              {}",
+            spread(&mut settled_height, &|x| format!("{x:.0}"))
+        );
+        println!(
+            "  blocks mined until settled    {}",
+            spread(&mut settled_blocks, &|x| format!("{x:.0}"))
+        );
+        println!(
+            "  coins mined until settled     {}",
+            spread(&mut settled_coins, &|x| format!(
+                "{:.0} BQP ({:.3}% of supply)",
+                x / bqpcoin::tx::COIN as f64,
+                100.0 * x / supply
+            ))
+        );
+    }
     println!(
         "timestamps ahead of real time up to {}; {held} blocks held for being over 2 h ahead",
         human_secs(lead)
@@ -502,6 +531,9 @@ struct Cell {
     since: f64,
     launch_delay: u64,
     jitter: u64,
+    /// Blocks per day are counted from here (seconds) if given; otherwise
+    /// from the first in-band stretch.
+    window_from: Option<f64>,
 }
 
 /// `bqpcoin difficulty-sim --compare`: the window rules and ASERT at four
@@ -511,6 +543,13 @@ struct Cell {
 fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64, seed: u64) {
     use bqpcoin::difficulty::{self, Anchor, Phase, Rule, SimConfig};
     let days = days.unwrap_or(365.0);
+    // The drops come at day 30 and the steady figures are counted from day
+    // 31, so shorter or fractional horizons would compare nothing.
+    if days < 60.0 || days.fract() != 0.0 {
+        arg_error(format!(
+            "difficulty-sim --compare: --days must be a whole number of at least 60 (its drops come at day 30), not {days}"
+        ));
+    }
     let (day, horizon, sustain) = (86_400.0, days * 86_400.0, 7.0 * 86_400.0);
     let spacing = base.target_spacing_secs as f64;
     let ideal_day = day / spacing;
@@ -550,9 +589,7 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         (0.1, "0.1 cores"),
         (0.01, "0.01 cores"),
     ];
-    let intermittent: Vec<Phase> = (0..days as u64)
-        .flat_map(|d| [phase(d as f64, 100.0), phase(d as f64 + 0.25, 1.0)])
-        .collect();
+    let intermittent = difficulty::daily_bursts(days, 100.0, 6.0, 1.0);
     let floors = [floor_now, 16, 1];
     // Every cell, in print order.
     let mut cells = vec![];
@@ -563,7 +600,12 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         since,
         launch_delay,
         jitter,
+        window_from: None,
     };
+    // Steady and intermittent blocks per day are counted over the same
+    // explicit window for every rule: days 31 to the horizon, after any
+    // launch transient.
+    let observed = Some(30.0 * day);
     for &(cores, _) in &departures {
         for &(_, iv, rule) in &rules {
             cells.push(cell(
@@ -590,18 +632,24 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
     }
     for jitter in [0, 600, 3600] {
         for &(_, iv, rule) in &rules {
-            cells.push(cell(
-                with(iv, None),
-                rule,
-                vec![phase(0.0, calibrated)],
-                0.0,
-                0,
-                jitter,
-            ));
+            cells.push(Cell {
+                window_from: observed,
+                ..cell(
+                    with(iv, None),
+                    rule,
+                    vec![phase(0.0, calibrated)],
+                    0.0,
+                    0,
+                    jitter,
+                )
+            });
         }
     }
     for &(_, iv, rule) in &rules {
-        cells.push(cell(with(iv, None), rule, intermittent.clone(), 0.0, 0, 0));
+        cells.push(Cell {
+            window_from: observed,
+            ..cell(with(iv, None), rule, intermittent.clone(), 0.0, 0, 0)
+        });
     }
     let floor_rules = [&rules[0], &rules[3]];
     for &&(_, iv, rule) in &floor_rules {
@@ -669,7 +717,13 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
                             launch_delay: c.launch_delay,
                             clock_jitter: c.jitter,
                         };
-                        rec.add(&difficulty::simulate(&cfg), &cfg, c.since, sustain);
+                        rec.add(
+                            &difficulty::simulate(&cfg),
+                            &cfg,
+                            c.since,
+                            sustain,
+                            c.window_from,
+                        );
                     }
                     *results[i].lock().unwrap() = Some(rec);
                 }
@@ -705,24 +759,30 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         difficulty::evals_per_block(base.genesis_target)
     );
     println!(
-        "{runs} runs a cell, {days} days each. Medians, 95th percentile in brackets; \"in band\": the expected block interval within 450–800 s at the hash rate then mining; \"sustained\": in band for 7 days on end. ASERT anchored at block 1. Simulated: consensus still uses the window rule.\n"
+        "{runs} runs a cell, {days} days each. Medians, 95th percentile in brackets; \"in band\": the expected block interval within 450–800 s at the hash rate then mining; \"7-day stretch\": the first time it then stays in band for 7 days on end, which says nothing about afterwards (\"left the band again after\" and \"time out of band after\" do). ASERT anchored at block 1. Simulated: consensus still uses the window rule.\n"
     );
     println!("**Miners leaving** (1,000 cores from launch; time after the drop):\n");
     for &(_, title) in &departures {
         println!("_{title}_\n");
         println!(
-            "| Rule | first block | in band | sustained | blocks until sustained | longest wait | blocks in 30 days (ideal {:.0}) |",
+            "| Rule | first block | in band | 7-day stretch starts | left the band again after | time out of band after | longest wait | blocks in 30 days (ideal {:.0}) |",
             30.0 * ideal_day
         );
-        println!("|---|---:|---:|---:|---:|---:|---:|");
+        println!("|---|---:|---:|---:|---:|---:|---:|---:|");
         for &(name, _, _) in &rules {
             let mut r = out.pop_front().unwrap();
+            let started = r.blocks_until.len();
             println!(
-                "| {name} | {} | {} | {} | {} | {} | {} |",
+                "| {name} | {} | {} | {} | {} | {} | {} | {} |",
                 mp(&mut r.first_block, &human_secs),
                 mp(&mut r.first, &human_secs),
                 mp(&mut r.sustained, &human_secs),
-                mp(&mut r.blocks_until, &count),
+                if started == 0 {
+                    "—".into()
+                } else {
+                    format!("{} of {started}", r.left)
+                },
+                mp(&mut r.out_share, &|x| format!("{:.2}%", 100.0 * x)),
                 mp(&mut r.wait, &human_secs),
                 mp(&mut r.blocks_30, &count)
             );
@@ -733,7 +793,7 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
     for &(_, title) in &launches {
         println!("_{title} from the start_\n");
         println!(
-            "| Rule | sustained | blocks until sustained | blocks in the first day (ideal {ideal_day:.0}) | blocks in the first 30 days | longest wait |"
+            "| Rule | 7-day stretch starts | blocks until it starts | blocks in the first day (ideal {ideal_day:.0}) | blocks in the first 30 days | longest wait |"
         );
         println!("|---|---:|---:|---:|---:|---:|");
         for &(name, _, _) in &rules {
@@ -758,26 +818,30 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         .collect();
     let mut inter: Vec<Recoveries> = (0..rules.len()).map(|_| out.pop_front().unwrap()).collect();
     println!(
-        "**Steady state and timestamps** (blocks per day after sustained recovery, mean ± sd; ideal {ideal_day:.0}, and a steady Poisson rate alone gives ± {:.1}) and **intermittent mining** (100 cores for 6 hours a day, 1 core otherwise):\n",
+        "**Steady state and timestamps** and **intermittent mining** (100 cores for 6 hours a day, 1 core otherwise): blocks per day over days 31 to {days} for every rule, mean ± sd (ideal {ideal_day:.0}; a steady Poisson rate alone gives ± {:.1}), and separately over the whole run including the launch transient:\n",
         ideal_day.sqrt()
     );
     println!(
-        "| Rule | steady {calibrated:.2} cores | clocks ± 600 s | clocks ± 3,600 s | intermittent: blocks per day | intermittent: longest wait |"
+        "| Rule | steady {calibrated:.2} cores | clocks ± 600 s | clocks ± 3,600 s | intermittent | intermittent, whole run | intermittent: longest wait |"
     );
-    println!("|---|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
+    let whole = |r: &Recoveries| {
+        mean_sd(&r.daily_all).map_or("—".into(), |(m, sd)| format!("{m:.1} ± {sd:.1}"))
+    };
     for (i, &(name, _, _)) in rules.iter().enumerate() {
         println!(
-            "| {name} | {} | {} | {} | {} | {} |",
+            "| {name} | {} | {} | {} | {} | {} | {} |",
             daily(&steady[0][i]),
             daily(&steady[1][i]),
             daily(&steady[2][i]),
             daily(&inter[i]),
+            whole(&inter[i]),
             mp(&mut inter[i].wait, &human_secs)
         );
     }
     println!("\n**The floor** (the easiest target, in evaluations a block):\n");
     println!(
-        "| Rule | floor | {calibrated:.2} → 0.01 cores at day 30: sustained | longest wait | launch at 0.01 cores: sustained |"
+        "| Rule | floor | {calibrated:.2} → 0.01 cores at day 30: 7-day stretch starts | longest wait | launch at 0.01 cores: 7-day stretch starts |"
     );
     println!("|---|---:|---:|---:|---:|");
     for &&(name, _, _) in &floor_rules {
@@ -849,9 +913,18 @@ struct Recoveries {
     wait: Vec<f64>,
     blocks_1: Vec<f64>,
     blocks_30: Vec<f64>,
-    /// Blocks per whole day, from sustained recovery (or the change, if
-    /// never sustained) to the horizon, pooled over runs.
+    /// Runs whose expected interval left the band again after their first
+    /// in-band stretch began; the share of time out of band after it; the
+    /// expected interval furthest from the spacing after it.
+    left: usize,
+    out_share: Vec<f64>,
+    worst: Vec<f64>,
+    /// Blocks per whole day over the observation window (an explicit
+    /// start, or else from the first in-band stretch, or the change if
+    /// there is none) to the horizon, pooled over runs.
     daily: Vec<f64>,
+    /// Blocks per whole day over the whole run, launch included.
+    daily_all: Vec<f64>,
 }
 
 impl Recoveries {
@@ -861,6 +934,7 @@ impl Recoveries {
         cfg: &bqpcoin::difficulty::SimConfig,
         since: f64,
         sustain: f64,
+        window_from: Option<f64>,
     ) {
         let r = run.recovery(cfg, since, sustain);
         let never = f64::INFINITY;
@@ -881,29 +955,30 @@ impl Recoveries {
                 .count();
             self.blocks_1.push(n as f64);
         }
-        let from = since + r.sustained.unwrap_or(0.0);
-        self.daily.extend(
+        self.left += (r.left_after == Some(true)) as usize;
+        self.out_share.extend(r.time_out_after);
+        self.worst.extend(r.worst_after);
+        let from = window_from.unwrap_or(since + r.sustained.unwrap_or(0.0));
+        let per_day = |from: f64| {
             run.blocks_per_day(from, cfg.max_seconds)
                 .into_iter()
-                .map(f64::from),
-        );
+                .map(f64::from)
+                .collect::<Vec<f64>>()
+        };
+        self.daily.extend(per_day(from));
+        self.daily_all.extend(per_day(0.0));
     }
 
-    /// Mean and standard deviation of blocks per day.
+    /// Mean and standard deviation of blocks per day over the observation
+    /// window.
     fn daily_stats(&self) -> Option<(f64, f64)> {
-        let n = self.daily.len() as f64;
-        if n < 2.0 {
-            return None;
-        }
-        let mean = self.daily.iter().sum::<f64>() / n;
-        let var = self.daily.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        Some((mean, var.sqrt()))
+        mean_sd(&self.daily)
     }
 
     fn print(&mut self, since: &str, sustain: f64, spacing: f64) {
         let sustained = self.blocks_until.len();
         println!(
-            "recovery after {since}, by the expected block interval ({:.0} to {:.0} s at the hash rate then mining; sustained: for {}):",
+            "recovery after {since}, by the expected block interval ({:.0} to {:.0} s at the hash rate then mining; a stretch: in band for {} on end):",
             0.75 * spacing,
             spacing * 4.0 / 3.0,
             human_secs(sustain)
@@ -917,14 +992,22 @@ impl Recoveries {
             spread(&mut self.first, &human_secs)
         );
         println!(
-            "  sustained                     {}; {sustained} of {} runs",
+            "  first in-band stretch starts  {}; {sustained} of {} runs",
             spread(&mut self.sustained, &human_secs),
             self.runs
         );
         println!(
-            "  blocks until sustained        {}",
+            "  blocks until it starts        {}",
             spread(&mut self.blocks_until, &|x| format!("{x:.0}"))
         );
+        if sustained > 0 {
+            println!(
+                "  after it starts: left the band again in {} of {sustained} runs; time out of band {}; furthest excursion (among those) {}",
+                self.left,
+                spread(&mut self.out_share, &|x| format!("{:.2}%", 100.0 * x)),
+                spread(&mut self.worst, &human_secs)
+            );
+        }
         println!(
             "  longest wait for a block      {}",
             spread(&mut self.wait, &human_secs)
@@ -942,6 +1025,17 @@ impl Recoveries {
             );
         }
     }
+}
+
+/// Mean and (sample) standard deviation, if there are two values or more.
+fn mean_sd(v: &[f64]) -> Option<(f64, f64)> {
+    let n = v.len() as f64;
+    if n < 2.0 {
+        return None;
+    }
+    let mean = v.iter().sum::<f64>() / n;
+    let var = v.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    Some((mean, var.sqrt()))
 }
 
 /// Seconds as the largest sensible unit.

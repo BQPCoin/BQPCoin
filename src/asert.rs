@@ -23,6 +23,45 @@
 use crate::block::Target;
 use std::cmp::Ordering;
 
+/// Significant bits of a little-endian limb array.
+fn bits_of<const N: usize>(w: &[u64; N]) -> u32 {
+    for i in (0..N).rev() {
+        if w[i] != 0 {
+            return 64 * i as u32 + 64 - w[i].leading_zeros();
+        }
+    }
+    0
+}
+
+/// `w · 2^n`, dropping bits above `64·N` (callers check first).
+fn shift_left<const N: usize>(w: [u64; N], n: u32) -> [u64; N] {
+    let mut out = [0u64; N];
+    let (words, bits) = ((n / 64) as usize, n % 64);
+    for i in (words..N).rev() {
+        out[i] = w[i - words] << bits;
+        if bits > 0 && i > words {
+            out[i] |= w[i - words - 1] >> (64 - bits);
+        }
+    }
+    out
+}
+
+/// `floor(w / 2^n)`.
+fn shift_right<const N: usize>(w: [u64; N], n: u32) -> [u64; N] {
+    let mut out = [0u64; N];
+    if n as usize >= 64 * N {
+        return out;
+    }
+    let (words, bits) = ((n / 64) as usize, n % 64);
+    for i in 0..N - words {
+        out[i] = w[i + words] >> bits;
+        if bits > 0 && i + words + 1 < N {
+            out[i] |= w[i + words + 1] << (64 - bits);
+        }
+    }
+    out
+}
+
 /// A 256-bit unsigned integer, just enough for the ASERT product: a target
 /// times a 17-bit factor, shifted. Little-endian 64-bit limbs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -52,12 +91,7 @@ impl U256 {
 
     /// The number of significant bits (0 for zero).
     pub fn bits(self) -> u32 {
-        for i in (0..4).rev() {
-            if self.0[i] != 0 {
-                return 64 * i as u32 + 64 - self.0[i].leading_zeros();
-            }
-        }
-        0
+        bits_of(&self.0)
     }
 
     /// `self · m`, or `None` if it doesn't fit in 256 bits.
@@ -80,38 +114,12 @@ impl U256 {
         if n >= 256 || self.bits() + n > 256 {
             return None;
         }
-        Some(self.shifted_left(n))
-    }
-
-    fn shifted_left(self, n: u32) -> U256 {
-        let (words, bits) = ((n / 64) as usize, n % 64);
-        let mut out = [0u64; 4];
-        for i in (words..4).rev() {
-            let lo = self.0[i - words];
-            out[i] = lo << bits;
-            if bits > 0 && i > words {
-                out[i] |= self.0[i - words - 1] >> (64 - bits);
-            }
-        }
-        U256(out)
+        Some(U256(shift_left(self.0, n)))
     }
 
     /// `floor(self / 2^n)`; zero for `n >= 256`.
-    #[allow(clippy::needless_range_loop)]
     pub fn shifted_right(self, n: u32) -> U256 {
-        if n >= 256 {
-            return U256::ZERO;
-        }
-        let (words, bits) = ((n / 64) as usize, n % 64);
-        let mut out = [0u64; 4];
-        for i in 0..4 - words {
-            let hi = self.0[i + words];
-            out[i] = hi >> bits;
-            if bits > 0 && i + words + 1 < 4 {
-                out[i] |= self.0[i + words + 1] << (64 - bits);
-            }
-        }
-        U256(out)
+        U256(shift_right(self.0, n))
     }
 }
 
@@ -162,23 +170,35 @@ pub fn next_target_wide(
         + 5_127 * frac * frac * frac
         + (1 << 47);
     let factor = 65_536 + (poly >> 48) as u64;
-    let target = match anchor_target.checked_mul_u64(factor) {
-        None => return pow_limit,
-        Some(product) => {
-            let shifts = shifts - 16;
-            if shifts >= 0 {
-                match u32::try_from(shifts)
-                    .ok()
-                    .and_then(|n| product.checked_shl(n))
-                {
-                    Some(t) => t,
-                    None => return pow_limit,
-                }
-            } else {
-                product.shifted_right(u32::try_from(-shifts).unwrap_or(u32::MAX))
-            }
+    // anchor · factor in 320 bits (it needs at most 273), so a carry above
+    // 256 bits survives the final right shift: an anchor near 2^256 on
+    // schedule comes back unchanged, as in the specification's unbounded
+    // arithmetic.
+    let mut wide = [0u64; 5];
+    let mut carry: u128 = 0;
+    for (i, limb) in anchor_target.0.iter().enumerate() {
+        let p = *limb as u128 * factor as u128 + carry;
+        wide[i] = p as u64;
+        carry = p >> 64;
+    }
+    wide[4] = carry as u64;
+    let shifts = shifts - 16;
+    let wide = if shifts >= 0 {
+        // Anything shifted past 320 bits is far above any limit.
+        match u32::try_from(shifts)
+            .ok()
+            .filter(|&n| bits_of(&wide) + n <= 320)
+        {
+            Some(n) => shift_left(wide, n),
+            None => return pow_limit,
         }
+    } else {
+        shift_right(wide, u32::try_from(-shifts).unwrap_or(u32::MAX))
     };
+    if wide[4] != 0 {
+        return pow_limit;
+    }
+    let target = U256([wide[0], wide[1], wide[2], wide[3]]);
     if target.is_zero() {
         U256::from_u128(1)
     } else {
@@ -274,6 +294,40 @@ mod tests {
             next_target(u128::MAX, u128::MAX, 1, 0, u32::MAX, 0, 600, 1),
             1
         );
+    }
+
+    #[test]
+    fn a_carry_above_256_bits_survives_the_shift() {
+        // On schedule the factor is exactly 65,536: anchor · 2^16 · 2^-16.
+        // For an anchor of 2^240 the product is 2^256, past 256 bits.
+        let big = U256::from_u128(1).checked_shl(240).unwrap();
+        let on = |anchor| next_target_wide(anchor, U256::MAX, 1, 0, 100, 600 * 100, 600, 43_200);
+        assert_eq!(on(big), big);
+        assert_eq!(on(U256::MAX), U256::MAX);
+        // Half a half-life ahead: still exact at the top of the range.
+        let half = next_target_wide(
+            U256::MAX,
+            U256::MAX,
+            1,
+            0,
+            100,
+            600 * 100 - 43_200,
+            600,
+            43_200,
+        );
+        assert_eq!(half, U256::MAX.shifted_right(1));
+        // Behind schedule, the limit (and nothing wraps).
+        let behind = next_target_wide(
+            big,
+            U256::MAX,
+            1,
+            0,
+            100,
+            600 * 100 + 20 * 43_200,
+            600,
+            43_200,
+        );
+        assert_eq!(behind, U256::MAX);
     }
 
     #[test]
