@@ -348,5 +348,7 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    logical qubits. In one fixed 600 s window at launch difficulty, measuring
    once, optimistic hardware finds a block with probability 0.145 against
    one CPU core's 0.565, and projected hardware completes zero iterations
-   in 600 s. M = R = 2^17 is kept provisionally; a block-race model is
-   still to come.
+   in 600 s. In a block race (competing blocks every 600 s on average,
+   restarting after failed measurements, the best integer stopping point),
+   optimistic hardware wins 9.11% against one core's 45.42%, projected
+   hardware 0.000086%. M = R = 2^17 is kept provisionally.

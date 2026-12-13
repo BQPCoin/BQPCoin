@@ -899,10 +899,44 @@ before any check of success. A share of mined blocks needs a model of
 competing arrivals, when the miner measures, and restarts (Nerem and
 Gaur, *Blockchain: Research and Applications*, 2023,
 doi:10.1016/j.bcra.2023.100141, discuss why the measurement interval can
-differ from the mean block interval); that model is future work. The
-estimates are also generous to the quantum miner: they ignore
+differ from the mean block interval). The block-race model below does
+this. The estimates are also generous to the quantum miner: they ignore
 magic-state supply (1.4×10^14 T gates per 46 s iteration) and the √P
 scaling of P machines.
+
+**The block race.** A quantum miner makes attempts of I Grover
+iterations (and a fixed overhead for preparing, measuring and verifying)
+of `t` seconds each, each succeeding with q = sin²((2I + 1)·asin √p),
+starting over on a failure, while the rest of the network finds blocks at
+exponential times with mean λ⁻¹. Each attempt survives with e^(−λt), so
+its chance of winning is
+
+  P = q / (q + e^(λt) − 1)
+
+(`pow_quantum::race_share`, after the independent reference by the
+project's reviewer). The miner picks the integer I ≥ 1 that maximises P
+(`best_race`; the search stops once e^(−λt), an upper bound for every
+longer attempt, falls to the best found). One core races the same way,
+one evaluation per attempt. Each attempt keeps one template for its whole
+length: unlike the node's own miner, which refreshes its template every
+30 s, transactions arriving meanwhile wait, and a competing block ends
+the race. Against a network averaging one block every 600 s, at launch
+difficulty, with no overhead:
+
+| k | Hardware | Iterations | Attempt | P(win) | P(one core wins) |
+|---|---|---:|---:|---:|---:|
+| 16 | optimistic | 25 | 577 s | 24.06% | 62.47% |
+| **17** | optimistic | **16** | **739 s** | **9.11%** | **45.42%** |
+| 18 | optimistic | 9 | 832 s | 2.77% | 29.38% |
+| 17 | projected | 1 | 4,708 s | 0.000086% | 45.42% |
+
+Each is a separate race against the same network, at fixed difficulty.
+Simulated races (`simulate_race`, seeded; `bqpcoin pow-quantum --trials
+N`) agree with the closed form, and every iteration count to 1,000 is
+checked against the early stop. `--mean`, `--overhead` and `--machines`
+(several machines measuring together, success 1 − (1 − q)^n) vary the
+rest. Not modelled: propagation delays, retargeting, several quantum
+miners racing each other, and gate supply.
 
 **Other sizes.** M = R = 2^k, optimistic hardware, the same window,
 target and single measurement (`bqpcoin pow-quantum` prints the sweep,
@@ -927,9 +961,11 @@ evaluations it completes in the window (1,704 at k = 18, not 1,704.5).
 **Decision: keep M = R = 2^17, provisionally.** In one fixed window at
 launch difficulty, an optimistic machine of 1.3×10^8 logical qubits has
 about a quarter of one core's chance of a block, and projected hardware
-completes no iteration at all. Going higher buys little and doubles every
-node's sync cost. This sets no floor below which the PoW becomes unsafe:
-that needs the block-race model above. The margin rests on the published
+completes no iteration at all. In the block race it does worse: 9.11%
+against one core's 45.42%, about a fifth, and projected hardware 0.000086%.
+Going higher buys little and doubles every node's sync cost. The race
+still sets no hard floor below which the PoW becomes unsafe: difficulty
+feedback, several quantum miners and propagation are open. The margin rests on the published
 Keccak-f costs, and the width and gate supply on fault-tolerant QRAM
 costing gates in proportion to its size; a cheap passive QRAM, which
 Jaques and Rattew judge unlikely, would change the latter. It remains a
@@ -2547,9 +2583,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
    (§4): estimated from published figures (`bqpcoin pow-quantum`), and
-   M = R = 2^17 kept provisionally. Still open: a block-race model
-   (competing arrivals, measurement timing, restarts) to turn fixed-window
-   probabilities into a share of blocks; tighter reversible-Keccak
+   M = R = 2^17 kept provisionally, now with a block race (competing
+   arrivals, measurement timing, restarts; §4, "The block race"). Still
+   open: difficulty feedback, several quantum miners racing each other,
+   and propagation in that race; tighter reversible-Keccak
    circuits than the 2016 estimate; and fault-tolerant swap-network costs
    from a full layout rather than a gate-count floor.
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode

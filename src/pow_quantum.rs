@@ -302,8 +302,391 @@ pub fn sweep(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// The block race
+// ---------------------------------------------------------------------------
+
+/// Probability that a miner wins a block race: it makes attempts of
+/// `seconds` each, every one succeeding with probability `q` at its end,
+/// starting over on a failure, while the rest of the network finds a block
+/// at exponential times with mean `mean_interval`. The race is lost when a
+/// competing block arrives first.
+///
+/// With `x = seconds / mean_interval`, each attempt survives with
+/// probability `e^(−x)`, so `F = e^(−x)·q + e^(−x)·(1 − q)·F`, which gives
+/// `F = q / (q + e^x − 1)`. This is computed with `expm1`, stable for short
+/// attempts.
+pub fn race_share(q: f64, seconds: f64, mean_interval: f64) -> f64 {
+    check_race(q, seconds, mean_interval);
+    let x = seconds / mean_interval;
+    if x > 700.0 {
+        return (-x).exp() * q; // e^x overflows; q / e^x then
+    }
+    q / (q + x.exp_m1())
+}
+
+/// The inputs every race function takes: a probability in [0, 1] and
+/// finite, positive durations (a zero-length attempt would never end).
+fn check_race(q: f64, seconds: f64, mean_interval: f64) {
+    assert!(
+        (0.0..=1.0).contains(&q)
+            && seconds.is_finite()
+            && seconds > 0.0
+            && mean_interval.is_finite()
+            && mean_interval > 0.0,
+        "race inputs: q {q} must be in [0, 1], durations finite and positive"
+    );
+}
+
+/// The natural log of [`race_share`], accurate where the share itself
+/// underflows to 0 (very long attempts against a fast network), so
+/// candidates can still be compared: `ln q − ln(q + e^x − 1)`, and for large
+/// `x`, `ln q − x − ln(1 + (q − 1)·e^(−x))`. −∞ for `q = 0`.
+pub fn log_race_share(q: f64, seconds: f64, mean_interval: f64) -> f64 {
+    check_race(q, seconds, mean_interval);
+    if q == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let x = seconds / mean_interval;
+    if x > 30.0 {
+        q.ln() - x - ((q - 1.0) * (-x).exp()).ln_1p()
+    } else {
+        q.ln() - (q + x.exp_m1()).ln()
+    }
+}
+
+/// One success probability for `machines` identical machines measuring at
+/// the same moments, each succeeding with `q`: `1 − (1 − q)^machines`.
+pub fn fleet_success(q: f64, machines: u32) -> f64 {
+    -(machines as f64 * (-q).ln_1p()).exp_m1()
+}
+
+/// The best block-race strategy for a quantum miner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaceStrategy {
+    /// Grover iterations per attempt, then a measurement (at least one).
+    pub iterations: u64,
+    /// Seconds per attempt: the iterations and the fixed overhead.
+    pub attempt_seconds: f64,
+    /// Success probability of one attempt (the whole fleet's).
+    pub success: f64,
+    /// Probability of winning the race ([`race_share`]); it can underflow
+    /// to 0 for very long attempts, where `log_share` still holds.
+    pub share: f64,
+    /// Its natural log ([`log_race_share`]), which the search compares.
+    pub log_share: f64,
+}
+
+/// The integer iteration count, at least one, that maximises a quantum
+/// fleet's chance of winning the block race: `machines` machines, one
+/// Grover iteration taking `iteration_seconds`, `overhead_seconds` per
+/// attempt beyond the iterations (preparing, measuring, verifying,
+/// restarting), marked fraction `p`, against a network with mean block
+/// interval `mean_interval`. Every attempt keeps one template for its
+/// whole length: transactions arriving meanwhile wait, and a competing
+/// block ends the race.
+///
+/// The search stops once the chance of surviving one attempt, `e^(−x)`, an
+/// upper bound on the share of that attempt length and every longer one,
+/// falls to the best share found. Both are compared as logarithms, so a
+/// share too small to represent still ranks correctly.
+pub fn best_race(
+    iteration_seconds: f64,
+    overhead_seconds: f64,
+    p: f64,
+    mean_interval: f64,
+    machines: u32,
+) -> RaceStrategy {
+    assert!(
+        iteration_seconds.is_finite()
+            && iteration_seconds > 0.0
+            && overhead_seconds.is_finite()
+            && overhead_seconds >= 0.0
+            && (0.0..=1.0).contains(&p)
+            && machines >= 1,
+        "best_race: finite, positive times, p in [0, 1], at least one machine"
+    );
+    if p == 0.0 {
+        // No attempt can succeed, so every count ties at zero: one iteration.
+        // (The search below would never stop: its bound stays finite while
+        // every share's log is −∞.)
+        return RaceStrategy {
+            iterations: 1,
+            attempt_seconds: iteration_seconds + overhead_seconds,
+            success: 0.0,
+            share: 0.0,
+            log_share: f64::NEG_INFINITY,
+        };
+    }
+    let mut best: Option<RaceStrategy> = None;
+    let mut i = 1u64;
+    loop {
+        let seconds = i as f64 * iteration_seconds + overhead_seconds;
+        // ln e^(−x) = −x: the upper bound, as a logarithm.
+        if let Some(b) = best
+            && -seconds / mean_interval <= b.log_share
+        {
+            return b;
+        }
+        let success = fleet_success(grover_success(i as f64, p), machines);
+        let log_share = log_race_share(success, seconds, mean_interval);
+        if best.is_none_or(|b| log_share > b.log_share) {
+            best = Some(RaceStrategy {
+                iterations: i,
+                attempt_seconds: seconds,
+                success,
+                share: race_share(success, seconds, mean_interval),
+                log_share,
+            });
+        }
+        i += 1;
+    }
+}
+
+/// A classical miner's chance in the same race: `cores` cores, each
+/// evaluating one nonce per `eval_seconds` (each evaluation an attempt).
+pub fn classical_race_share(eval_seconds: f64, p: f64, mean_interval: f64, cores: u32) -> f64 {
+    race_share(fleet_success(p, cores), eval_seconds, mean_interval)
+}
+
+/// Simulate `trials` block races (independently of [`race_share`]'s
+/// algebra): draw the competing block's arrival, and the attempt that
+/// first succeeds (geometric, `k ≥ 1`); the race is won if that attempt
+/// ends, at `k · seconds`, before the arrival. Drawing the attempt rather
+/// than stepping through them keeps each race one draw long however short
+/// an attempt or small its chance. Seeded, so a run is reproducible.
+/// Returns the fraction won.
+pub fn simulate_race(q: f64, seconds: f64, mean_interval: f64, trials: u64, seed: u64) -> f64 {
+    // A zero-length attempt would loop forever; zero trials has no fraction.
+    check_race(q, seconds, mean_interval);
+    assert!(trials > 0, "simulate_race: at least one trial");
+    if q == 0.0 {
+        return 0.0; // no attempt ever succeeds
+    }
+    let mut state = seed;
+    // splitmix64: small, and good enough to check a probability.
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut wins = 0u64;
+    for _ in 0..trials {
+        // An exponential arrival: −mean · ln(U), U in (0, 1].
+        let arrival = -mean_interval * (1.0 - next()).ln();
+        // The first successful attempt: P(k) = (1 − q)^(k−1)·q, drawn as
+        // 1 + ⌊ln U / ln(1 − q)⌋ (k = 1 when q = 1).
+        let u = 1.0 - next();
+        let k = if q == 1.0 {
+            1.0
+        } else {
+            1.0 + (u.ln() / (-q).ln_1p()).floor()
+        };
+        if k * seconds <= arrival {
+            wins += 1;
+        }
+    }
+    wins as f64 / trials as f64
+}
+
 #[cfg(test)]
 mod tests {
+    /// The race model against the independent Python reference
+    /// (`bqpcoin_race_reference.py`, main a7f8ece): the same per-iteration
+    /// times, shares and optimal stopping points.
+    #[test]
+    fn the_block_race_matches_the_python_reference() {
+        let p = 1.0 / 4096.0;
+        let pow = |k: u32| PowParams {
+            memory_blocks: 1 << k,
+            rounds: 1 << k,
+        };
+        let step = |k, a: &QuantumAssumptions| estimate(&pow(k), a, 600.0).iteration_seconds;
+        let opt = QuantumAssumptions::OPTIMISTIC;
+        let proj = QuantumAssumptions::PROJECTED;
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1e-300);
+        assert!(close(step(17, &opt), 46.190032));
+        assert!(close(step(17, &proj), 4708.13216));
+        assert_eq!(race_share(0.0, 1.0, 600.0), 0.0);
+        assert!(close(race_share(1.0, 600.0, 600.0), (-1.0f64).exp()));
+        assert!(close(
+            classical_race_share(0.176, p, 600.0, 1),
+            0.45420076373564483
+        ));
+        let b = best_race(step(17, &opt), 0.0, p, 600.0, 1);
+        assert_eq!(b.iterations, 16);
+        assert!(close(b.share, 0.09105473932727833));
+        assert_eq!(best_race(step(17, &proj), 0.0, p, 600.0, 1).iterations, 1);
+        assert!(best_race(step(17, &opt), 1.0, p, 600.0, 1).share < b.share);
+        // The reviewer's table: k = 16 and 18.
+        let b16 = best_race(step(16, &opt), 0.0, p, 600.0, 1);
+        assert_eq!(b16.iterations, 25);
+        assert!((b16.share - 0.2406).abs() < 5e-5 && (b16.attempt_seconds - 577.0).abs() < 1.0);
+        let b18 = best_race(step(18, &opt), 0.0, p, 600.0, 1);
+        assert_eq!(b18.iterations, 9);
+        assert!((b18.share - 0.0277).abs() < 5e-5 && (b18.attempt_seconds - 832.0).abs() < 1.0);
+        assert!((classical_race_share(0.088, p, 600.0, 1) - 0.6247).abs() < 5e-5);
+        assert!((classical_race_share(0.352, p, 600.0, 1) - 0.2938).abs() < 5e-5);
+    }
+
+    /// The early stop never misses a better stopping point: every count up
+    /// to 1,000 checked directly, for several sizes, fleets and overheads.
+    #[test]
+    fn the_best_race_is_the_best_of_all_iteration_counts() {
+        for k in [15u32, 16, 17, 18] {
+            let pp = PowParams {
+                memory_blocks: 1 << k,
+                rounds: 1 << k,
+            };
+            let t = estimate(&pp, &QuantumAssumptions::OPTIMISTIC, 600.0).iteration_seconds;
+            for (p, machines, overhead) in [
+                (1.0 / 4096.0, 1, 0.0),
+                (1.0 / 4096.0, 4, 30.0),
+                (1.0 / 16384.0, 1, 0.0),
+                (1.0 / 256.0, 2, 5.0),
+            ] {
+                let b = best_race(t, overhead, p, 600.0, machines);
+                let brute = (1..=1000u64)
+                    .map(|i| {
+                        let q = fleet_success(grover_success(i as f64, p), machines);
+                        race_share(q, i as f64 * t + overhead, 600.0)
+                    })
+                    .fold(0.0, f64::max);
+                assert!(
+                    (b.share - brute).abs() <= 1e-12 * brute,
+                    "k {k}, p {p}, {machines}"
+                );
+            }
+        }
+    }
+
+    /// The closed form against simulated races: within four standard errors
+    /// at the mainnet size and its neighbours, and for a classical core.
+    #[test]
+    fn simulated_races_agree_with_the_closed_form() {
+        let p = 1.0 / 4096.0;
+        let trials = 200_000;
+        let mut cases = vec![];
+        for k in [16u32, 17, 18] {
+            let pp = PowParams {
+                memory_blocks: 1 << k,
+                rounds: 1 << k,
+            };
+            let t = estimate(&pp, &QuantumAssumptions::OPTIMISTIC, 600.0).iteration_seconds;
+            let b = best_race(t, 0.0, p, 600.0, 1);
+            cases.push((b.success, b.attempt_seconds));
+        }
+        cases.push((fleet_success(p, 1), 0.176));
+        for (n, (q, seconds)) in cases.into_iter().enumerate() {
+            let want = race_share(q, seconds, 600.0);
+            let got = simulate_race(q, seconds, 600.0, trials, 30 + n as u64);
+            let se = (want * (1.0 - want) / trials as f64).sqrt();
+            assert!((got - want).abs() < 4.0 * se, "case {n}: {got} vs {want}");
+        }
+    }
+
+    /// Where every share underflows to 0 (`pow-quantum --mean 60 --overhead
+    /// 45000`), the optimum is still found, from the logarithms: 5
+    /// iterations at k = 16 and 2 at k = 17 (the reviewer's 60-digit
+    /// figures), not the first count tried.
+    #[test]
+    fn the_best_race_survives_underflow() {
+        let p = 1.0 / 4096.0;
+        let t = |k: u32| {
+            let pp = PowParams {
+                memory_blocks: 1 << k,
+                rounds: 1 << k,
+            };
+            estimate(&pp, &QuantumAssumptions::OPTIMISTIC, 600.0).iteration_seconds
+        };
+        let b16 = best_race(t(16), 45_000.0, p, 60.0, 1);
+        let b17 = best_race(t(17), 45_000.0, p, 60.0, 1);
+        assert_eq!(b16.share, 0.0, "it does underflow");
+        assert_eq!((b16.iterations, b17.iterations), (5, 2));
+        // ln(8.1363e-329) and ln(2.4843e-329), below the smallest f64, so
+        // written as ln(m) − 329·ln(10).
+        let ln = |m: f64| m.ln() - 329.0 * 10f64.ln();
+        assert!(
+            (b16.log_share - ln(8.1363)).abs() < 1e-4,
+            "{}",
+            b16.log_share
+        );
+        assert!(
+            (b17.log_share - ln(2.4843)).abs() < 1e-4,
+            "{}",
+            b17.log_share
+        );
+        // Where it doesn't underflow, the log is the share's.
+        let b = best_race(t(17), 0.0, p, 600.0, 1);
+        assert!((b.log_share - b.share.ln()).abs() < 1e-12);
+        assert_eq!(log_race_share(0.0, 1.0, 600.0), f64::NEG_INFINITY);
+    }
+
+    /// The simulator refuses inputs that would loop forever or divide by
+    /// zero; zero success with a positive duration stays valid.
+    #[test]
+    fn the_simulator_refuses_bad_inputs() {
+        let refused = |q: f64, seconds: f64, mean: f64, trials: u64| {
+            std::panic::catch_unwind(|| simulate_race(q, seconds, mean, trials, 42)).is_err()
+        };
+        assert!(refused(0.0, 0.0, 600.0, 1), "a zero-length attempt");
+        assert!(refused(0.5, 1.0, 600.0, 0), "no trials");
+        assert!(refused(1.5, 1.0, 600.0, 1));
+        assert!(refused(f64::NAN, 1.0, 600.0, 1));
+        assert!(refused(0.5, f64::INFINITY, 600.0, 1));
+        assert!(refused(0.5, 1.0, 0.0, 1));
+        assert!(refused(0.5, 1.0, f64::NAN, 1));
+        assert_eq!(simulate_race(0.0, 1.0, 600.0, 1_000, 42), 0.0);
+        assert!(std::panic::catch_unwind(|| race_share(0.5, 0.0, 600.0)).is_err());
+    }
+
+    /// With no chance of success (`p = 0`) every iteration count ties at
+    /// zero: one iteration, at once, rather than a search that never ends.
+    #[test]
+    fn a_zero_marked_fraction_ends_the_search_at_once() {
+        let b = best_race(1.0, 0.0, 0.0, 600.0, 1);
+        assert_eq!(b.iterations, 1);
+        assert_eq!((b.success, b.share), (0.0, 0.0));
+        assert_eq!(b.log_share, f64::NEG_INFINITY);
+        assert_eq!(b.attempt_seconds, 1.0);
+        assert!(std::panic::catch_unwind(|| best_race(1.0, 0.0, 1.5, 600.0, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| best_race(f64::NAN, 0.0, 0.5, 600.0, 1)).is_err());
+    }
+
+    /// Attempts too short to move a floating-point deadline (1e-15 s against
+    /// an arrival near 800 s) still end every race: at zero success it is
+    /// exactly zero, and with a tiny chance the simulation matches the
+    /// closed form.
+    #[test]
+    fn very_short_attempts_still_end_every_race() {
+        assert_eq!(simulate_race(0.0, 1e-15, 600.0, 1, 42), 0.0);
+        assert_eq!(simulate_race(0.0, 1.0, 600.0, 1_000, 42), 0.0);
+        let (q, t) = (1e-9, 1e-6);
+        let want = race_share(q, t, 600.0);
+        let got = simulate_race(q, t, 600.0, 200_000, 7);
+        let se = (want * (1.0 - want) / 200_000.0).sqrt();
+        assert!((got - want).abs() < 4.0 * se, "{got} vs {want}");
+        // q = 1: won exactly when the arrival comes after one attempt.
+        let got = simulate_race(1.0, 600.0, 600.0, 200_000, 3);
+        let want = (-1.0f64).exp();
+        let se = (want * (1.0 - want) / 200_000.0).sqrt();
+        assert!((got - want).abs() < 4.0 * se, "{got} vs {want}");
+    }
+
+    /// More machines, or a slower rival network, help; overhead hurts.
+    #[test]
+    fn the_race_moves_the_right_way() {
+        let t = estimate(&MAINNET, &QuantumAssumptions::OPTIMISTIC, 600.0).iteration_seconds;
+        let p = 1.0 / 4096.0;
+        let one = best_race(t, 0.0, p, 600.0, 1).share;
+        assert!(best_race(t, 0.0, p, 600.0, 10).share > one);
+        assert!(best_race(t, 0.0, p, 1200.0, 1).share > one);
+        assert!(best_race(t, 60.0, p, 600.0, 1).share < one);
+        assert!(fleet_success(0.5, 2) == 0.75);
+    }
+
     use super::*;
 
     const MAINNET: PowParams = PowParams {
