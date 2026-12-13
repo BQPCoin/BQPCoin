@@ -215,3 +215,68 @@ fn the_rehearsal_network_retargets_at_block_144() {
     assert_eq!(chain.height(), 144);
     assert_eq!(chain.tip_header().target, t0 / 4);
 }
+
+/// A proportional retarget: blocks 900 s apart make block 144's span 142 ×
+/// 900 s against an expected 142 × 600 s, so its target is 1.5 times the
+/// genesis target, the value `scripts/evidence.py selftest` pins from its
+/// own copy of the rule.
+#[test]
+fn a_proportional_retarget_at_block_144() {
+    let mut chain = Chain::new(Params::testnet_rehearsal());
+    let t0 = chain.params().genesis_time;
+    for _ in 0..144 {
+        let prev = chain.tip();
+        let height = chain.height() + 1;
+        let cb = Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: chain.params().subsidy(height),
+                address: wallet(1).primary_address(),
+            }],
+        );
+        let mut b = Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: merkle_root(&[cb.wtxid()]),
+                time: t0 + 900 * height as u64,
+                target: chain.expected_target(&prev),
+                nonce: 0,
+            },
+            txs: vec![cb],
+        };
+        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+        assert!(matches!(
+            chain.submit_block(b, None),
+            Ok(Accepted::NewTip { .. })
+        ));
+    }
+    let g = chain.params().genesis_target;
+    assert_eq!(chain.tip_header().target, g * 3 / 2, "floor(1.5 × genesis)");
+    assert_eq!(
+        format!("{:032x}", chain.tip_header().target),
+        "17fffffffffffffffffffffffffffffe"
+    );
+}
+
+/// The parameters `scripts/evidence.py` copies to verify retargets
+/// independently: interval, spacing, PoW floor and genesis target.
+#[test]
+fn the_evidence_tools_network_table_matches() {
+    for (p, interval, limit_shift, genesis_shift) in [
+        (Params::mainnet(), 2016, 8, 12),
+        (Params::testnet(), 144, 4, 12),
+        (Params::testnet_rehearsal(), 144, 1, 4),
+        (Params::regtest(), 10, 1, 4),
+    ] {
+        assert_eq!(p.retarget_interval, interval, "{}", p.network);
+        assert_eq!(p.target_spacing_secs, 600, "{}", p.network);
+        assert_eq!(p.pow_limit, u128::MAX >> limit_shift, "{}", p.network);
+        assert_eq!(
+            p.genesis_target,
+            u128::MAX >> genesis_shift,
+            "{}",
+            p.network
+        );
+    }
+}

@@ -925,3 +925,54 @@ fn a_pending_sweep_reserves_its_policy_output() {
     pending(&r);
     check_scalar(&r);
 }
+
+/// `getblockheaders` returns active-chain headers from a height, linked and
+/// with their targets, at most 2,000 a call; `getinfo` names the network
+/// ID, version and build commit an evidence report compares.
+#[test]
+fn block_headers_and_build_identity_over_rpc() {
+    let n = node("rpc-headers");
+    let d = dir("headers");
+    let r = Rpc::start(&n, &d);
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"m").address();
+    for _ in 0..3 {
+        n.mine_block(to).unwrap();
+    }
+    let hs = r.ok("getblockheaders", json!([0, 10]));
+    let hs = hs.as_array().unwrap();
+    assert_eq!(hs.len(), 4, "genesis and three blocks");
+    for (i, h) in hs.iter().enumerate() {
+        assert_eq!(h["height"], json!(i));
+        assert_eq!(h["target"].as_str().unwrap().len(), 32);
+        if i > 0 {
+            assert_eq!(h["prev"], hs[i - 1]["hash"]);
+        }
+    }
+    assert_eq!(hs[3]["hash"], json!(n.tip().1.to_hex()));
+    assert_eq!(
+        u128::from_str_radix(hs[0]["target"].as_str().unwrap(), 16).unwrap(),
+        Params::regtest().genesis_target
+    );
+    assert_eq!(
+        r.ok("getblockheaders", json!([2]))
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "count defaults to 1"
+    );
+    assert!(
+        r.ok("getblockheaders", json!([9, 5]))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r.code("getblockheaders", json!([])), codes::INVALID_PARAMS);
+    let i = r.ok("getinfo", json!([]));
+    assert_eq!(
+        i["network_id"],
+        json!(Params::regtest().network_id().to_hex())
+    );
+    assert_eq!(i["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert!(!i["build_commit"].as_str().unwrap().is_empty());
+}

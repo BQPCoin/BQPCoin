@@ -639,6 +639,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("help", ""),
     ("getinfo", ""),
     ("getblockcount", ""),
+    ("getblockheaders", "start [count]"),
     (
         "gettxoutsetinfo",
         "(the UTXO set's digest, with its tip; costly)",
@@ -694,6 +695,32 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             Ok(json!("stopping"))
         }
         "getblockcount" => Ok(json!(node.tip().0)),
+        // Active-chain headers from `start`, at most 2,000 a call (from the
+        // index in memory, not the store): what an operator records to
+        // check retargets independently.
+        "getblockheaders" => {
+            let start = p.u64(0, "start")?;
+            let count = p.opt_u64(1, "count")?.unwrap_or(1).clamp(1, 2_000);
+            let start = u32::try_from(start).map_err(|_| params_err("start: too large"))?;
+            Ok(node.with_state(|s| {
+                let headers: Vec<Value> = (start..start.saturating_add(count as u32))
+                    .map_while(|h| {
+                        let hash = s.chain.hash_at(h)?;
+                        let hd = s.chain.header(&hash)?;
+                        Some(json!({
+                            "height": h,
+                            "hash": hash.to_hex(),
+                            "prev": hd.prev.to_hex(),
+                            "time": hd.time,
+                            "target": format!("{:032x}", hd.target),
+                            "nonce": hd.nonce,
+                            "version": hd.version,
+                        }))
+                    })
+                    .collect();
+                json!(headers)
+            }))
+        }
         // A diagnostic, not part of getinfo: it sorts and hashes the whole
         // UTXO set. The digest is taken with the tip it belongs to.
         "gettxoutsetinfo" => Ok(node.with_state(|s| {
@@ -707,26 +734,42 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getinfo" => {
             // Height, tip and targets from one hold of the chain, so they
             // belong together across a retarget.
-            let (chain_id, network, snapshot, mempool, mempool_bytes, caches, targets, height, tip) =
-                node.with_state(|s| {
-                    let tip = s.chain.tip();
-                    (
-                        *s.chain.chain_id(),
-                        s.chain.params().network,
-                        s.chain.params().snapshot_root,
-                        s.mempool.len(),
-                        s.mempool.bytes(),
-                        s.chain.cache_sizes(),
-                        (s.chain.tip_header().target, s.chain.expected_target(&tip)),
-                        s.chain.height(),
-                        tip,
-                    )
-                });
+            let (
+                chain_id,
+                network,
+                snapshot,
+                mempool,
+                mempool_bytes,
+                caches,
+                targets,
+                height,
+                tip,
+                network_id,
+            ) = node.with_state(|s| {
+                let tip = s.chain.tip();
+                (
+                    *s.chain.chain_id(),
+                    s.chain.params().network,
+                    s.chain.params().snapshot_root,
+                    s.mempool.len(),
+                    s.mempool.bytes(),
+                    s.chain.cache_sizes(),
+                    (s.chain.tip_header().target, s.chain.expected_target(&tip)),
+                    s.chain.height(),
+                    tip,
+                    s.chain.params().network_id(),
+                )
+            });
             let (mining_paused, mining_blocks_left) = node.mining_status();
             let w = wallet();
             Ok(json!({
                 "network": network,
                 "chain_id": chain_id.to_hex(),
+                "network_id": network_id.to_hex(),
+                "version": env!("CARGO_PKG_VERSION"),
+                // Set by whoever builds it (`BQPCOIN_BUILD_COMMIT=$(git
+                // rev-parse HEAD) cargo build --release`), for evidence.
+                "build_commit": option_env!("BQPCOIN_BUILD_COMMIT").unwrap_or("unknown"),
                 "snapshot_root": snapshot.map(|r| r.to_hex()),
                 "height": height,
                 "tip": tip.to_hex(),
