@@ -16,6 +16,8 @@ jobs:
       # The evidence tool's independent retarget rule on synthetic
       # schedules (scripts/testnet_rehearsal.sh runs the rest of it).
       - run: python3 scripts/evidence.py selftest
+      # The release qualification report on synthetic release directories.
+      - run: python3 scripts/qualification_report.py selftest
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
       - run: cargo test --locked
@@ -67,3 +69,16 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --release
+
+  # The release build (scripts/reproducible_build.sh) with the release
+  # toolchain: built twice in different directories, byte-identical. The
+  # hash is printed, so a rebuild elsewhere can be compared with it.
+  reproducible:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+      - run: scripts/reproducible_build.sh --check dist
+      - run: cat dist/*.buildinfo

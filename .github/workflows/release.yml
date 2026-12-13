@@ -1,0 +1,94 @@
+name: Release
+# A tag vVERSION (Cargo.toml's version, e.g. v0.1.0 or v0.1.0-rc.1) builds
+# the Linux binaries for x86-64 and ARM64. Each is built twice in different
+# directories and compared byte for byte (scripts/reproducible_build.sh),
+# tested with the release toolchain, and given a signed build-provenance
+# attestation. Then a *draft* release is opened with the binaries,
+# SHA256SUMS, their build info and a qualification report
+# (scripts/qualification_report.py). A person checks the report's manual
+# gates and publishes it; nothing here publishes.
+#
+# Run by hand (workflow_dispatch), it builds, tests and attests the branch
+# without opening a release: a dry run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  # The toolchain release binaries are built with. Rebuilding one to check
+  # it needs this exact version (and the same architecture).
+  RELEASE_TOOLCHAIN: "1.97.0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
+      - name: The tag names Cargo.toml's version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/qualification_report.py tag "$GITHUB_REF_NAME"
+      - name: Build twice and compare
+        run: scripts/reproducible_build.sh --check dist
+      - name: Test with the release toolchain
+        run: cargo test --locked --release
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/bqpcoin-*-linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bqpcoin-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && cat ./*.sha256 > SHA256SUMS && cat SHA256SUMS
+      - name: Qualification report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x dist/bqpcoin-*-x86_64-linux
+          dist/bqpcoin-*-x86_64-linux params > params.txt
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" > checks.json
+          # The report is attached either way; a failed automatic check
+          # fails the last step, after the draft exists, so it is not missed.
+          status=0
+          python3 scripts/qualification_report.py report dist --checks checks.json \
+            --params params.txt --repo "$GITHUB_REPOSITORY" --ignore release \
+            > dist/QUALIFICATION.md || status=$?
+          cat dist/QUALIFICATION.md >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_ENV"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag "${prerelease[@]}" \
+            --title "BQPCoin $GITHUB_REF_NAME" --notes-file dist/QUALIFICATION.md \
+            dist/bqpcoin-* dist/SHA256SUMS dist/QUALIFICATION.md
+      - name: Automatic checks passed
+        run: test "$status" = 0
