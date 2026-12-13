@@ -1537,7 +1537,7 @@ The three-block reorg (nine payments disconnected) took 2.8 ms, peak
 storage work:
 * **Block bodies run out first.** Disk grows with the blocks, about
   196 KiB a block here with five 17 KB signatures each: some 10 GiB a
-  year at that rate (52,560 blocks), and up to about 860 GB a year if
+  year at that rate (52,560 blocks), and up to about 840 GiB a year if
   every block were a full 16 MiB. Pruning block bodies (keeping undo data
   for the reorg depth that matters) is therefore the first storage change
   a long-running public network needs. Memory doesn't drive it.
