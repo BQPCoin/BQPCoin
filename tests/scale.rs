@@ -6,92 +6,12 @@
 use bqpcoin::block::merkle_root;
 use bqpcoin::hash::tagged_hash;
 use bqpcoin::*;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
-/// Counts live heap bytes (as requested) and their peak, so a measurement
-/// can report what an operation allocated at most on top of what was live
-/// before it. Every call, `realloc` included, goes straight to the system
-/// allocator, so a growing buffer is resized in place where the system
-/// allocator can: the counts change by the size difference only. Set
-/// `BQPCOIN_SCALE_NO_COUNT` to skip the counting (for timings).
-struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-fn grew(by: usize) {
-    if COUNT.load(Ordering::Relaxed) {
-        let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
-        PEAK.fetch_max(now, Ordering::Relaxed);
-    }
-}
-
-fn shrank(by: usize) {
-    if COUNT.load(Ordering::Relaxed) {
-        LIVE.fetch_sub(by, Ordering::Relaxed);
-    }
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        // SAFETY: forwarded unchanged to the system allocator.
-        let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
-            grew(l.size());
-        }
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        // SAFETY: `p` came from this allocator with layout `l`.
-        unsafe { System.dealloc(p, l) };
-        shrank(l.size());
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded unchanged; the caller upholds realloc's contract.
-        let q = unsafe { System.realloc(p, l, new_size) };
-        if !q.is_null() {
-            if new_size >= l.size() {
-                grew(new_size - l.size());
-            } else {
-                shrank(l.size() - new_size);
-            }
-        }
-        q
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
-
-/// Run `f`; return its result, its time, and the most it had allocated at
-/// once on top of what was live when it started.
-fn measure<R>(f: impl FnOnce() -> R) -> (R, Duration, usize) {
-    let (r, took, peak, _) = measure_kept(f);
-    (r, took, peak)
-}
-
-/// [`measure`], also returning what stayed allocated once `f` returned (on
-/// top of what was live when it started).
-fn measure_kept<R>(f: impl FnOnce() -> R) -> (R, Duration, usize, usize) {
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
-    let t = Instant::now();
-    let r = f();
-    let took = t.elapsed();
-    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
-    (
-        r,
-        took,
-        peak,
-        LIVE.load(Ordering::Relaxed).saturating_sub(base),
-    )
-}
-
-fn mib(b: usize) -> f64 {
-    b as f64 / (1024.0 * 1024.0)
-}
+#[path = "common/counting.rs"]
+mod counting;
+use counting::{LIVE, measure, measure_kept, mib};
 
 /// A distinct address per output, so the funded-address set is as large as
 /// the UTXO set.
@@ -160,7 +80,8 @@ fn the_streaming_utxo_digest_matches_the_reference() {
 }
 
 /// Measurements at scale, printed. Run with
-/// `cargo test --release --test scale -- --ignored --nocapture`; set
+/// `cargo test --release --test scale -- --ignored --nocapture
+/// measurements_at_scale` (the mixed history is `tests/scale_mixed.rs`); set
 /// `BQPCOIN_SCALE` to a comma-separated list of sizes (default
 /// `100000,1000000`), and `BQPCOIN_SCALE_NO_COUNT` for timings with no
 /// counting (peaks then read 0).
@@ -172,9 +93,7 @@ fn measurements_at_scale() {
         .split(',')
         .map(|s| s.trim().parse().unwrap())
         .collect();
-    if std::env::var_os("BQPCOIN_SCALE_NO_COUNT").is_some() {
-        COUNT.store(false, Ordering::Relaxed);
-    }
+    counting::configure();
     let per_block = 100_000;
     for n in sizes {
         let dir = std::env::temp_dir().join(format!("bqpcoin-scale-{n}-{}", std::process::id()));
