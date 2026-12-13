@@ -1048,8 +1048,9 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   Earlier drafts used 2^32 evaluations for both, about 24 core-years per
   block, with no way to get easier. The assumption is deliberately low
   because the risks are asymmetric:
-  * Too low: the first retarget periods are fast. 1,000 cores would mine the
-    first 2,016 blocks in about 20 minutes.
+  * Too low: the first retarget periods are fast. 1,000 cores mine the
+    first 2,016 blocks in about 24 minutes (simulated; see "Launch
+    calibration and network growth" below).
   * Too high: the chain stalls until the first retarget, which with a 4×
     clamp per period can take years.
 
@@ -1071,11 +1072,103 @@ addresses those directly. AI-driven cryptanalysis is a threat to
 
   **[decision]** Set this to the intended launch hash rate before any real
   launch. The genesis timestamp no longer affects difficulty, but should
-  still be set at launch. Another option is a per-block difficulty algorithm, which adapts
-  within hours instead of 2,016-block periods.
+  still be set at launch. The simulation below makes the stronger case for
+  a per-block difficulty algorithm, which would aim to adapt within hours
+  instead of 2,016-block periods. That is a goal, not simulated here: a
+  per-block rule still adjusts only when a block arrives.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
+
+### Launch calibration and network growth **[modelled]**
+
+`bqpcoin difficulty-sim` (`src/difficulty.rs`, not consensus) runs seeded
+histories of the retarget rule against a schedule of CPU cores
+(`--cores 100,1@720`: 100 cores, then 1 from hour 720). Each run mines block
+*times*, not blocks, and computes every target with the chain's own
+`Params::next_target` and window; timestamps follow the chain's rule (the
+current second, or one past the median of the last 11 if later; a block
+more than two hours ahead is held). `tests/difficulty.rs` checks the
+simulator against the chain: twenty simulated regtest histories, covering
+clamped and unclamped retargets both ways and the PoW floor, are mined as
+real blocks with the simulated timestamps, and the chain requires the
+simulated target at every height. The model has one honest chain with
+instant propagation and no strategic miners: no timestamp games, no miners
+hopping between chains as difficulty lags.
+
+All figures are medians of 100 runs at 176 ms an evaluation, over ten
+years. "Settled" (back to the target cadence) is the first *finished*
+retarget period, after the schedule's last change, whose blocks average
+450–800 s; "mined" is the coins issued between that change and settling,
+against the total supply. The command counts a run that never gets there
+as beyond the horizon in its time figures, and gives heights and coins
+among the runs that settled, with their count. Here every scenario either
+settled in all 100 runs or in none, so the medians below are over all
+runs.
+
+**A launch network of constant size** (genesis assumes 1.2 cores):
+
+| Cores | Mainnet: first retarget | settled | mined | Testnet: first retarget | settled | mined |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.01 | 4.6 years | not in 10 years | — | 119 days | 159 days | 0.14% |
+| 0.1 | 167 days | 210 days | 0.96% | 12 days | 15 days | 0.07% |
+| 0.3 | 56 days | 56 days | 0.48% | 4.0 days | 4.0 days | 0.03% |
+| 1.2 | 14 days | at once | 0 | 24 h | at once | 0 |
+| 10 | 40 h | 8.4 days | 0.96% | 2.9 h | 14 h | 0.07% |
+| 100 | 4.0 h | 3.5 days | 1.44% | 17 min | 6.8 h | 0.10% |
+| 1,000 | 24 min | 5.7 days | 2.40% | 103 s | 9.6 h | 0.17% |
+| 10,000 | 2.4 min | 9.2 days | 3.36% | 10 s | 15.5 h | 0.24% |
+| 100,000 | 14.5 s | 3.7 days | 3.84% | 1.0 s | 6.4 h | 0.27% |
+
+* **Overestimating the network stalls it.** 0.01 cores never settle on
+  mainnet: its floor is only 16× below genesis (256 evaluations), which is
+  75-minute blocks at that size. The testnet's floor is 2^8 below genesis,
+  so it gets there.
+* **Underestimating it gives away early supply.** Each 4× clamp lets one
+  period through at a fraction of the work, so on mainnet a large launch
+  mines 2.4–3.8% of all coins within days, before the difficulty catches
+  up. The testnet's shorter window gives away about a fourteenth as much.
+* **Timestamps.** At 100,000 cores, blocks come many times a second and
+  the median-time-past rule pushes timestamps up to 12 minutes ahead of
+  real time. No block came near the two-hour limit: the clamp slows blocks
+  within a few periods.
+
+**A network that changes size** (the testnet's 144-block window is also
+what mainnet would get from that window alone, since the floor is never
+reached here). "Blocks" are those mined between the change and settling;
+"longest wait" is the longest time without a block after the change:
+from the change to the first block, between blocks, and from the last to
+the ten-year horizon:
+
+| Change | Mainnet (2,016): settled after | blocks | longest wait | Testnet (144): settled after | blocks | longest wait |
+|---|---:|---:|---:|---:|---:|---:|
+| 1.2 → 1,000 cores at day 30 | 5.7 days, 2.33% mined | 9,792 | 2.3 h | 12 h, 0.18% mined | 748 | 2.4 h |
+| 1,000 → 100 at day 10 (−90%) | 132 days | 3,412 | 12.6 h | 7.3 days | 214 | 8.1 h |
+| 1,000 → 10 at day 10 (−99%) | 3.9 years | 7,444 | 5.3 days | 81 days | 500 | 3.4 days |
+| 1,000 → 1 at day 10 (−99.9%) | not in 10 years | — | 45 days | 2.2 years | 646 | 34 days |
+| 1,000 → 0.1 at day 10 | not in 10 years | — | 296 days | not in 10 years | — | 304 days |
+
+(A steady network's longest wait over ten years is about 2.3 h: the tail
+of the exponential, not a fault.)
+
+**Miners leaving is the larger risk.** The retarget only runs once a
+period's blocks are mined, at the old difficulty. A small early network is
+exactly where a burst of rented hash rate can arrive, mine through the
+cheap periods and leave: on mainnet, a 99% drop after launch then takes
+about 3.9 years to return to the target cadence. The chain doesn't stop:
+7,444 blocks come over those years, the first about 10 hours after the
+drop, about one every 4.6 hours, with waits of up to about 5 days. The testnet recovers about 18× faster and still takes over two
+years from a 99.9% drop. Choosing the genesis target
+can't fix this; only the retarget rule can.
+
+**[decision]** Before a mainnet launch: replace the 2,016-block retarget
+with a per-block rule (for example an exponential, ASERT-style
+adjustment against each block's time) or at least a much shorter window,
+and rerun these scenarios against it (the simulator takes any `Params`; a
+new rule needs its own `next_target`). Then set the genesis target from
+measured hosted-testnet hash rate, erring low. Departures and strategic
+miners (timestamp manipulation, hash rate hopping when difficulty lags)
+are what the replacement rule should be judged on.
 
 ## 5. P2P transport **[built]**
 
@@ -2723,3 +2816,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
     arithmetic uses variable-time big integers, branches on scalar bits
     and indexes tables by secret windows. It must be constant-time before
     real wallet keys are used.
+11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
+    and network growth"). Simulated: with 2,016-block windows and a 4×
+    clamp, a 99% drop in hash rate after launch takes mainnet about 3.9
+    years to return to the target cadence, with blocks about 4.6 hours
+    apart meanwhile (the testnet's 144-block window: 81 days). A
+    per-block retarget rule should replace it before a mainnet launch, and
+    be judged on departures and strategic miners.

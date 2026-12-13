@@ -17,6 +17,7 @@ pub mod claim_tool;
 pub mod claims;
 pub mod crypto;
 pub mod descriptor;
+pub mod difficulty;
 pub mod encoding;
 pub mod hash;
 pub mod lms;

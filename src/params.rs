@@ -58,7 +58,8 @@ pub const MAINNET_POW_EVAL_MS: u64 = 176;
 /// The risk is asymmetric, so this deliberately assumes a small network:
 /// * If the real launch network is *larger*, early blocks come faster
 ///   until retargeting catches up (difficulty can rise 4× per 2,016 blocks).
-///   1,000 cores would mine the first 2,016 blocks in ~20 minutes.
+///   1,000 cores mine the first 2,016 blocks in ~24 minutes
+///   (`bqpcoin difficulty-sim --cores 1000`).
 /// * If it were *smaller* than assumed, block times stretch out by the same
 ///   factor until the first retarget. An overestimate of 64× would stall
 ///   the first period for years.
