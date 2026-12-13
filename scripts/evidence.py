@@ -241,12 +241,18 @@ def report(a):
 BALANCE_FIELDS = ('confirmed', 'spendable', 'immature', 'reserved')
 
 
+def amount(v):
+    """Whether `v` is an amount the node reports: an integer (not a bool,
+    which Python counts as one) from 0 to u64::MAX."""
+    return type(v) is int and 0 <= v <= 2**64 - 1
+
+
 def wallet_recorded(w):
     """Whether `w` is a recorded wallet: `balance` and the four balance
-    fields, as integers (zero allowed)."""
-    return (isinstance(w, dict) and isinstance(w.get('balance'), int)
+    fields, each an amount (zero allowed)."""
+    return (isinstance(w, dict) and amount(w.get('balance'))
             and isinstance(w.get('balances'), dict)
-            and all(isinstance(w['balances'].get(k), int) for k in BALANCE_FIELDS))
+            and all(amount(w['balances'].get(k)) for k in BALANCE_FIELDS))
 
 
 def build_report(evs, tips, expect):
@@ -445,6 +451,12 @@ def selftest(_):
     assert not ok([empty, ev('B', 'b')], expect={'A': '0'}), 'and no expectation met by it'
     zero = [ev('A', 'a', confirmed=0), ev('B', 'b')]
     assert ok(zero, expect={'A': '0'}), 'a real zero balance passes'
+    for bad in (False, -1, 2**64, 1.0, '0'):
+        w = ev('A', 'a', confirmed=0)
+        w['wallet']['balance'] = bad
+        w['wallet']['balances']['confirmed'] = bad
+        w['wallet']['balances']['spendable'] = bad
+        assert not ok([w, ev('B', 'b')], expect={'A': '0'}), f'amount {bad!r} refused'
     stray = ev('B', 'b', wallet=False)
     stray['wallet'] = ev('X', 'x')['wallet']
     assert not ok([ev('A', 'a'), stray]), 'balances recorded for a node without a wallet'
