@@ -1543,27 +1543,38 @@ their outputs gone, their inputs back, the rival coinbases in.
 "Node per block" is `submit_block` alone; the benchmark's own building
 and signing (about 134 ms a block) is timed apart. The reorg (nine
 payments disconnected, fifteen inputs restored) took 3.1 ms, peak
-+1.3 MiB. Everything grows linearly, and the node's work per block stays
-flat. What this says about the next storage work:
++1.3 MiB. Storage grows linearly. Submission averaged 9.5–10.0 ms a
+block through height 4,000; that is the measured range, not a constant
+cost, since choosing the best chain scans the block index and so grows
+with history. What this says about the next storage work:
 * **Two growth rates, per year of blocks (52,560) at this workload.**
   * **Disk:** the database grows about 200 KiB a block, 10.1 GiB a year.
-    Encoded blocks are 45% of that, about 90 KiB a block or 4.5 GiB a
-    year, and are what pruning block bodies could reclaim. Undo data, the
-    UTXO table, the indexes and the database's own allocation make up the
-    rest, and stay. With every block a full 16 MiB, the blocks alone
+    Encoded blocks are 45% of the file, about 90 KiB a block or 4.5 GiB a
+    year. That is the payload ratio, not a pruning saving: what pruning
+    block bodies would actually free depends on how the database lays out
+    and compacts pages, and needs a prune-and-compact measurement. Undo
+    data, the UTXO table, the indexes and the database's own allocation
+    make up the rest. With every block a full 16 MiB, the blocks alone
     would be about 821 GiB a year.
   * **Memory:** the UTXO set grows by 81 a block, 4.26 million a year.
-    Once the store closes, the set and index are about 255 B per UTXO,
-    1.0 GiB a year; the open database's cache roughly doubles that, to
-    about 2 GiB a year. Ten million UTXOs come after about 2.35 years,
-    with about 24 GiB of database.
-* **Which runs out first depends on the host and the workload.** It is
-  memory budget ÷ about 2 GiB a year against disk budget ÷ about 10 GiB a
-  year. On a host with 8 GiB of memory and 100 GiB of disk, memory runs
-  out after about four years and disk after about ten. So for a workload
-  this rich in outputs, an on-disk UTXO table with an in-memory cache
-  comes before pruning, and pruning would reclaim under half the disk.
-  Fuller blocks with fewer outputs per byte reverse that.
+    Memory has three parts. The UTXO set and index are about 255 B per
+    UTXO once the store closes: 1.0 GiB a year, about 4.0 GiB after four
+    years. The database's page cache adds the rest of what the open chain
+    holds here (about the same again at these sizes), but redb bounds it
+    by its cache budget, 1 GiB by default, so it does not keep growing
+    with the set. And the process needs headroom for everything else
+    (mempool, peers, verification). Ten million UTXOs come after about
+    2.35 years, with about 24 GiB of database.
+* **Which runs out first depends on the host and the workload, and these
+  figures do not settle it.** Disk grows about 10 GiB a year; memory is
+  about 1 GiB a year of UTXO set plus a bounded cache plus headroom. When
+  a given host (say 8 GiB of memory) runs out of memory is not
+  established by a run to 324,000 UTXOs: a longer run, or one with a
+  smaller cache budget, would measure it. What the figures do show is
+  that the UTXO set's memory grows without bound while everything else
+  in memory is bounded, so an on-disk UTXO table with an in-memory cache
+  is the change that removes the growing term; how much pruning saves is
+  open until it is measured.
 * **Wallet queries scan the whole set.** `getwalletinfo` and
   `listpolicycoins` filter every UTXO under the chain lock, about 75 ns
   each: 75 ms at a million UTXOs, 0.75 s at ten million. A node serving a
@@ -2696,12 +2707,14 @@ path. That is a policy outcome for the snapshot **[decision]**.
    memory and loaded at start-up (§5a): at a million UTXOs the open chain
    holds about 531 MiB, 306 MiB of it the UTXO set and index, and restarts
    in about a second (§5a, "At scale"). A mixed history of real payments
-   (§5a, "A mixed history") grows linearly. For it, memory (2 GiB a year
-   held) runs out before disk (10 GiB a year, of which encoded blocks,
-   the part pruning reclaims, are 45%) on typical hosts. So an on-disk
-   UTXO table comes before pruning there, and a wallet address index
-   (wallet queries scan the set) before either; fuller blocks with fewer
-   outputs would put pruning first. Well beyond that, the UTXO set should
+   (§5a, "A mixed history") grows linearly: the UTXO set by about 1 GiB
+   of memory a year on top of a bounded database cache, and the disk by
+   about 10 GiB a year, 45% of it encoded blocks. Which limit a host
+   meets first is not yet measured; an on-disk UTXO table removes the
+   memory term that grows, pruning's actual saving needs a
+   prune-and-compact measurement, and a wallet address index (wallet
+   queries scan the set) matters before either for a node serving a
+   wallet. Well beyond that, the UTXO set should
    move to an on-disk table with an in-memory cache. Block pruning is also
    not yet supported.
 9. **Independent review of the KEM crates,** including constant-time
