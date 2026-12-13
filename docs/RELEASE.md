@@ -17,24 +17,41 @@ candidate; a tag with a `-` makes a pre-release). For each of Linux x86-64
    --check`);
 3. runs the test suite in release mode with that toolchain;
 4. attests the binary's build provenance (a signed statement that this
-   workflow built it from this commit; `gh attestation verify` checks it).
+   workflow built it from this commit and ref; `gh attestation verify`
+   with `--signer-workflow`, `--source-digest` and `--source-ref` checks
+   it, and the report prints that command filled in).
 
-Then it opens a **draft** release with both binaries, their `.sha256` and
-`.buildinfo`, `SHA256SUMS`, and `QUALIFICATION.md`
-(`scripts/qualification_report.py report`). The report lists each binary's
-hash, glibc floor and reproduction result, every CI check run on the
-release commit, and the gates below. If an automatic check fails (a binary
-missing, not reproduced, checksums disagreeing, CI not green on the commit)
-the draft is still created with the report, and the workflow fails. Nothing
-in CI publishes a release.
+Then it waits (up to about 90 minutes) for ordinary CI on the commit to
+finish, since the tag push starts it too, and opens a **draft** release
+with both binaries, their `.sha256` and `.buildinfo`, `SHA256SUMS` (from
+the binaries' own bytes) and `QUALIFICATION.md`
+(`scripts/assemble_release.sh`, which runs
+`scripts/qualification_report.py report`). The report checks
+automatically:
+* each binary's own SHA-256 equals the digest its `.sha256` gives for that
+  file name and its `.buildinfo` records, which also names a commit and
+  the file name's version; both architectures are there;
+* each was built twice and compared, all from one commit and version;
+* CI's jobs `test`, `msrv`, `parallel`, `arm64` and `reproducible` each
+  ran on the commit and succeeded, and so did every other check run
+  except the release job itself (anything unfinished counts as not
+  green).
+
+It also lists the gates below. A missing or malformed file never stops
+the report: if an automatic check fails, the draft still gets the report
+and the workflow fails. Re-running the release job (after CI finishes, or
+after fixing an artifact) refreshes the draft's files and report; a
+published release is never touched. Nothing in CI publishes a release.
 
 The ordinary CI also runs the reproducible build with the release
 toolchain on every push (the `reproducible` job), and the report's
 self-test.
 
-**Dry run.** Starting the workflow by hand (workflow_dispatch) builds,
-tests and attests the branch, and uploads the binaries as workflow
-artifacts, without a release.
+**Dry run.** Starting the workflow by hand (workflow_dispatch), on a
+branch or even a tag, builds, tests and attests it and uploads the
+binaries as workflow artifacts. It never opens a release. Its
+attestations name the branch or tag and commit it ran on, which is why
+verifying a download checks the ref and commit, not just the repository.
 
 ## Cutting a candidate
 

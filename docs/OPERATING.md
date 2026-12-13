@@ -22,11 +22,16 @@ release's qualification report gives the exact version per binary.
    sha256sum -c SHA256SUMS --ignore-missing
    ```
 
-3. Check the build provenance: that GitHub Actions built this file from
-   this repository, at the commit the report names (needs the GitHub CLI):
+3. Check the build provenance: that the release workflow built this file
+   from the release's tag and commit (needs the GitHub CLI; the release's
+   `QUALIFICATION.md` gives this command filled in). Checking the
+   repository alone isn't enough: the same workflow also attests dry runs
+   from branches.
 
    ```bash
-   gh attestation verify bqpcoin-VERSION-x86_64-linux --repo davidmdrpi/BQPCoin
+   gh attestation verify bqpcoin-VERSION-x86_64-linux --repo davidmdrpi/BQPCoin \
+     --signer-workflow davidmdrpi/BQPCoin/.github/workflows/release.yml \
+     --source-digest COMMIT --source-ref refs/tags/vVERSION
    ```
 
 4. Install it (downloads lose the executable bit):
@@ -157,23 +162,37 @@ one-time signing only on fresh keys.
 ## Recovery
 
 * **Lost or damaged data directory, seed kept.** Start the node with an
-  empty `--datadir`, let it sync, then restore and rescan:
+  empty `--datadir` and restore the wallet:
 
   ```bash
   bqpcoin wallet restore --seed-file SEEDFILE --datadir DIR --network test
+  ```
+
+  The passphrase for the restored wallet comes from standard input or
+  `BQPCOIN_PASSPHRASE`. Give `restore` the same `--scheme` the wallet was
+  created with, if not the default: a seed derives different keys under
+  each scheme (`--scheme` is for `restore` only). The restored wallet is
+  locked. Once the node has synced, unlock it and rescan, then lock it
+  again:
+
+  ```bash
+  bqpcoin wallet unlock 600 --datadir DIR --network test
   ```
 
   ```bash
   bqpcoin wallet rescan --datadir DIR --network test
   ```
 
-  The passphrase comes from standard input or `BQPCOIN_PASSPHRASE`. Give
-  the same `--scheme` the wallet was created with, if not the default: a
-  seed derives different keys under each scheme. `--keys N` on either
-  command widens the address search if the wallet handed out many
-  addresses. Restoring before the node has synced also works; run
-  `wallet rescan` afterwards to find addresses funded in later blocks.
-  Re-import descriptors and preimages from their backups.
+  ```bash
+  bqpcoin wallet lock --datadir DIR --network test
+  ```
+
+  The rescan finds addresses funded in blocks that arrived after the
+  restore, deriving further keys as it goes, which needs the wallet
+  unlocked (a locked rescan works only if every key it needs is already
+  derived). `--keys N`, on `restore` or `rescan`, widens the search if the
+  wallet handed out many addresses. Re-import descriptors and preimages
+  from their backups.
 * **Damaged chain database only.** Stop the node, move `chain.redb` aside
   and start again: it downloads the chain anew, and the wallet (a separate
   file) is kept.
