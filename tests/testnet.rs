@@ -157,7 +157,15 @@ fn the_rehearsal_network_is_the_testnet_but_for_its_pow() {
         r.network
     );
     assert_eq!(r.coinbase_maturity, 100);
-    assert_eq!(r.retarget_interval, 144);
+    assert_eq!(r.retarget, t.retarget);
+    assert_eq!(
+        t.retarget,
+        Retarget::Asert {
+            half_life_secs: 12 * 3600
+        }
+    );
+    assert_eq!(t.retarget, Params::mainnet().retarget);
+    assert_eq!(t.pow_limit, Params::mainnet().pow_limit);
     assert_eq!(r.allowed_schemes, t.allowed_schemes);
     assert_eq!(r.p2p_identity_scheme, t.p2p_identity_scheme);
     assert_eq!(r.target_spacing_secs, t.target_spacing_secs);
@@ -173,12 +181,10 @@ fn the_rehearsal_network_is_the_testnet_but_for_its_pow() {
     assert!(c.outbound_netgroup_diversity);
 }
 
-/// Its first retarget, at block 144: blocks 1-143 far faster than 600 s
-/// apart make the next period the most it can, 4x harder.
-#[test]
-fn the_rehearsal_network_retargets_at_block_144() {
-    let mut chain = Chain::new(Params::testnet_rehearsal());
-    let fast = |chain: &mut Chain| {
+/// Mines `n` blocks on `chain`, block h at `time(h)`, each with the target
+/// the chain requires.
+fn mine_at(chain: &mut Chain, n: u32, time: impl Fn(u32) -> u64) {
+    for _ in 0..n {
         let prev = chain.tip();
         let height = chain.height() + 1;
         let cb = Transaction::coinbase(
@@ -193,65 +199,86 @@ fn the_rehearsal_network_retargets_at_block_144() {
                 version: 1,
                 prev,
                 merkle_root: merkle_root(&[cb.wtxid()]),
-                time: chain.params().genesis_time + height as u64,
+                time: time(height),
                 target: chain.expected_target(&prev),
                 nonce: 0,
             },
             txs: vec![cb],
         };
-        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+        miner::mine(&mut b, &chain.params().pow, 1 << 22).unwrap();
         assert!(matches!(
             chain.submit_block(b, None),
             Ok(Accepted::NewTip { .. })
         ));
-    };
-    let t0 = chain.params().genesis_target;
-    for _ in 0..143 {
-        fast(&mut chain);
     }
-    assert_eq!(chain.tip_header().target, t0);
-    assert_eq!(chain.expected_target(&chain.tip()), t0 / 4);
-    fast(&mut chain);
-    assert_eq!(chain.height(), 144);
-    assert_eq!(chain.tip_header().target, t0 / 4);
 }
 
-/// A proportional retarget: blocks 900 s apart make block 144's span 142 ×
-/// 900 s against an expected 142 × 600 s, so its target is 1.5 times the
-/// genesis target, the value `scripts/evidence.py selftest` pins from its
-/// own copy of the rule.
+/// The rehearsal network (the testnet's ASERT rule, cheap PoW): every
+/// block's target is the ASERT module's, from block 1's timestamp and the
+/// parent's height and time; block 1 has the genesis target.
 #[test]
-fn a_proportional_retarget_at_block_144() {
+fn the_rehearsal_network_follows_asert_at_every_block() {
     let mut chain = Chain::new(Params::testnet_rehearsal());
-    let t0 = chain.params().genesis_time;
-    for _ in 0..144 {
-        let prev = chain.tip();
-        let height = chain.height() + 1;
-        let cb = Transaction::coinbase(
-            height,
-            vec![TxOut {
-                value: chain.params().subsidy(height),
-                address: wallet(1).primary_address(),
-            }],
+    let p = chain.params().clone();
+    let t0 = p.genesis_time;
+    // Fast, then slow, then on schedule.
+    mine_at(&mut chain, 150, |h| {
+        t0 + 37 * h as u64 + if h > 60 { 1500 * (h as u64 - 60) } else { 0 }
+    });
+    let headers: Vec<BlockHeader> = (0..=150)
+        .map(|h| chain.header(&chain.hash_at(h).unwrap()).unwrap().clone())
+        .collect();
+    assert_eq!(headers[1].target, p.genesis_target);
+    for h in 2..=150usize {
+        let want = bqpcoin::asert::next_target(
+            p.genesis_target,
+            p.pow_limit,
+            1,
+            headers[1].time - 600,
+            h as u32 - 1,
+            headers[h - 1].time,
+            600,
+            12 * 3600,
         );
-        let mut b = Block {
-            header: BlockHeader {
-                version: 1,
-                prev,
-                merkle_root: merkle_root(&[cb.wtxid()]),
-                time: t0 + 900 * height as u64,
-                target: chain.expected_target(&prev),
-                nonce: 0,
-            },
-            txs: vec![cb],
-        };
-        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
-        assert!(matches!(
-            chain.submit_block(b, None),
-            Ok(Accepted::NewTip { .. })
-        ));
+        assert_eq!(headers[h].target, want, "height {h}");
     }
+    // It moved both ways.
+    let targets: Vec<_> = headers.iter().map(|h| h.target).collect();
+    assert!(targets.iter().any(|&t| t < p.genesis_target));
+    assert!(targets.iter().any(|&t| t > p.genesis_target));
+}
+
+/// Block 144 with blocks 1 s apart (far ahead of schedule) and 900 s apart
+/// (behind): the values `scripts/evidence.py selftest` pins from its own
+/// copy of the rule.
+#[test]
+fn asert_block_144_matches_the_evidence_tool() {
+    for (step, pin) in [
+        (1u64, "04165bffffffffffffffffffffffffff"),
+        (900, "1fb19ffffffffffffffffffffffffffe"),
+    ] {
+        let mut chain = Chain::new(Params::testnet_rehearsal());
+        let t0 = chain.params().genesis_time;
+        mine_at(&mut chain, 144, |h| t0 + step * h as u64);
+        assert_eq!(
+            format!("{:032x}", chain.tip_header().target),
+            pin,
+            "{step} s apart"
+        );
+    }
+}
+
+/// The window rule (regtest): blocks 900 s apart make block 10's window 8 ×
+/// 900 s against an expected 8 × 600 s, so its target is 1.5 times the
+/// genesis target, the value `scripts/evidence.py selftest` pins.
+#[test]
+fn a_proportional_window_retarget_at_block_10() {
+    let mut chain = Chain::new(Params::regtest());
+    let t0 = chain.params().genesis_time;
+    mine_at(&mut chain, 9, |h| t0 + 900 * h as u64);
     let g = chain.params().genesis_target;
+    assert_eq!(chain.tip_header().target, g);
+    mine_at(&mut chain, 1, |h| t0 + 900 * h as u64);
     assert_eq!(chain.tip_header().target, g * 3 / 2, "floor(1.5 × genesis)");
     assert_eq!(
         format!("{:032x}", chain.tip_header().target),
@@ -259,16 +286,21 @@ fn a_proportional_retarget_at_block_144() {
     );
 }
 
-/// The parameters `scripts/evidence.py` copies to verify retargets
-/// independently: interval, spacing, PoW floor and genesis target.
+/// The parameters `scripts/evidence.py` copies to verify targets
+/// independently: rule (and half-life), interval, spacing, PoW floor and
+/// genesis target.
 #[test]
 fn the_evidence_tools_network_table_matches() {
-    for (p, interval, limit_shift, genesis_shift) in [
-        (Params::mainnet(), 2016, 8, 12),
-        (Params::testnet(), 144, 4, 12),
-        (Params::testnet_rehearsal(), 144, 1, 4),
-        (Params::regtest(), 10, 1, 4),
+    let asert = Retarget::Asert {
+        half_life_secs: 43_200,
+    };
+    for (p, rule, interval, limit_shift, genesis_shift) in [
+        (Params::mainnet(), asert, 2016, 4, 12),
+        (Params::testnet(), asert, 2016, 4, 12),
+        (Params::testnet_rehearsal(), asert, 2016, 1, 4),
+        (Params::regtest(), Retarget::Window, 10, 1, 4),
     ] {
+        assert_eq!(p.retarget, rule, "{}", p.network);
         assert_eq!(p.retarget_interval, interval, "{}", p.network);
         assert_eq!(p.target_spacing_secs, 600, "{}", p.network);
         assert_eq!(p.pow_limit, u128::MAX >> limit_shift, "{}", p.network);

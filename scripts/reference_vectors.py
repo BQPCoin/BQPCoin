@@ -42,8 +42,9 @@ def digest(tag, *parts):
     return hashlib.shake_256(field(('BQPCOIN/' + tag).encode()) + b''.join(parts)).digest(64)
 
 
-def network(name, time, limit_bits, period):
-    """Genesis hash, chain ID, consensus digest and network ID."""
+def network(name, time, limit_bits, period, half_life):
+    """Genesis hash, chain ID, consensus digest and network ID. `half_life`
+    is ASERT's (seconds), or None for the window rule."""
     reg = name == 'bqpcoin-regtest'
     schemes = bytes([1, 4, 2, 3, 5] if reg else [2, 5, 3])
     m = 64 if reg else 2**17
@@ -59,9 +60,12 @@ def network(name, time, limit_bits, period):
     cid = digest('chain-id/v2', name.encode(), genesis)
     params = (field(name.encode()) + field(schemes) + le(50 * 10**8, 8)
               + le(150 if reg else 210000, 4) + le(2 if reg else 100, 4)
-              + le(600, 8) + le(period, 4) + limit + target + le(time, 8)
+              + le(600, 8) + le(period, 4)
+              # The retarget rule: 0 for the window, 1 and the half-life for ASERT.
+              + (bytes([0]) if half_life is None else bytes([1]) + le(half_life, 8))
+              + limit + target + le(time, 8)
               + le(16 * 2**20, 8) + le(11, 8) + le(m, 4) * 2
-              + bytes([0]) + le(2**20, 8) + le(7, 4))
+              + bytes([0]) + le(2**20, 8) + le(8, 4))
     rules = digest('consensus-params/v2', params)
     nid = digest('network-id/v1', cid, rules)
     return {'genesis': genesis.hex(), 'chain_id': cid.hex(),
@@ -94,9 +98,9 @@ def pow_digest(m):
 def values():
     return {
         'networks': {
-            'mainnet': network('bqpcoin-main', 1764892800, 8, 2016),
-            'testnet': network('bqpcoin-testnet-1', 1796083200, 4, 144),
-            'regtest': network('bqpcoin-regtest', 1764892800, 1, 10),
+            'mainnet': network('bqpcoin-main', 1764892800, 4, 2016, 43200),
+            'testnet': network('bqpcoin-testnet-1', 1796083200, 4, 2016, 43200),
+            'regtest': network('bqpcoin-regtest', 1764892800, 1, 10, None),
         },
         'pow': {'64': pow_digest(64), '131072': pow_digest(2**17)},
     }

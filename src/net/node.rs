@@ -1191,6 +1191,9 @@ struct SyncState {
     /// summed on its own, not together with everything already buffered.
     pending_tip_height: u32,
     pending_work: u128,
+    /// Block 1's timestamp on the pending branch (ASERT's anchor, which
+    /// pre-checking the next page needs).
+    pending_block1: Option<u64>,
     /// Every header whose body is queued or in flight from this peer, with
     /// its height and claimed cumulative work. A header in here is neither
     /// new nor re-verified when announced again, and later pages may extend
@@ -1204,6 +1207,8 @@ struct Scheduled {
     header: crate::block::BlockHeader,
     height: u32,
     work: u128,
+    /// Block 1's timestamp on this header's branch (see `pending_block1`).
+    block1: Option<u64>,
 }
 
 enum Verdict {
@@ -1739,26 +1744,30 @@ impl PeerCtx {
         let page_work = new.iter().fold(0u128, |w, h| {
             w.saturating_add(crate::block::work_for_target(h.target))
         });
-        let (pre, base_height, base_work, tip_work) = {
+        let (pre, base_height, base_work, tip_work, block1) = {
             let st = sh.lock();
             if continues_pending {
                 let prev = self.sync.pending.last().expect("non-empty");
+                let block1 = self.sync.pending_block1;
                 (
                     st.chain
-                        .precheck_extension(prev, self.sync.pending_tip_height, &new),
+                        .precheck_extension(prev, self.sync.pending_tip_height, &new, block1),
                     self.sync.pending_tip_height,
                     self.sync.pending_work,
                     st.chain.tip_work(),
+                    block1,
                 )
             } else if let Some(sc) = self.sync.scheduled.get(&new[0].prev) {
                 // Extends a header whose body is still on its way: check
                 // against it rather than treating the page as an orphan
                 // (which would re-fetch, and re-verify, what's scheduled).
                 (
-                    st.chain.precheck_extension(&sc.header, sc.height, &new),
+                    st.chain
+                        .precheck_extension(&sc.header, sc.height, &new, sc.block1),
                     sc.height,
                     sc.work,
                     st.chain.tip_work(),
+                    sc.block1,
                 )
             } else {
                 (
@@ -1766,6 +1775,7 @@ impl PeerCtx {
                     st.chain.height_of(&new[0].prev).unwrap_or(0),
                     st.chain.work_of(&new[0].prev).unwrap_or(0),
                     st.chain.tip_work(),
+                    st.chain.branch_block1_time(&new[0]),
                 )
             }
         };
@@ -1802,6 +1812,7 @@ impl PeerCtx {
             self.sync.pending_tip_height = base_height + new.len() as u32;
             self.sync.pending.extend(new);
             self.sync.pending_work = claimed;
+            self.sync.pending_block1 = block1;
             self.sync.continue_from = Some(last);
             self.sync.more_headers = true;
             self.pump();
@@ -1873,6 +1884,7 @@ impl PeerCtx {
                     header: h,
                     height: start_height + k as u32,
                     work: works[k],
+                    block1,
                 },
             );
             self.sync.backlog.push_back(hash);

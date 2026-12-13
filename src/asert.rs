@@ -187,7 +187,7 @@ pub fn next_target_wide(
         // Anything shifted past 320 bits is far above any limit.
         match u32::try_from(shifts)
             .ok()
-            .filter(|&n| bits_of(&wide) + n <= 320)
+            .filter(|&n| n <= 320 - bits_of(&wide))
         {
             Some(n) => shift_left(wide, n),
             None => return pow_limit,
@@ -290,6 +290,14 @@ mod tests {
             1
         );
         assert_eq!(next_target(0, u128::MAX, 1, 0, 1, 600, 600, HL), 1);
+        // A shift of exactly u32::MAX after the 16-bit adjustment: the
+        // bound is checked without an addition that could overflow.
+        let time = 600 + (u64::from(u32::MAX) + 16) * HL;
+        assert_eq!(next_target(G, floor, 1, 0, 1, time, 600, HL), floor);
+        assert_eq!(
+            next_target(G, u128::MAX, 1, 0, 1, time - HL, 600, HL),
+            u128::MAX
+        );
         assert_eq!(
             next_target(u128::MAX, u128::MAX, 1, 0, u32::MAX, 0, 600, 1),
             1

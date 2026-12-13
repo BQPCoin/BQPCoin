@@ -436,7 +436,7 @@ def build_report(
         + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if test_seeds == 0 else ".")
     )
     lines.append(
-        "- [ ] **Scope**: a testnet release. Mainnet is not launched (its retarget rule and genesis target are open, "
+        "- [ ] **Scope**: a testnet release. Mainnet is not launched (its genesis target, the launch difficulty, is open, "
         "ARCHITECTURE §4 and §8), and BTC claims stay disabled."
     )
     lines.append("- [ ] **Open problems** (ARCHITECTURE §8) reviewed for anything this release changes.")

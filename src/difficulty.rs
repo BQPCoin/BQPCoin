@@ -74,6 +74,20 @@ pub enum Rule {
     Asert { half_life: u64, anchor: Anchor },
 }
 
+impl Rule {
+    /// The network's own rule (`Params::retarget`): ASERT anchored at block
+    /// 1, as consensus has it, or the window.
+    pub fn of(p: &Params) -> Rule {
+        match p.retarget {
+            crate::params::Retarget::Window => Rule::Window,
+            crate::params::Retarget::Asert { half_life_secs } => Rule::Asert {
+                half_life: half_life_secs,
+                anchor: Anchor::FirstBlock,
+            },
+        }
+    }
+}
+
 /// The block ASERT's schedule is measured from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor {

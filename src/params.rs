@@ -15,7 +15,30 @@ use crate::tx::{Amount, COIN};
 ///     replacing v3's, which no network ever activated.
 /// v5: the LMS/SLH-DSA hybrid scheme, and the used one-time leaf set.
 /// v6: spending policies (multisig, timelocks, hashlocks in a MAST).
-pub const CONSENSUS_RULES_VERSION: u32 = 7;
+/// v7: the chain ID commits to the network's name and genesis block.
+/// v8: a retarget rule per network ([`Retarget`]): ASERT for mainnet and
+///     the testnet, the window rule for regtest; mainnet's floor 16 times
+///     below launch difficulty.
+pub const CONSENSUS_RULES_VERSION: u32 = 8;
+
+/// How each block's target is set. Committed in
+/// [`Params::consensus_digest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retarget {
+    /// Every `retarget_interval` blocks, from the window's span, clamped 4×
+    /// either way ([`Params::next_target`]); otherwise the parent's target.
+    Window,
+    /// ASERT (aserti3-2d, [`crate::asert`]), recomputed at every block from
+    /// one anchor: block 1, mined at the genesis target, with its parent's
+    /// time taken as one spacing before block 1's own (not genesis's
+    /// timestamp, which is fixed long before mining starts). The target
+    /// doubles for every `half_life_secs` the chain falls behind one block
+    /// per spacing since then, and halves for every `half_life_secs` ahead.
+    Asert { half_life_secs: u64 },
+}
+
+/// Mainnet's ASERT half-life: 12 hours (ARCHITECTURE §4, "ASERT").
+pub const MAINNET_ASERT_HALF_LIFE_SECS: u64 = 12 * 3600;
 
 /// The default ceiling on a claim's proof. The default-profile claim
 /// proofs measure about 0.66-0.85 MB, so this leaves room without letting
@@ -55,21 +78,23 @@ pub const MAINNET_POW_EVAL_MS: u64 = 176;
 /// 2^12 = 4,096 PoW evaluations per block. At ~176 ms per evaluation that is
 /// ~12 core-minutes, i.e. ten-minute blocks from about **1.2 CPU cores**.
 ///
-/// The risk is asymmetric, so this deliberately assumes a small network:
+/// Under ASERT (12-hour half-life) a wrong guess costs days, not periods:
 /// * If the real launch network is *larger*, early blocks come faster
-///   until retargeting catches up (difficulty can rise 4× per 2,016 blocks).
-///   1,000 cores mine the first 2,016 blocks in ~24 minutes
-///   (`bqpcoin difficulty-sim --cores 1000`).
-/// * If it were *smaller* than assumed, block times stretch out by the same
-///   factor until the first retarget. An overestimate of 64× would stall
-///   the first period for years.
+///   until ASERT catches up: 1,000 cores are on schedule after about a day,
+///   having mined ~820 blocks (`bqpcoin difficulty-sim --cores 1000`).
+/// * If it is *smaller*, blocks are slower until the target eases: 0.1
+///   cores are on schedule in about 2.6 days. Smaller still is bounded by
+///   the floor ([`MAINNET_POW_LIMIT_HEADROOM_LOG2`]).
 ///
 /// Set this to the intended launch hash rate before any real launch.
 pub const MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2: u32 = 12;
 
 /// How much easier than genesis the PoW floor is (as a power of two), so a
-/// network smaller than the launch assumption can still retarget down.
-pub const MAINNET_POW_LIMIT_HEADROOM_LOG2: u32 = 4;
+/// network smaller than the launch assumption can still retarget down: 2^8,
+/// a floor of 16 evaluations a block, where even 0.01 cores get ten-minute
+/// blocks (ARCHITECTURE §4, "ASERT"; it was 2^4, 256 evaluations, before
+/// consensus rules version 8).
+pub const MAINNET_POW_LIMIT_HEADROOM_LOG2: u32 = 8;
 
 /// Parameters that the chain cannot run under.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +117,9 @@ pub struct Params {
     pub halving_interval: u32,
     pub coinbase_maturity: u32,
     pub target_spacing_secs: u64,
+    /// The retarget rule.
+    pub retarget: Retarget,
+    /// The window rule's interval (unused under ASERT, still committed).
     pub retarget_interval: u32,
     /// Easiest permitted target.
     pub pow_limit: Target,
@@ -142,6 +170,9 @@ impl Params {
             halving_interval: 210_000,
             coinbase_maturity: 100,
             target_spacing_secs: 600,
+            retarget: Retarget::Asert {
+                half_life_secs: MAINNET_ASERT_HALF_LIFE_SECS,
+            },
             retarget_interval: 2016,
             pow_limit: u128::MAX
                 >> (MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2 - MAINNET_POW_LIMIT_HEADROOM_LOG2),
@@ -178,9 +209,10 @@ impl Params {
     /// and coinbase maturity), under its own name, genesis and port, so
     /// nothing signed on it is valid on mainnet or after a reset.
     ///
-    /// Differences from mainnet, all for a small, changing set of miners:
-    /// retargets every 144 blocks (about a day) rather than 2,016, and the
-    /// PoW floor sits 2^8 below the launch difficulty rather than 2^4.
+    /// Since consensus rules version 8 it also has mainnet's retarget rule
+    /// (ASERT, 12-hour half-life) and floor (16 evaluations a block), which
+    /// suit a small, changing set of miners as they do mainnet; before, it
+    /// retargeted every 144 blocks to make up for the 2,016-block window.
     ///
     /// **Reset:** bump the generation in the name (`bqpcoin-testnet-2`) and
     /// set a new `genesis_time`. The chain ID commits to both, so the
@@ -189,8 +221,6 @@ impl Params {
         let main = Params::mainnet();
         Params {
             network: "bqpcoin-testnet-1",
-            retarget_interval: 144,
-            pow_limit: u128::MAX >> (MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2 - 8),
             genesis_target: u128::MAX >> MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2,
             genesis_time: 1_796_083_200, // 2026-12-01T00:00:00Z
             default_port: 19333,
@@ -236,6 +266,8 @@ impl Params {
             halving_interval: 150,
             coinbase_maturity: 2,
             target_spacing_secs: 600,
+            // The window rule, kept for fast local tests of retargeting.
+            retarget: Retarget::Window,
             retarget_interval: 10,
             pow_limit: u128::MAX >> 1,
             genesis_target: u128::MAX >> 4,
@@ -316,8 +348,12 @@ impl Params {
             .u32(self.halving_interval)
             .u32(self.coinbase_maturity)
             .u64(self.target_spacing_secs)
-            .u32(self.retarget_interval)
-            .u128(self.pow_limit)
+            .u32(self.retarget_interval);
+        match self.retarget {
+            Retarget::Window => w.u8(0),
+            Retarget::Asert { half_life_secs } => w.u8(1).u64(half_life_secs),
+        };
+        w.u128(self.pow_limit)
             .u128(self.genesis_target)
             .u64(self.genesis_time)
             .u64(self.max_block_bytes as u64)
@@ -356,6 +392,13 @@ impl Params {
         if self.target_spacing_secs == 0 {
             return fail("target_spacing_secs must be positive");
         }
+        if let Retarget::Asert { half_life_secs } = self.retarget {
+            // Positive, and small enough that the exponent's arithmetic
+            // (in i128) can't overflow for any u64 time.
+            if half_life_secs == 0 || half_life_secs > 1 << 40 {
+                return fail("an ASERT half-life must be in 1..=2^40 seconds");
+            }
+        }
         let max_span = self
             .target_spacing_secs
             .checked_mul(self.retarget_interval as u64)
@@ -391,6 +434,32 @@ impl Params {
             return fail("max_claim_proof_bytes must be positive and below max_block_bytes");
         }
         Ok(())
+    }
+
+    /// The ASERT target for the block after a parent at `parent_height`
+    /// with timestamp `parent_time`, on a chain whose block 1 has timestamp
+    /// `block1_time` (see [`Retarget::Asert`]). Block 1 itself is mined at
+    /// the genesis target.
+    pub fn asert_target(
+        &self,
+        half_life_secs: u64,
+        block1_time: u64,
+        parent_height: u32,
+        parent_time: u64,
+    ) -> Target {
+        if parent_height == 0 {
+            return self.genesis_target;
+        }
+        crate::asert::next_target(
+            self.genesis_target,
+            self.pow_limit,
+            1,
+            block1_time.saturating_sub(self.target_spacing_secs),
+            parent_height,
+            parent_time,
+            self.target_spacing_secs,
+            half_life_secs,
+        )
     }
 
     /// Number of block intervals measured by the retarget at `height` (a
@@ -464,6 +533,56 @@ mod tests {
             easier > p.genesis_target * 3 && easier <= p.pow_limit,
             "a slow launch network retargets ~4x easier"
         );
+    }
+
+    #[test]
+    fn the_retarget_rule_is_validated_and_committed() {
+        for (rule, ok) in [
+            (Retarget::Asert { half_life_secs: 0 }, false),
+            (Retarget::Asert { half_life_secs: 1 }, true),
+            (
+                Retarget::Asert {
+                    half_life_secs: 1 << 40,
+                },
+                true,
+            ),
+            (
+                Retarget::Asert {
+                    half_life_secs: (1 << 40) + 1,
+                },
+                false,
+            ),
+            (Retarget::Window, true),
+        ] {
+            let p = Params {
+                retarget: rule,
+                ..Params::mainnet()
+            };
+            assert_eq!(p.validate().is_ok(), ok, "{rule:?}");
+        }
+        // The rule and its half-life are in the consensus digest.
+        let main = Params::mainnet();
+        let window = Params {
+            retarget: Retarget::Window,
+            ..Params::mainnet()
+        };
+        let other = Params {
+            retarget: Retarget::Asert {
+                half_life_secs: 86_400,
+            },
+            ..Params::mainnet()
+        };
+        assert_ne!(main.consensus_digest(), window.consensus_digest());
+        assert_ne!(main.consensus_digest(), other.consensus_digest());
+        // Mainnet: ASERT, 12 h, floor 16 evaluations (2^4 below 2^128).
+        assert_eq!(
+            main.retarget,
+            Retarget::Asert {
+                half_life_secs: 43_200
+            }
+        );
+        assert_eq!(main.pow_limit, u128::MAX >> 4);
+        assert_eq!(Params::regtest().retarget, Retarget::Window);
     }
 
     #[test]

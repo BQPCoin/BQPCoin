@@ -1,9 +1,9 @@
 # Running a BQPCoin testnet node
 
 For operators of the public testnet (`--network test`, `bqpcoin-testnet-1`).
-Mainnet is not launched: its retarget rule and launch difficulty are open
-decisions (ARCHITECTURE §4, "Launch calibration and network growth"), and
-BTC claims are disabled on both networks. Testnet coins have no value, and
+Mainnet is not launched: its launch difficulty is an open decision
+(ARCHITECTURE §4), and BTC claims are disabled on both networks. Both use
+ASERT difficulty with a 12-hour half-life (consensus rules version 8). Testnet coins have no value, and
 a testnet reset starts a new chain whose signatures are not valid on the old
 one (ARCHITECTURE §5c).
 

@@ -24,8 +24,8 @@ USAGE:
                    [--compare]
                    (how retargeting meets a network of the wrong size; SCHEDULE is
                    CORES[@HOURS],..., e.g. 100,1@720; default: the launch assumption.
-                   --rule asert simulates ASERT, not consensus; --compare prints the
-                   comparison tables of ARCHITECTURE §4)
+                   --rule defaults to the network's (ASERT on main and test);
+                   --compare prints the comparison tables of ARCHITECTURE §4)
     bqpcoin node   [--network regtest|test|test-rehearsal|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
@@ -250,15 +250,23 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     let seed = num("--seed", 1.0, |x| {
         (0.0..=1e15).contains(&x) && x.fract() == 0.0
     }) as u64;
-    let half_life = (num("--half-life", 12.0, |x| (0.1..=10_000.0).contains(&x)) * 3600.0) as u64;
+    let own = difficulty::Rule::of(&params);
+    let default_hl = match own {
+        difficulty::Rule::Asert { half_life, .. } => half_life as f64 / 3600.0,
+        difficulty::Rule::Window => 12.0,
+    };
+    let half_life =
+        (num("--half-life", default_hl, |x| (0.1..=10_000.0).contains(&x)) * 3600.0) as u64;
     let anchor = match values.get("--anchor").map(String::as_str) {
         None | Some("first") => difficulty::Anchor::FirstBlock,
         Some("genesis") => difficulty::Anchor::Genesis,
         Some(v) => bad("--anchor", v),
     };
+    // Without --rule, the network's own (mainnet and the testnet: ASERT).
     let rule = match values.get("--rule").map(String::as_str) {
-        None | Some("window") => difficulty::Rule::Window,
-        Some("asert") => difficulty::Rule::Asert { half_life, anchor },
+        None if own == difficulty::Rule::Window => difficulty::Rule::Window,
+        None | Some("asert") => difficulty::Rule::Asert { half_life, anchor },
+        Some("window") => difficulty::Rule::Window,
         Some(v) => bad("--rule", v),
     };
     for k in ["--half-life", "--anchor"] {
@@ -307,13 +315,21 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     let spacing = params.target_spacing_secs as f64;
     let day = 86_400.0;
     println!(
-        "difficulty-sim: {}, retarget every {} blocks{}, {} s spacing",
+        "difficulty-sim: {}, {}, {} s spacing",
         params.network,
-        params.retarget_interval,
-        if params.retarget_interval == real_interval {
-            String::new()
-        } else {
-            format!(" (the network's rule is {real_interval})")
+        match rule {
+            difficulty::Rule::Window => format!(
+                "retarget every {} blocks{}",
+                params.retarget_interval,
+                if params.retarget_interval == real_interval {
+                    String::new()
+                } else {
+                    format!(" (the network's interval is {real_interval})")
+                }
+            ),
+            difficulty::Rule::Asert { half_life, .. } => {
+                format!("ASERT with a {} h half-life", half_life as f64 / 3600.0)
+            }
         },
         params.target_spacing_secs
     );
@@ -331,14 +347,26 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     println!(
         "  rule:       {}",
         match rule {
-            difficulty::Rule::Window =>
-                format!("window of {} blocks, 4× clamp", params.retarget_interval),
+            difficulty::Rule::Window => format!(
+                "window of {} blocks, 4× clamp{}",
+                params.retarget_interval,
+                if own == difficulty::Rule::Window {
+                    " (the network's rule)"
+                } else {
+                    " (not the network's rule)"
+                }
+            ),
             difficulty::Rule::Asert { half_life, anchor } => format!(
-                "ASERT (simulated, not consensus), half-life {} h, anchored at {}",
+                "ASERT, half-life {} h, anchored at {}{}",
                 half_life as f64 / 3600.0,
                 match anchor {
                     difficulty::Anchor::Genesis => "genesis",
                     difficulty::Anchor::FirstBlock => "block 1",
+                },
+                if rule == own {
+                    " (the network's rule)"
+                } else {
+                    " (not the network's rule)"
                 }
             ),
         }
@@ -590,7 +618,7 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         (0.01, "0.01 cores"),
     ];
     let intermittent = difficulty::daily_bursts(days, 100.0, 6.0, 1.0);
-    let floors = [floor_now, 16, 1];
+    let floors = [256, 16, 1];
     // Every cell, in print order.
     let mut cells = vec![];
     let cell = |params: Params, rule, phases: Vec<Phase>, since: f64, launch_delay, jitter| Cell {
@@ -759,7 +787,7 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         difficulty::evals_per_block(base.genesis_target)
     );
     println!(
-        "{runs} runs a cell, {days} days each. Medians, 95th percentile in brackets; \"in band\": the expected block interval within 450–800 s at the hash rate then mining; \"7-day stretch\": the first time it then stays in band for 7 days on end, which says nothing about afterwards (\"left the band again after\" and \"time out of band after\" do). ASERT anchored at block 1. Simulated: consensus still uses the window rule.\n"
+        "{runs} runs a cell, {days} days each. Medians, 95th percentile in brackets; \"in band\": the expected block interval within 450–800 s at the hash rate then mining; \"7-day stretch\": the first time it then stays in band for 7 days on end, which says nothing about afterwards (\"left the band again after\" and \"time out of band after\" do). ASERT anchored at block 1, as consensus has it (rules version 8); the window rows are the rule before it.\n"
     );
     println!("**Miners leaving** (1,000 cores from launch; time after the drop):\n");
     for &(_, title) in &departures {

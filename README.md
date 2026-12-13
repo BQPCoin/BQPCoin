@@ -21,7 +21,7 @@ nothing but SHAKE256:
 | Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
 | Ledger | UTXO, segregated witnesses, non-malleable txids |
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
-| Consensus | Most-cumulative-work fork choice, retargeting, undo-based reorgs |
+| Consensus | Most-cumulative-work fork choice, ASERT difficulty (12-hour half-life; regtest: a window), undo-based reorgs |
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
@@ -117,11 +117,11 @@ cargo run --release -- pow-quantum
 ```
 
 ```bash
-cargo run --release -- difficulty-sim --cores 1000,10@240
+cargo run --release -- difficulty-sim --cores 1000,10@720
 ```
 
 ```bash
-cargo run --release -- difficulty-sim --rule asert --half-life 12 --cores 1000,10@720
+cargo run --release -- difficulty-sim --rule window --cores 1000,10@720
 ```
 
 Run a small local network: two nodes, a payment between their wallets,
@@ -241,8 +241,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/pow_quantum.rs` | Grover mining cost model and block race (`bqpcoin pow-quantum`; not consensus) |
-| `src/difficulty.rs` | Retarget simulation under a changing network: the window rules and ASERT (`bqpcoin difficulty-sim`, `--compare`; not consensus) |
-| `src/asert.rs` | ASERT (aserti3-2d) target arithmetic in integers, 128- and 256-bit; checked against Bitcoin Cash's vectors (not yet consensus) |
+| `src/difficulty.rs` | Retarget simulation under a changing network: ASERT (the network's rule) and the window rules (`bqpcoin difficulty-sim`, `--compare`; not consensus) |
+| `src/asert.rs` | ASERT (aserti3-2d) target arithmetic in integers, 128- and 256-bit; checked against Bitcoin Cash's vectors; mainnet's and the testnet's retarget rule since consensus rules version 8 |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
 | `src/rpc.rs` | The node's JSON-RPC: HTTP on loopback with a cookie, the wallet (lock/unlock with a timeout), policies, co-signing, raw transactions; and its client |
 | `src/wallet_file.rs` | The wallet file: public data in the clear, seed and preimages sealed with ChaCha20-Poly1305 under an Argon2id passphrase key |
@@ -276,7 +276,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/node_mempool.rs` | A restarted node reloading its pool and announcing it to a reconnecting peer; a damaged file ignored; peers that are behind, far behind or short of maturity still getting payments; more announced than remembered recovered with `GetPool` |
 | `tests/sizing.rs` | Payments sized to a block: mainnet's 560/561 (256s) and 1,026/1,027 (192s) input boundaries, the mempool admitting exactly the template budget, the wallet refusing before signing (no one-time leaf used), hybrid payments planned onto one-time leaves when only those fit (fresh, one leaf left with the other input at its fallback, at 17,617 and 17,618 bytes, exhausted, restored without state; mainnet's 1,024 inputs with one leaf), counted sizes matching serialization at the length-prefix boundaries, an oversized saved transaction left out on reload, and balances by maturity, pending spends, restart and reorg |
 | `tests/caches.rs` | Bounded verification caches: a mempool signature a hit in its block; tiny and disabled budgets verifying again with the same tips, reorgs and UTXO set |
-| `tests/testnet.rs` | The testnet: mainnet's rules under its own name, IDs and ports; a payment signed before a reset refused after it; no cross-network signatures; the rehearsal network the testnet but for its PoW, and its first retarget at block 144 |
+| `tests/testnet.rs` | The testnet: mainnet's rules under its own name, IDs and ports; a payment signed before a reset refused after it; no cross-network signatures; the rehearsal network the testnet but for its PoW; ASERT at every block, and block 144's target pinned with `scripts/evidence.py`; regtest's window retarget at block 10 |
 | `tests/node_mining.rs` | Mining stopped by shutdown or a stop request during an unfinished search, and moved onto a new tip that arrives mid-search |
 | `tests/node_lifecycle.rs` | The binary: `stop` and SIGTERM saving the pool for the next start; a node with its output closed keeps running; the seed choice (defaults, `--seed`, `--no-default-seeds`) reported |
 | `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, rescanning after sync, a restored wallet's next address inside the next restore's gap, retrying a failed stateful creation, three nodes co-signing, a pending sweep reserving its policy output through confirmation and a reorg |
@@ -286,7 +286,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
 | `tests/signing_lock.rs` | Signing without the chain lock: `send`, `partialsign` and `sweeppolicy` paused at their first signature while the lock is free and a block is mined; a payment whose input is spent meanwhile refused on submission, and a hybrid one keeping its reserved leaf consumed; a busy signing state never holding up the chain; a measurement of lock waits (ignored) |
 | `tests/asert.rs` | ASERT arithmetic: all 14,000 rows of Bitcoin Cash's aserti3-2d test vectors (`tests/data/aserti3-2d`), and 70 128-bit vectors from an independent Python implementation (`scripts/asert_reference.py`, which CI also runs against the Bitcoin Cash vectors and with `--check`) |
-| `tests/difficulty.rs` | The difficulty simulator against the chain: twenty simulated regtest histories (clamped and unclamped retargets both ways, the floor, bunched timestamps) mined as real blocks, each needing the simulated target at every height; the command line reporting ASERT runs by their first target change and refusing short or fractional `--compare` horizons |
+| `tests/difficulty.rs` | The difficulty simulator against the chain: twenty simulated regtest histories under the window rule (clamped and unclamped retargets both ways, the floor, bunched timestamps) and ten rehearsal-network histories under ASERT, mined as real blocks, each needing the simulated target at every height; the command line reporting ASERT runs by their first target change and refusing short or fractional `--compare` horizons |
+| `tests/header_gate.rs` | Unmined headers with exact ASERT targets claiming more work than the node's chain: one batch of PoW evaluations, then a ban |
 | `tests/scale.rs` | The streaming UTXO digest equal to the buffered one; measurements of restart, the digest, the funded-address set and a new block at 100,000 and 1,000,000 UTXOs (ignored) |
 | `tests/scale_mixed.rs` | A mixed history's coin plan checked for 100,000 blocks; measurements of signed payments with policy outputs, wallet queries, restarts and a checked three-block reorg at increasing sizes (ignored) |
 | `tests/proof_exchange.rs` | A claim-style proof made by one build verified by another (serial and parallel provers), run by `scripts/cross_build_proofs.sh`; ignored in ordinary runs |
@@ -315,7 +316,7 @@ testnet (`--network test`) runs mainnet's rules under its own name, genesis
 and signing domain, with BTC claims disabled on both. Two multi-node
 rehearsals run in CI: `scripts/rehearsal.sh` on regtest, and
 `scripts/testnet_rehearsal.sh` under the testnet's rules (100-block
-maturity, a retarget at block 144) with a cheap PoW
+maturity, ASERT difficulty) with a cheap PoW
 (`--network test-rehearsal`), as the hosted runbook runs them, recording
 and checking its evidence with `scripts/evidence.py`, the hosted run's
 tool.

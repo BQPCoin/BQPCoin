@@ -21,7 +21,12 @@ fn node(tag: &str) -> Node {
 }
 
 fn node_with(tag: &str, f: impl FnOnce(&mut NodeConfig)) -> Node {
-    let mut c = NodeConfig::new(Params::regtest(), identity(tag));
+    node_on(Params::regtest(), tag, f)
+}
+
+fn node_on(params: Params, tag: &str, f: impl FnOnce(&mut NodeConfig)) -> Node {
+    let id = KeyPair::from_seed(params.p2p_identity_scheme, tag.as_bytes());
+    let mut c = NodeConfig::new(params, id);
     c.listen = Some("127.0.0.1:0".parse().unwrap());
     c.verbose = std::env::var("BQP_VERBOSE").is_ok();
     // Automatic outbound connections are off unless a test turns them on,
@@ -271,6 +276,35 @@ fn heavier_fork_spanning_several_header_pages_is_found() {
             a.wait_until(SHORT_WAIT, |s| s.chain.tip() == b_tip.1),
             "a ({ours} blocks) must reorganise onto b's {theirs}-block branch"
         );
+    }
+}
+
+/// The same under ASERT (the rehearsal network: the testnet's rule with a
+/// cheap PoW). Every target depends on the branch's own block 1, so a
+/// branch forking at genesis must be pre-checked against its block 1, not
+/// ours: in the first page (block 1 among the headers), across pending
+/// pages that don't yet overtake our work, and past them.
+#[test]
+fn asert_forks_from_genesis_sync_across_header_pages() {
+    for (i, (ours, theirs)) in [(4, 5), (7, 9), (2, 11)].into_iter().enumerate() {
+        let p = Params::testnet_rehearsal;
+        let a = node_on(p(), &format!("a-asert-{i}"), |_| {});
+        let b = node_on(p(), &format!("b-asert-{i}"), |c| c.headers_batch = 3);
+        mine(&a, ours, identity("ra").address());
+        // Mined a second later, so b's block 1 (the anchor) differs.
+        std::thread::sleep(Duration::from_millis(1100));
+        mine(&b, theirs, identity("rb").address());
+        assert_ne!(
+            a.with_state(|s| s.chain.block_at(1).unwrap().header.time),
+            b.with_state(|s| s.chain.block_at(1).unwrap().header.time)
+        );
+        let b_tip = b.tip();
+        connect(&a, &b);
+        assert!(
+            a.wait_until(SHORT_WAIT, |s| s.chain.tip() == b_tip.1),
+            "a ({ours} blocks) must reorganise onto b's {theirs}-block ASERT branch"
+        );
+        assert_eq!(a.peers().len(), 1, "b was not banned");
     }
 }
 

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # The hosted testnet runbook (docs/ARCHITECTURE.md, "The testnet"), on one
 # machine under the testnet's rules: `--network test-rehearsal` is the
-# testnet with a cheap PoW (100-block maturity, retargets every 144 blocks,
-# the testnet's schemes, identities and peer rules), so CI can run it.
+# testnet with a cheap PoW (100-block maturity, ASERT with a 12-hour
+# half-life, the testnet's schemes, identities and peer rules), so CI can
+# run it.
 #
 # Five nodes from empty data directories, mining with --mine-to like hosted
 # miners, paused at each convergence checkpoint (`setmining`). The payer's
 # wallet stays locked until its balance is spendable (maturity), then
-# unlocks to pay. It checks the first retarget, at block 144, on every
-# node; a late joiner; losing the seed; a partition into two mining sides
+# unlocks to pay. It checks every block's ASERT target against the evidence
+# tool's own copy of the rule, on every node; a late joiner; losing the seed; a partition into two mining sides
 # and rejoining, with every node ending on one tip and UTXO digest and no
 # confirmed payment lost. It reports sync time, the targets, peak memory and
 # verification-cache sizes:
@@ -176,24 +177,39 @@ mine A 1
 CP=$(checkpoint S A B C D); echo "checkpoint: ${CP}"
 wait_balance C $((2 * COIN))
 
-say "the first retarget, at block 144"
-T0=$(info A target)
+say "ASERT: every block's target, at tip 143 and after"
+# The target for the block after a tip, from block 1's timestamp and the
+# tip's height and time, by scripts/evidence.py's own copy of the rule (not
+# the node's). Blocks here come seconds apart, far ahead of the 600 s
+# schedule, so the target hardens as the chain gets ahead.
+asert_next() {
+    local tip h1
+    tip=$(cli A rpc getblockheaders "$1" 1 | json "f\"{d[0]['height']} {d[0]['time']}\"")
+    h1=$(cli A rpc getblockheaders 1 1 | json "d[0]['time']")
+    python3 -I -c "import sys, importlib.util as u
+s = u.spec_from_file_location('ev', sys.argv[1]); ev = u.module_from_spec(s); s.loader.exec_module(ev)
+h, t = map(int, sys.argv[3].split())
+print(format(ev.asert_target(ev.NETWORKS['bqpcoin-testnet-rehearsal'], int(sys.argv[2]), h, t), '032x'))" \
+        "$(dirname "$0")/evidence.py" "$h1" "$tip"
+}
+T0=$(cli A rpc getblockheaders 0 1 | json "d[0]['target']")
 H=$(info A height)
-[ "$H" -lt 143 ] || fail "already past the retarget"
+[ "$H" -lt 143 ] || fail "already past block 143"
 mine A $((143 - H))
 checkpoint S A B C D >/dev/null
-[ "$(info A target)" = "$T0" ] || fail "the target changed before block 144"
 NEXT=$(info A next_target)
+WANT=$(asert_next 143)
+[ "$NEXT" = "$WANT" ] || fail "next target at tip 143 is $NEXT, the evidence tool's ASERT gives $WANT"
+python3 -c "import sys; sys.exit(int('$NEXT', 16) >= int('$T0', 16))" \
+    || fail "far ahead of schedule, the target should be below genesis's"
 mine A 2
 CP=$(checkpoint S A B C D); echo "checkpoint: ${CP}"
-# Blocks 1-143 came far faster than 600 s apart, so the retarget makes the
-# next period the most it can, 4x harder: T0 / 4.
-WANT=$(python3 -c "print(format(int('$T0', 16) // 4, '032x'))")
-[ "$NEXT" = "$WANT" ] || fail "next target at tip 143 is $NEXT, expected $WANT"
+T145=$(cli A rpc getblockheaders 145 1 | json "d[0]['target']")
+[ "$T145" = "$(asert_next 144)" ] || fail "block 145's target isn't ASERT's"
 for n in S A B C D; do
-    [ "$(info "$n" target)" = "$WANT" ] || fail "$n's target after block 144 isn't $WANT"
+    [ "$(info "$n" target)" = "$T145" ] || fail "$n's tip target isn't $T145"
 done
-echo "target ${T0} -> ${WANT} at block 144, on every node"
+echo "target ${T0} (genesis) -> ${NEXT} (block 144) -> ${T145} (block 145), on every node"
 
 say "the seed goes away; the others keep relaying and mining"
 # S's evidence, checked against the others now, while it still runs (the
@@ -247,7 +263,7 @@ echo "C's balance: $((5 * COIN)) (both payments confirmed, none lost)"
 
 say "report"
 echo "late joiner sync: ${SYNC}s"
-echo "retarget at block 144: ${T0} -> ${WANT}"
+echo "ASERT targets: genesis ${T0}, block 144 ${NEXT}, block 145 ${T145}"
 for n in A B C D; do
     sample_peak "$n"
     if [ "${PEAK[$n]:-0}" -gt 0 ]; then hwm="${PEAK[$n]} kB (across restarts)"
@@ -264,9 +280,9 @@ for n in "${!WATCH[@]}"; do kill "${WATCH[$n]}" 2>/dev/null || true; done
 "${EVIDENCE[@]}" report "$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl \
     --expect C=$((5 * COIN)) --out "$WORK/report.md" >/dev/null \
     || { cat "$WORK/report.md"; fail "the evidence report found a problem"; }
-grep -E '^\| 144 |^- ok: every retarget|^No tip|tips seen|^\*\*' "$WORK/report.md"
+grep -E '^\| 144 |^- ok: every block|^No tip|tips seen|^\*\*' "$WORK/report.md"
 # The report fails when it should: another UTXO digest on one node, a
-# block-144 target the rule doesn't give, a wrong expected balance.
+# block-144 target ASERT doesn't give, a wrong expected balance.
 tampered() {
     python3 -I -c "import json,sys; e=json.load(open(sys.argv[1])); exec(sys.argv[3]); json.dump(e, open(sys.argv[2], 'w'))" \
         "$WORK/$1.json" "$WORK/$1.bad.json" "$2"
