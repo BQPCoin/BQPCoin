@@ -1834,9 +1834,13 @@ stays in the store:
   the node marks it unreconciled (`State::unreconciled`) and tries again
   before every block template and at every tip; until it succeeds, a
   miner's template holds the coinbase alone (`node::block_template`), never
-  a block the chain would refuse. Transactions a reorganisation took off
+  a block the chain would refuse. A template's fees are the ones the pool
+  validated at admission, so building it reads nothing that could fail and
+  leave a fee out of the reward. Transactions a reorganisation took off
   the chain are kept until the pool reconciles, and so is one whose inputs
   can't be read when it goes back in; deferred transactions are kept too.
+  What is kept is bounded: each transaction once, oldest first, within the
+  chain's reorg recovery budget across every reorganisation meanwhile.
 * **No start from a replay that couldn't read.** The saved pool is
   replayed through admission at start; a storage error during that replay
   isn't a verdict on a transaction (`LoadError::Storage`): the node doesn't
@@ -1890,20 +1894,21 @@ switched off (`BQPCOIN_SCALE_NO_COUNT`).
 
 The database is measured as built, before anything else is added. Last,
 on the chain reopened at a small budget (`--utxo-cache 1`, 5,242
-outputs), a block of 100,000 outputs against a control block of one, by
-the live heap's change (signed):
+outputs): no block (a control), a block of one output, and one of
+100,000, each built after the first heap sample and consumed by the
+chain. Live heap differences, signed:
 
-| | 1-output block | 100,000-output block |
-|---|---:|---:|
-| Store open (100k / 1M UTXOs before it) | +0.06 / +16 MiB | +58 / +166 MiB |
-| Then a budget of 0 | 0 | −1.2 MiB |
-| After closing the store, against before the block | −0.06 / −0.12 MiB | −6.9 / −7.0 MiB |
-| UTXO table slots (budget 1 MiB / 0) | 6 / 6 | 7,168 / 0 |
+| | No block | 1-output block | 100,000-output block |
+|---|---:|---:|---:|
+| Store open, over the block (100k / 1M UTXOs before it) | 0 / 0 | +0.06 / +16 MiB | +65 / +189 MiB |
+| Then a budget of 0 | 0 | 0 | −1.2 MiB |
+| Store closed, against before opening | 0.00 / +0.01 MiB | +0.01 / +0.01 MiB | 0.00 / +0.01 MiB |
+| UTXO table slots (budget 1 MiB / 0) | 0 / 0 | 6 / 6 | 7,168 / 0 |
 
-What the open store holds is the database's page cache (redb bounds it at
-1 GiB); with it closed, the chain keeps nothing of the wide block: its
-cache, validation reads and uncommitted changes are back at or below
-where they were.
+With the store closed, the wide block leaves the heap where the control
+does: the chain keeps nothing of it (its cache, validation reads and
+uncommitted changes). What the open store holds over it is the
+database's page cache, which redb bounds at 1 GiB.
 
 Before (format 4, at a million UTXOs): 514 MiB of database, 565 MiB held
 right after a 0.85–0.88 s restart, 340 MiB left once the store closed

@@ -1561,7 +1561,13 @@ impl Chain {
     }
 
     /// Bytes of a losing branch's transactions held for the mempool, at
-    /// most (default [`DEFAULT_REORG_RECOVERY_BYTES`]).
+    /// most (default [`DEFAULT_REORG_RECOVERY_BYTES`]); a node holds no more
+    /// than this across reorganisations while its pool waits to reconcile.
+    pub fn reorg_recovery_bytes(&self) -> usize {
+        self.reorg_recovery_bytes
+    }
+
+    /// Set [`Self::reorg_recovery_bytes`].
     pub fn set_reorg_recovery_bytes(&mut self, bytes: usize) {
         self.reorg_recovery_bytes = bytes;
     }

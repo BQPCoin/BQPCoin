@@ -604,8 +604,10 @@ pub struct State {
     pub unreconciled: bool,
     /// Transactions taken off the chain by reorganisations since the pool
     /// was last reconciled, kept until it is (to go back in the pool, and to
-    /// defer their children).
+    /// defer their children): each once, oldest first, within the chain's
+    /// reorg recovery budget across all the reorganisations meanwhile.
     reorged_back: Vec<Transaction>,
+    reorged_back_bytes: usize,
 }
 
 impl State {
@@ -616,14 +618,39 @@ impl State {
             deferred: crate::mempool::Deferred::default(),
             unreconciled: false,
             reorged_back: vec![],
+            reorged_back_bytes: 0,
         }
+    }
+
+    /// Hold transactions a reorganisation took off until the pool
+    /// reconciles: each once, oldest first, and none past the chain's reorg
+    /// recovery budget (the newest are dropped, as the chain drops them).
+    fn hold_reorged(&mut self, txs: Vec<Transaction>) {
+        let budget = self.chain.reorg_recovery_bytes();
+        let mut held: HashSet<Hash512> = self.reorged_back.iter().map(|t| t.txid()).collect();
+        for t in txs {
+            if !held.insert(t.txid()) {
+                continue;
+            }
+            let size = t.to_bytes().len();
+            if self.reorged_back_bytes + size > budget {
+                break;
+            }
+            self.reorged_back_bytes += size;
+            self.reorged_back.push(t);
+        }
+    }
+
+    /// Bytes of reorganised transactions held for the pool.
+    pub fn reorged_back_bytes(&self) -> usize {
+        self.reorged_back_bytes
     }
 
     /// After a new tip: the pool follows the chain, and deferred
     /// transactions that can now enter do. Returns those, to announce.
     pub fn on_new_tip(&mut self) -> Vec<Hash512> {
         let back = self.chain.take_reorged_out();
-        self.reorged_back.extend(back);
+        self.hold_reorged(back);
         self.unreconciled = true;
         self.reconcile()
     }
@@ -646,6 +673,7 @@ impl State {
         };
         self.unreconciled = false;
         let back = std::mem::take(&mut self.reorged_back);
+        self.reorged_back_bytes = 0;
         // A pending payment whose parent a reorganisation took off the
         // chain lost its input, but only until the parent confirms again:
         // it waits in the deferred set, retried at each tip, rather than
@@ -669,7 +697,7 @@ impl State {
                 Ok(id) => entered.push(id),
                 Err(crate::mempool::MempoolError::Invalid(ChainError::Storage(e))) => {
                     eprintln!("[node] a reorganised transaction waits: {e}");
-                    self.reorged_back.push(tx);
+                    self.hold_reorged(vec![tx]);
                     self.unreconciled = true;
                 }
                 Err(e) if crate::mempool::Deferred::is_height_dependent(&e) => {

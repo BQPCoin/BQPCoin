@@ -241,24 +241,31 @@ fn measurements_at_scale() {
         );
         // Memory after a block, at a small budget (--utxo-cache 1: 5,242
         // outputs), measured last (the database measured above is as
-        // built): a control block of one output, then one of 100,000. For
-        // each, the live heap's change (signed) with the store open, after
-        // setting the budget to 0, and after closing the store (the
-        // database's page cache gone, what the chain itself kept).
-        for (label, n_out, first) in [
-            ("1-output", 1, u64::MAX / 8),
-            ("100,000-output", 100_000, u64::MAX / 4),
+        // built): no block (the control), a block of one output, and one of
+        // 100,000. Each opens the chain, adds its block (built after the
+        // first sample, and consumed by the chain), sets the budget to 0
+        // and closes the store. Live heap differences are signed: with the
+        // store open, the block's (from before it was built); then the
+        // budget's; and once the store is closed, against before opening,
+        // which the control's says is no block's doing.
+        for (label, outputs) in [
+            ("no block", 0u64),
+            ("1-output", 1),
+            ("100,000-output", 100_000),
         ] {
             let live = || LIVE.load(Ordering::Relaxed) as i64;
+            let before_open = live();
             let mut chain = Chain::open(params.clone(), &path).unwrap();
             chain.set_cache_caps(CacheCaps {
                 utxos: (1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES,
                 ..CacheCaps::DEFAULT
             });
-            let b = wide_block(&chain, n_out, first);
             let l0 = live();
             let t = std::time::Instant::now();
-            add(&mut chain, b);
+            if outputs > 0 {
+                let b = wide_block(&chain, outputs, u64::MAX / 8 + outputs);
+                add(&mut chain, b);
+            }
             let took = t.elapsed();
             let l1 = live();
             let slots = chain.utxo_cache_capacity();
@@ -273,10 +280,10 @@ fn measurements_at_scale() {
             drop(chain);
             let m = |d: i64| d as f64 / 1048576.0;
             println!(
-                "  {label} block at a 1 MiB budget {took:>8.2?}: heap {:+.2} MiB (store open), {:+.2} at budget 0, {:+.2} after closing the store; {} / {} UTXO slots",
+                "  {label:>15} at a 1 MiB budget {took:>8.2?}: heap {:+.2} MiB (store open), {:+.2} at budget 0; closed: {:+.2} MiB against before opening; {} / {} UTXO slots",
                 m(l1 - l0),
                 m(l2 - l1),
-                m(l3 - l0),
+                m(l3 - before_open),
                 slots,
                 zero_slots
             );

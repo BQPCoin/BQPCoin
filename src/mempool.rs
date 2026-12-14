@@ -281,6 +281,12 @@ impl Mempool {
         Ok(txid)
     }
 
+    /// The fee a pooled transaction pays, as found when it was admitted
+    /// (its inputs' values can't change while it stays valid).
+    pub fn fee(&self, txid: &Hash512) -> Option<Amount> {
+        self.txs.get(txid).map(|e| e.fee)
+    }
+
     /// Highest fee-rate transactions fitting in `max_bytes`.
     pub fn select(&self, max_bytes: usize) -> Vec<Transaction> {
         let mut entries: Vec<&PoolEntry> = self.txs.values().collect();

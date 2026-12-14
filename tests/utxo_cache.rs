@@ -587,3 +587,107 @@ fn a_failed_read_checking_a_transaction_doesnt_stop_the_chain() {
     assert!(c.check_transaction(&pay).is_ok(), "the chain stopped");
     extend(&mut c, vec![pay], a, 0);
 }
+
+/// The template's fees are the ones the pool validated at admission: with
+/// the pool reconciled, a read that fails while the template is built can't
+/// leave a payment's fee out of the coinbase.
+#[test]
+fn template_fees_need_no_reads() {
+    use bqpcoin::net::node::{State, block_template};
+    let db = TempDb::new("template-fees");
+    let (mut c, fail, _) = failing_chain(&db);
+    let alice = wallet(1);
+    let a = alice.primary_address();
+    for _ in 0..4 {
+        extend(&mut c, vec![], a, 0);
+    }
+    let pay = alice
+        .pay(&c, wallet(2).primary_address(), COIN, 1_000)
+        .unwrap();
+    let mut st = State::new(c, Mempool::new());
+    let id = st.mempool.add(pay, &mut st.chain).unwrap();
+    assert!(!st.unreconciled);
+    fail.store(true, Ordering::SeqCst);
+    let time = next_time(&st.chain);
+    let (tpl, _) = block_template(&mut st, a, time);
+    assert_eq!(tpl.txs[1].txid(), id);
+    let height = st.chain.height() + 1;
+    assert_eq!(
+        tpl.txs[0].outputs[0].value,
+        st.chain.params().subsidy(height) + 1_000,
+        "the payment's fee left out of the reward"
+    );
+}
+
+/// While an unrelated pooled payment's input can't be read, the pool can't
+/// reconcile, and two reorganisations take payments P1 then P2 off the
+/// chain. What the node holds for the pool stays within the chain's reorg
+/// recovery budget (here one payment's size: P1 is kept, P2 dropped), and
+/// P1 goes back in the pool once reads work.
+#[test]
+fn reorged_payments_held_stay_within_budget() {
+    use bqpcoin::net::node::{State, block_template};
+    let db = TempDb::new("reorg-budget");
+    let (mut c, fail, _) = failing_chain(&db);
+    let (alice, carol, dave) = (wallet(1), wallet(3), wallet(4));
+    let (a, cl, d) = (
+        alice.primary_address(),
+        carol.primary_address(),
+        dave.primary_address(),
+    );
+    let to = wallet(2).primary_address();
+    for r in [a, cl, d, a, a] {
+        extend(&mut c, vec![], r, 0);
+    }
+    let unrelated = carol.pay(&c, to, COIN, 1_000).unwrap();
+    let p1 = alice.pay(&c, to, 2 * COIN, 1_000).unwrap();
+    let p2 = dave.pay(&c, to, 3 * COIN, 1_000).unwrap();
+    let budget = p1.to_bytes().len().max(p2.to_bytes().len());
+    c.set_reorg_recovery_bytes(budget);
+    let fork = c.tip();
+    extend(&mut c, vec![p1.clone()], a, 0);
+    let mut st = State::new(c, Mempool::new());
+    st.mempool.add(unrelated, &mut st.chain).unwrap();
+    let mut tag = 20;
+    let mut rival = |st: &mut State, from: Hash512, n: usize| {
+        let mut prev = from;
+        for _ in 0..n {
+            let blk = block_on(&st.chain, prev, vec![], to, tag);
+            tag += 1;
+            prev = blk.hash();
+            let _ = st.chain.submit_block(blk, None).unwrap();
+        }
+        assert_eq!(st.chain.tip(), prev, "the rival overtook");
+    };
+    let new_tip_failing = |st: &mut State| {
+        fail.store(true, Ordering::SeqCst);
+        st.on_new_tip();
+        fail.store(false, Ordering::SeqCst);
+        assert!(st.unreconciled);
+    };
+    // Reorg 1 takes P1 off; the pool can't reconcile.
+    rival(&mut st, fork, 2);
+    new_tip_failing(&mut st);
+    assert_eq!(st.reorged_back_bytes(), p1.to_bytes().len());
+    // P2 confirms on the new branch, then reorg 2 takes it off too.
+    let fork2 = st.chain.tip();
+    let blk = block_on(&st.chain, fork2, vec![p2.clone()], to, 40);
+    assert!(matches!(
+        st.chain.submit_block(blk, None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    new_tip_failing(&mut st);
+    rival(&mut st, fork2, 2);
+    new_tip_failing(&mut st);
+    assert!(
+        st.reorged_back_bytes() <= budget,
+        "{} bytes held for a budget of {budget}",
+        st.reorged_back_bytes()
+    );
+    // Reads work again: the next template reconciles, and P1 is back.
+    let time = next_time(&st.chain);
+    let (tpl, _) = block_template(&mut st, a, time);
+    assert!(!st.unreconciled);
+    assert!(st.mempool.contains(&p1.txid()));
+    assert!(tpl.txs.iter().any(|t| t.txid() == p1.txid()));
+}
