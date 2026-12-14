@@ -46,7 +46,7 @@ import tomllib
 ARCHES = ("x86_64", "aarch64")
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
-REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible")
+REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain")
 BINARY = re.compile(r"^bqpcoin-(?P<version>[0-9A-Za-z.+-]+?)-(?P<arch>x86_64|aarch64)-linux$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -588,7 +588,9 @@ def selftest():
             return path
 
         # fetch_checks: every page, combined. Page 2 holds a failed job.
-        many = [run(n) for n in REQUIRED_CI] + [run(f"job {i}") for i in range(95)] + [run("extra", "failure")]
+        # 101 runs: a full first page and one more.
+        many = [run(n) for n in REQUIRED_CI] + [run(f"job {i}") for i in range(100 - len(REQUIRED_CI))]
+        many.append(run("extra", "failure"))
         pages = os.path.join(t, "pages")
         os.makedirs(pages)
         for i in (1, 2):

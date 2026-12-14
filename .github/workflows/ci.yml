@@ -87,3 +87,18 @@ jobs:
           toolchain: "1.97.0"
       - run: scripts/reproducible_build.sh --check dist
       - run: cat dist/*.buildinfo
+
+  # Supply chain: RustSec advisories (cargo-audit) and cargo-deny's checks
+  # of advisories, licenses, duplicate crates and sources. The exceptions
+  # are in .cargo/audit.toml and deny.toml, each explained in
+  # docs/REVIEW.md §5. The advisory database is fetched fresh, so a new
+  # advisory against a dependency fails this job (and so a release).
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+      - run: cargo audit --deny warnings
+      - run: cargo deny --locked check

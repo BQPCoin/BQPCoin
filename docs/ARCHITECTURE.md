@@ -1426,8 +1426,10 @@ Notes on the choices:
 * **Frodo ciphertext size.** FrodoKEM is the salted (non-ephemeral) variant:
   48 B larger than eFrodoKEM, but safe even if a key were accidentally
   reused.
-* **HQC sizes** are from HQC v5 (the FIPS 207 draft). They replace the
-  round-4 figures this document gave earlier.
+* **HQC sizes** are HQC v5.0.0's. They replace the round-4 figures this
+  document gave earlier. The algorithm isn't any published HQC: the crate
+  matches neither v5.0.0's nor v5.1.0's reference KATs, only its own (see
+  "Implementation risks" below and docs/REVIEW.md §3.1).
 * **ChaCha20-Poly1305** is a symmetric primitive with no algebraic trapdoor.
   256-bit keys leave 128-bit security against Grover.
 
@@ -1502,9 +1504,16 @@ signatures. That is acceptable for long-lived peer connections.
 
 * **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10 and HQC from
   `hqc-kem` **0.1.0-rc.0** (pinned exactly). Both are pure Rust, by the same
-  author, and both verify official known-answer test vectors according to
-  their documentation. **Neither has had an independent audit**, and I have
-  not verified their constant-time behaviour. The Fujisaki–Okamoto
+  author. **Neither has had an independent audit**, and I have not verified
+  their constant-time behaviour.
+* **Known answers** (`tests/known_answers.rs`, docs/REVIEW.md). FrodoKEM-
+  976-SHAKE matches all 100 cases of the FrodoKEM team's KAT. **HQC-192
+  matches no published HQC:** from the HQC team's own seeds, no output of
+  any of 100 cases matches release v5.0.0 or v5.1.0; only the KAT the crate
+  ships, from an unpublished reference commit. The session key stays
+  secure while either KEM is, and a transport failure costs privacy, not
+  funds; but before mainnet HQC should move to an implementation of a
+  published release (or the transport rely on FrodoKEM alone). **[open]** The Fujisaki–Okamoto
   implicit-rejection paths in particular need dudect-style testing before
   mainnet. **[open]**
 * **Constant-time behaviour at source level.** Both crates' FO checks are
@@ -3225,8 +3234,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
    database's free pages either. Blocks with many outputs to distinct
    addresses connect slowly at ten million UTXOs (about 19 µs an output,
    from the address index's random writes).
-9. **Independent review of the KEM crates,** including constant-time
-   testing (§5).
+9. **Independent review of the cryptography,** prepared in docs/REVIEW.md
+   (an inventory, known-answer tests for every primitive, findings, and
+   what hasn't been checked): above all HQC-192, which matches no published
+   HQC (§5), and constant-time testing of the KEMs (§5).
 10. **Side-channel hardening of the claim prover** (§6). Its secp256k1
     arithmetic uses variable-time big integers, branches on scalar bits
     and indexes tables by secret windows. It must be constant-time before

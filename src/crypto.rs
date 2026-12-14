@@ -322,6 +322,23 @@ impl KeyPair {
         tagged_xof("BQPCOIN/keygen/v1", &[&[scheme as u8], seed], &mut material);
         let (sk_seed, rest) = material.split_at(n);
         let (sk_prf, pk_seed) = rest.split_at(n);
+        let kp = Self::from_fips205_seeds(scheme, sk_seed, sk_prf, pk_seed);
+        material.iter_mut().for_each(|b| *b = 0);
+        kp
+    }
+
+    /// A stand-alone SLH-DSA key pair from FIPS 205's three seeds
+    /// (`slh_keygen_internal`), each `scheme.n()` bytes. [`Self::from_seed`]
+    /// derives them from one master secret; this is what NIST's key
+    /// generation vectors check (`tests/known_answers.rs`).
+    #[doc(hidden)]
+    pub fn from_fips205_seeds(
+        scheme: SigScheme,
+        sk_seed: &[u8],
+        sk_prf: &[u8],
+        pk_seed: &[u8],
+    ) -> Self {
+        assert!(!scheme.is_stateful(), "FIPS 205 seeds make an SLH-DSA key");
         let (inner, pk) = match scheme {
             SigScheme::SlhDsaShake128f => {
                 let k = SigningKey::<Shake128f>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
@@ -345,7 +362,6 @@ impl KeyPair {
             }
             SigScheme::LmsShake192Hybrid => unreachable!("handled above"),
         };
-        material.iter_mut().for_each(|b| *b = 0);
         KeyPair {
             inner,
             public: PublicKey { scheme, bytes: pk },

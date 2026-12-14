@@ -1,0 +1,11 @@
+# cargo-audit's configuration, run in CI: `cargo audit`. docs/REVIEW.md §5
+# explains each exception (deny.toml lists the same for cargo-deny).
+[advisories]
+ignore = [
+    # crypto-bigint 0.5.5, timing variability: only in k256 0.13, a
+    # dev-dependency that cross-checks the claim circuits in tests; not in
+    # the node binary, and k256 0.13 requires crypto-bigint 0.5.
+    "RUSTSEC-2026-0387",
+    # paste, unmaintained (no fix): a build-time proc-macro of Plonky3.
+    "RUSTSEC-2024-0436",
+]

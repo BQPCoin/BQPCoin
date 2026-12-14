@@ -1,0 +1,46 @@
+# Supply-chain checks (cargo-deny), run in CI: `cargo deny check`.
+# docs/REVIEW.md §5 explains each exception.
+
+[graph]
+all-features = true
+
+[advisories]
+# The RustSec advisory database. Every exception says why it doesn't reach
+# the node binary, or why there is no fix.
+ignore = [
+    # crypto-bigint 0.5.5: timing variability in constant-time operations.
+    # Only in k256 0.13, a dev-dependency that cross-checks the claim
+    # circuits' secp256k1 arithmetic in tests; not in the node binary, and
+    # k256 0.13 requires crypto-bigint 0.5.
+    { id = "RUSTSEC-2026-0387", reason = "dev-dependency only (k256, test cross-checks)" },
+]
+
+[licenses]
+# Permissive licenses only. Crates offering several are accepted on any
+# listed one (r-efi, for one, is MIT or Apache-2.0 or LGPL-2.1).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# BQPCoin itself: no license chosen yet, and not published (publish = false).
+ignore = true
+
+[bans]
+# Two versions of a crate are reported, not refused: the tree has some
+# (digest 0.10 and 0.11, sha3, rand_core) through Plonky3 and RustCrypto's
+# migration, none of them in consensus code paths twice.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
