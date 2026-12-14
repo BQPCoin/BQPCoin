@@ -5,6 +5,8 @@ edition = "2024"
 description = "A post-quantum blockchain built on hash-based cryptography only, designed under the assumption P = BQP."
 repository = "https://github.com/davidmdrpi/BQPCoin"
 rust-version = "1.93"
+# Not published to crates.io (and no license chosen yet).
+publish = false
 
 [features]
 # Multi-threaded STARK proving (Plonky3's rayon backend). Off by default.
@@ -60,6 +62,8 @@ ripemd = "0.1"
 k256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 # An independent LMS implementation, to cross-check SHAKE256/192 signatures.
 hbs-lms = "=0.2.0-alpha.1"
+# AES-256 for NIST's KAT random bit generator (FrodoKEM's known answers).
+aes = "0.8"
 
 # SLH-DSA is far too slow unoptimised; always optimise dependencies,
 # even in debug and test builds.

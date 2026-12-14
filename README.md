@@ -77,6 +77,9 @@ an output can never be reinterpreted under a different parameter set.
 * **[docs/RELEASE.md](docs/RELEASE.md)**: how a testnet release is built
   (reproducibly, on x86-64 and ARM64, with build provenance), qualified and
   signed off.
+* **[docs/REVIEW.md](docs/REVIEW.md)**: the package for an independent
+  review of the cryptography: every primitive and its implementation, what
+  each is checked against, findings, and what hasn't been checked.
 
 ## Quick start
 
@@ -269,6 +272,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/policy.rs` | Policies: tree paths, malformed policies, encodings, multisig, clause-bound signatures, clauses outside the tree, height/time/relative timelocks, HTLCs, LMS keys in policies, schemes, reorg eviction, keys sharing a signing key, path depth at validation and decoding, relative locks inside a block |
+| `tests/known_answers.rs` | Every primitive against published vectors (`tests/data/kat/`, extracted from upstream files pinned by commit and SHA-256 by `scripts/extract_kats.py`, with their licenses and a manifest, `SOURCES.md`): SLH-DSA (NIST ACVP keyGen, sigGen, sigVer, through BQPCoin's key types), SHAKE256 (NIST ACVP), ChaCha20-Poly1305 (Wycheproof), Argon2id (RFC 9106 and the reference KATs, plus the wallet's own derivation at its default parameters against the reference C implementation), FrodoKEM-976-SHAKE (the FrodoKEM team's KAT), and HQC-192 against the crate's own KAT, with the HQC team's v5.0.0 and v5.1.0 KATs pinned as differing under the test's harness (docs/REVIEW.md §3.1) |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
 | `tests/wallet_index.rs` | The chain's wallet index and the store's address index against a pass over the set, an address built to share another's fingerprint told apart, through payments, an output spent in its own block, a reorg and a restart; discovery deciding each gap against one view of a changing chain, never issuing a funded key it already derived, and asking about each key once on a still chain |
 | `tests/wallet_policy.rs` | Wallet policies: descriptor round trips and malformed descriptors, restoring keys from origins, per-clause status through timelocks, preimages and maturity, 2-of-3 co-signing serially and in parallel, partial-transaction checks (repeated inputs and checked amounts among them), preimages released only explicitly and backed up separately, one-time leaves in policies (and an abandoned partial's) |

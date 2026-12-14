@@ -37,10 +37,10 @@ automatically:
   the version;
 * each was built twice and compared, all from the tag's commit and
   version;
-* CI's jobs `test`, `msrv`, `parallel`, `arm64` and `reproducible` each
-  ran on the commit and succeeded, and so did every other check run
-  except the release job itself (anything unfinished counts as not
-  green). Every page of check runs is fetched, each run counted once by
+* CI's jobs `test`, `msrv`, `parallel`, `arm64`, `reproducible` and
+  `supply-chain` each ran on the commit and succeeded, and so did every
+  other check run except the release job itself (anything unfinished
+  counts as not green). Every page of check runs is fetched, each run counted once by
   its ID; a fetch whose pages overlap or whose total changes (CI starting
   jobs meanwhile) is retried. Malformed results, or fewer distinct runs
   than the response's total, are never certified.

@@ -692,13 +692,13 @@ impl State {
         // One whose inputs can't be read now is kept for the next try, and
         // the pool stays unreconciled meanwhile.
         let mut entered = vec![];
+        let mut waiting = vec![];
         for tx in back {
             match self.mempool.add(tx.clone(), &mut self.chain) {
                 Ok(id) => entered.push(id),
                 Err(crate::mempool::MempoolError::Invalid(ChainError::Storage(e))) => {
                     eprintln!("[node] a reorganised transaction waits: {e}");
-                    self.hold_reorged(vec![tx]);
-                    self.unreconciled = true;
+                    waiting.push(tx);
                 }
                 Err(e) if crate::mempool::Deferred::is_height_dependent(&e) => {
                     let h = self.chain.height();
@@ -706,6 +706,11 @@ impl State {
                 }
                 Err(_) => {}
             }
+        }
+        // Held in one pass, in order, within the budget.
+        if !waiting.is_empty() {
+            self.hold_reorged(waiting);
+            self.unreconciled = true;
         }
         entered.extend(self.deferred.retry(&mut self.chain, &mut self.mempool));
         entered
