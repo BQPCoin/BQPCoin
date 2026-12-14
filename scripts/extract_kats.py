@@ -157,7 +157,8 @@ def fetch(key, cache, opener=download):
 
 def local_crate_file():
     crate, rel, want, lic = HQC_CRATE_KAT
-    paths = sorted(glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{crate}/{rel}")))
+    cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+    paths = sorted(glob.glob(os.path.join(cargo_home, "registry", "src", "*", crate, rel)))
     if not paths:
         raise SourceError(f"{crate} isn't in the cargo registry: run `cargo fetch --locked` first")
     with open(paths[-1], "rb") as f:
