@@ -305,7 +305,7 @@ fn a_claim_is_accepted_mined_and_cannot_be_repeated() {
         index: 0,
     };
     assert_eq!(chain.utxo(&out).unwrap().output.value, VALUE - 1000);
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert!(pool.is_empty());
     assert_eq!(
         chain.check_transaction(&again),

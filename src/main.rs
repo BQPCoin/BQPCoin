@@ -31,7 +31,7 @@ USAGE:
                    [--no-default-seeds] [--local-peers]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
-                   [--rpc HOST:PORT] [--snapshot FILE]
+                   [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
 
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
@@ -68,6 +68,8 @@ USAGE:
     prove it holds that identity (defeats man-in-the-middle); without it
     the identity is learned on first use. With --datadir the chain and the
     node identity persist across restarts; without it everything is in memory.
+    The UTXO set stays in the database; --utxo-cache (default 190 MiB, about
+    a million outputs; 0 for none) is how much of it the node keeps in memory.
 
     Peer discovery keeps up to --max-outbound (default 10) outbound peers:
     8 full-relay and 2 block-relay-only (block-relay-only peers are at most
@@ -1182,7 +1184,8 @@ fn demo(scheme: SigScheme, blocks: u32) {
         let size = b.to_bytes().len();
         let t = Instant::now();
         let r = chain.submit_block(b, None).expect("valid block");
-        pool.sync_with_chain(chain);
+        pool.sync_with_chain(chain)
+            .expect("the demo's chain is in memory");
         println!(
             "  block {:>3} {}… {:>2} tx {:>7} B  pow {:>3} evals  validate {:?}  {:?}",
             chain.height(),
@@ -1201,7 +1204,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
     }
     println!(
         "alice balance {} BQP",
-        alice.balance(&chain) as f64 / COIN as f64
+        alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
 
     let t = Instant::now();
@@ -1230,11 +1233,11 @@ fn demo(scheme: SigScheme, blocks: u32) {
     mine_one(&mut chain, &mut pool, alice.primary_address());
     println!(
         "\nalice balance {} BQP",
-        alice.balance(&chain) as f64 / COIN as f64
+        alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
     println!(
         "bob   balance {} BQP",
-        bob.balance(&chain) as f64 / COIN as f64
+        bob.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
     println!("height {} | utxos {}", chain.height(), chain.utxo_count());
 }
@@ -1474,6 +1477,7 @@ fn run_node(args: &[String]) {
     let mut snapshot: Option<std::path::PathBuf> = None;
     let mut default_seeds = true;
     let mut local_peers = false;
+    let mut utxo_cache_mib: Option<usize> = None;
     let mut it = args.iter();
     // Every option but the repeatable --connect and --seed may be given
     // once: a second value would silently replace the first.
@@ -1499,6 +1503,11 @@ fn run_node(args: &[String]) {
             "--verbose" => verbose = true,
             "--rpc" => rpc_listen = Some(val()),
             "--snapshot" => snapshot = Some(val().into()),
+            "--utxo-cache" => {
+                utxo_cache_mib = Some(val().parse().unwrap_or_else(|_| {
+                    arg_error("node: --utxo-cache takes a whole number of MiB")
+                }))
+            }
             _ => usage(),
         }
     }
@@ -1566,6 +1575,9 @@ fn run_node(args: &[String]) {
             Some(addr) => cfg.seeds.push((addr, spec.node_id)),
             None => cfg.seed_names.push(spec.clone()),
         }
+    }
+    if let Some(mib) = utxo_cache_mib {
+        cfg.cache_caps.utxos = mib.saturating_mul(1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES;
     }
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);

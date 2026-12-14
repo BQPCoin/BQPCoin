@@ -465,12 +465,10 @@ are clients of it.
   lacks. It needs the wallet unlocked only when it must derive a new key
   (`WalletLocked` otherwise); checking keys it already has works locked,
   and issues none of them. Discovery asks the chain whether each
-  derived address may hold outputs (`Chain::may_be_funded`, a lookup, no
-  pass over the UTXO set), under the node's lock for each answer but
-  never while keys derive, and decides each gap against answers from one
-  tip (§5a, "The wallet index"). Registering the wallet's funded
-  addresses in the wallet index afterwards is separate: it can take one
-  pass over the set.
+  derived address holds outputs (`Chain::is_funded`, a read of the
+  store's address index, no pass over the UTXO set), under the node's
+  lock for each answer but never while keys derive, and decides each gap
+  against answers from one tip (§5a, "The wallet index").
   The keys discovery derives to *look* are not *issued*: the wallet keeps
   a separate, persisted issuance cursor, moved past keys handed out
   (`getnewaddress`, `newpolicykey`, imported origins) and keys found
@@ -1793,50 +1791,147 @@ Implemented in `src/store.rs` (the `Store` trait, with `MemStore` and the
 redb-backed `DiskStore`). `Chain` records what changed and commits it.
 
 **Memory model.** In memory: the block index (headers, height, cumulative
-work and validation status of every stored block), the active chain and
-the UTXO set. On disk only: block bodies and undo data. These are read
-back when serving peers or disconnecting blocks during a reorg.
+work and validation status of every stored block), the active chain, a
+bounded cache of unspent outputs, the wallet index (the outputs of the
+addresses a wallet watches), the one-time nullifiers and the verification
+caches. On disk: block bodies, undo data, and the UTXO set with an index
+of it by address. Memory no longer grows with the UTXO set.
 
-**At scale.** Measured by `tests/scale.rs` (ignored; release build, one
-million UTXOs from ten 100,000-output coinbases, each to its own address,
-on this development container). Memory comes from a counting allocator
-that passes every call, `realloc` included, straight to the system
-allocator; "peak" is the most allocated at once on top of what was live
-before. Times are from a run with the counting switched off
-(`BQPCOIN_SCALE_NO_COUNT`).
+**The UTXO set on disk** (database format 5). Before, the whole set was
+loaded into memory at start-up and kept there: about 340 MiB at a million
+UTXOs, growing about 1 GiB a year at the mixed workload below. Now it
+stays in the store:
+* **Reads** go through the uncommitted changes of the block being
+  processed, then the outputs read to validate it, then a cache of
+  committed outputs, then the store (`Chain::try_utxo`).
+* **The cache** holds outputs recent blocks created (the likeliest to be
+  spent soon), at most its budget of them from any one commit
+  (`CacheCaps::utxos`, default a million outputs, about 190 MiB at 201
+  bytes each, measured; `node --utxo-cache MIB`; 0 for none). After each
+  commit it is trimmed to three quarters of its budget, dropping arbitrary
+  entries, and when its table has grown well past the budget (the budget
+  lowered, say) the table itself is rebuilt smaller: dropping entries alone
+  keeps their memory.
+* **Validation reads first, and apart.** A transaction's inputs are read
+  before its checks run (`prefetch`), into a table of their own that is
+  emptied, and its memory returned, once the block or transaction is
+  checked, passed or refused: checking transactions never grows the cache.
+  A store that fails to read is a storage error, never a missing input:
+  that would mark a valid block invalid, for good. While connecting a
+  block it stops the chain, as a failed write does; while checking a loose
+  transaction it is only reported (nothing in memory moved ahead of the
+  store), and the chain goes on. The table of uncommitted changes also
+  gives its memory back after a large commit (a wide block, a reorg's
+  several).
+* **No answer from a failed read.** Every read of the set returns the
+  store's error rather than a partial answer: a wallet's balance and coins
+  (`Chain::utxos_for`), discovery (`Chain::discovery_view`; a restore that
+  can't read installs nothing), and the pool's reconciliation at a new tip
+  (`Mempool::sync_with_chain` judges every transaction before removing
+  any, so a failed read removes nothing).
+* **No block from an unreconciled pool.** A pool whose reconciliation
+  failed may still hold transactions the chain has confirmed or spent, so
+  the node marks it unreconciled (`State::unreconciled`) and tries again
+  before every block template and at every tip; until it succeeds, a
+  miner's template holds the coinbase alone (`node::block_template`), never
+  a block the chain would refuse. A template's fees are the ones the pool
+  validated at admission, so building it reads nothing that could fail and
+  leave a fee out of the reward. Transactions a reorganisation took off
+  the chain are kept until the pool reconciles, and so is one whose inputs
+  can't be read when it goes back in; deferred transactions are kept too.
+  What is kept is bounded: each transaction once, oldest first, within the
+  chain's reorg recovery budget across every reorganisation meanwhile.
+* **No start from a replay that couldn't read.** The saved pool is
+  replayed through admission at start; a storage error during that replay
+  isn't a verdict on a transaction (`LoadError::Storage`): the node doesn't
+  start, so the file is never overwritten by the partial pool.
+* **A failed commit stops every read.** When a commit fails, memory may be
+  ahead of the store (block 4's tip and count, block 3's set). From then
+  on, until a restart, every read of the set fails, so nothing can pair
+  one block's tip with another's digest, balance or output.
+* **Writes** are unchanged: each block's changes, with the address each
+  output pays, are committed in its one transaction.
+* **The table is in outpoint order:** an outpoint's key is its txid and
+  then its index big-endian, so the store's order is the digest's. The
+  UTXO digest streams the rows into the sponge as they are read, through
+  a stack buffer, and never holds the set or its encoding. Tests pin it to
+  the buffered version (`Chain::utxo_digest_reference`).
+* **An address index:** a second table keyed by each output's address
+  fingerprint (its first 8 bytes) and outpoint, written in the same
+  transaction. It answers "what does this address hold" with a range read
+  (`Chain::is_funded`, `Chain::watch`, and `Chain::utxos_for` for an
+  address not watched), never a pass over the set. Anyone can pay any
+  address, so an attacker can make one sharing a wallet address's
+  fingerprint: every answer compares whole addresses
+  (`tests/wallet_index.rs`).
+* **Restart reads no outputs:** it loads the block index, the active
+  chain, the nullifiers and the set's row count.
+* **The database's own page cache** (redb, 1 GiB by default) is the other
+  bounded term in memory.
 
-| | 100,000 UTXOs | 1,000,000 UTXOs |
-|---|---:|---:|
-| Database on disk | 48 MiB | 514 MiB |
-| Held by the open chain (right after `Chain::open`) | 44 MiB | 565 MiB |
-| Left once the store is closed (UTXO set, index) | 21 MiB | 340 MiB |
-| Restart (`Chain::open`) | 52–78 ms, peak +45 MiB | 0.85–0.88 s, peak +565 MiB |
-| `utxo_digest` | 56 ms, peak +1.5 MiB | 0.72 s, peak +15 MiB |
-| `utxo_digest`, encoding the set first (before) | 70 ms, peak +17.5 MiB | 1.04 s, peak +271 MiB |
-| `funded_addresses` | 12 ms, peak +8 MiB | 0.28 s, peak +130 MiB |
-| One new block on top | 5 ms | 7 ms |
+Databases of earlier formats are refused, with what to do (move
+`chain.redb` aside and resync; OPERATING.md, "Consensus upgrades").
 
-Memory and restart are measured with the funded-address counts the
-wallet index adds ("The wallet index" below): about 34 MiB more per
-million funded addresses than before it (531 and 306 MiB at a million),
-here where every output pays its own address.
+**At scale.** Measured by `tests/scale.rs` (ignored; release build;
+coinbases of 100,000 outputs, each to its own address, on this
+development container), with the default cache budget. Memory comes from
+a counting allocator that passes every call, `realloc` included,
+straight to the system allocator; "peak" is the most allocated at once on
+top of what was live before. Times are from a run with the counting
+switched off (`BQPCOIN_SCALE_NO_COUNT`).
 
-* **The UTXO digest streams the set.** It sorts references to the
-  entries (16 bytes each) and feeds their 145-byte encodings into the
-  sponge in runs of 32 from a stack buffer (`hash::TaggedHasher`), never
-  building the whole encoding. The digest is unchanged: tests pin it to
-  the buffered version (`Chain::utxo_digest_reference`), on coinbases,
-  on a payment's outputs, after a restart and after a reorg's undo.
-* **Restart loads the set once.** The store reads the UTXO table into a
-  map sized from its row count and hands it to the chain by move. Before,
-  it read the rows into a growing list and the chain copied that into a
-  map: at a million UTXOs that peaked at +683 MiB to end up holding the
-  same 531 MiB (both before the funded-address counts). Inserting while reading is a little slower, 0.91–0.97 s
-  against 0.77–0.82 s, a cost paid once per restart.
-* **The digest is a diagnostic.** `gettxoutsetinfo` holds the chain lock
-  while it computes the digest, about 0.7 s at a million UTXOs, so blocks
-  wait that long. Hashing a copy instead would mean copying about 300 MiB
-  first. It is never called on a node's own schedule, only on request.
+| | 100,000 UTXOs | 1,000,000 UTXOs | 10,000,000 UTXOs |
+|---|---:|---:|---:|
+| Building it | 0.52–0.62 s | 8.5–9.7 s | 194–205 s |
+| Most allocated while building | +153 MiB | +1,018 MiB | +1,478 MiB |
+| Database on disk (balanced / full compaction) | 64 MiB (56 / 48) | 1,028 MiB (504 / 408) | 6,156 MiB (5,008 / 4,033) |
+| Restart (`Chain::open`) | 0.4–0.6 ms | 0.7–1.2 ms | 1.2 ms |
+| Held by the open chain right after it | 0.1 MiB | 0.1 MiB | 0.5 MiB |
+| Live heap, store open / closed, after all of this | 39 / 0.7 MiB | 243 / 0.7 MiB | 1,043 / 0.7 MiB |
+| 10,000 cold reads (from the store) | 2.1–2.6 µs each | 4.4–4.5 µs | 4.5–4.6 µs |
+| `utxo_digest` (streaming) | 39–55 ms | 0.41 s | 5.4–5.7 s |
+| One new block on top | 4.5–5.7 ms | 6.2–6.9 ms | 7.7 ms |
+
+The database is measured as built, before anything else is added. Last,
+on the chain reopened at a small budget (`--utxo-cache 1`, 5,242
+outputs): no block (a control), a block of one output, and one of
+100,000, each built after the first heap sample and consumed by the
+chain. Live heap differences, signed:
+
+| | No block | 1-output block | 100,000-output block |
+|---|---:|---:|---:|
+| Store open, over the block (100k / 1M UTXOs before it) | 0 / 0 | +0.06 / +16 MiB | +65 / +189 MiB |
+| Then a budget of 0 | 0 | 0 | −1.2 MiB |
+| Store closed, against before opening | 0.00 / +0.01 MiB | +0.01 / +0.01 MiB | 0.00 / +0.01 MiB |
+| UTXO table slots (budget 1 MiB / 0) | 0 / 0 | 6 / 6 | 7,168 / 0 |
+
+With the store closed, the wide block leaves the heap where the control
+does: the chain keeps nothing of it (its cache, validation reads and
+uncommitted changes). What the open store holds over it is the
+database's page cache, which redb bounds at 1 GiB.
+
+Before (format 4, at a million UTXOs): 514 MiB of database, 565 MiB held
+right after a 0.85–0.88 s restart, 340 MiB left once the store closed
+(the set itself), and a 10 s restart at ten million.
+
+What it costs:
+* **Building wide blocks is slower, because of the address index.** Its
+  keys arrive in random order, and redb copies each page it changes, so
+  100,000 outputs to random addresses touch about as many pages. The same
+  10-million build without the index's writes (an experiment, not a
+  setting) took 58 s and 3,824 MiB, against 194–205 s and 6,156 MiB. That
+  is about 19 µs an output at ten million in this worst case, so a full
+  block of outputs to distinct addresses would take seconds to connect.
+  At the mixed workload below, submission is unchanged.
+* **The file holds free pages** after large writes: about half, at these
+  sizes (the compacted figures). Later writes reuse them; nothing compacts
+  automatically.
+* **Cold reads:** an output no one has read lately costs one read of the
+  store, 2–5 µs.
+* **Full passes read the disk.** `gettxoutsetinfo` holds the chain lock
+  while it streams the digest, 5.7 s at ten million UTXOs, so blocks wait
+  that long. It is never called on a node's own schedule, only on request.
+  `funded_addresses` (measurements only) took 9.2–9.7 s and 1.5 GiB there.
 
 **A mixed history.** `tests/scale_mixed.rs`'s `mixed_history_at_scale`
 (ignored; release build; its own test binary, so its allocation counts
@@ -1856,6 +1951,8 @@ the run ends with a three-block reorg that disconnects blocks of
 payments, their undo read back from disk, checked against the workload:
 their outputs gone, their inputs back, the rival coinbases in.
 
+Measured with the UTXO set in memory (format 4):
+
 | Blocks | UTXOs | Database | Encoded blocks | Held (open) | Left after close | Restart | Digest | Wallet balances | Policy coins | Node per block |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 500 | 40,302 | 98 MiB | 44 MiB | 19.8 MiB | 9.9 MiB | 24 ms | 22 ms | 3.0 ms | 2.5 ms | 9.5 ms |
@@ -1863,82 +1960,72 @@ their outputs gone, their inputs back, the rival coinbases in.
 | 2,000 | 161,802 | 392 MiB | 176 MiB | 79.5 MiB | 39.4 MiB | 105 ms | 95 ms | 10.6 ms | 12.5 ms | 10.0 ms |
 | 4,000 | 323,802 | 784 MiB | 352 MiB | 158.7 MiB | 78.9 MiB | 231 ms | 204 ms | 24.7 ms | 26.1 ms | 9.6 ms |
 
+And with it on disk (format 5; a run without allocation counting, so no
+memory columns; the wallet columns read the store's address index, as
+the benchmark doesn't watch):
+
+| Blocks | UTXOs | Database | Restart | Digest | Wallet balances | Policy coins | Node per block |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 40,302 | 129 MiB | 0.8 ms | 21 ms | 2.9 ms | 1.2 ms | 9.1 ms |
+| 1,000 | 80,802 | 259 MiB | 1.2 ms | 42 ms | 6.5 ms | 2.9 ms | 8.6 ms |
+| 2,000 | 161,802 | 517 MiB | 2.1 ms | 83 ms | 14.4 ms | 7.0 ms | 9.0 ms |
+
 "Node per block" is `submit_block` alone; the benchmark's own building
-and signing (about 134 ms a block) is timed apart. The reorg (nine
-payments disconnected, fifteen inputs restored) took 3.1 ms, peak
-+1.3 MiB. Storage grows linearly. Submission averaged 9.5–10.0 ms a
-block through height 4,000; that is the measured range, not a constant
-cost, since choosing the best chain scans the block index and so grows
-with history. What this says about the next storage work:
-* **Two growth rates, per year of blocks (52,560) at this workload.**
-  * **Disk:** the database grows about 200 KiB a block, 10.1 GiB a year.
-    Encoded blocks are 45% of the file, about 90 KiB a block or 4.5 GiB a
-    year. That is the payload ratio, not a pruning saving: what pruning
-    block bodies would actually free depends on how the database lays out
-    and compacts pages, and needs a prune-and-compact measurement. Undo
-    data, the UTXO table, the indexes and the database's own allocation
-    make up the rest. With every block a full 16 MiB, the blocks alone
-    would be about 821 GiB a year.
-  * **Memory:** the UTXO set grows by 81 a block, 4.26 million a year.
-    Memory has three parts. The UTXO set and index are about 255 B per
-    UTXO once the store closes: 1.0 GiB a year, about 4.0 GiB after four
-    years. The database's page cache adds the rest of what the open chain
-    holds here (about the same again at these sizes), but redb bounds it
-    by its cache budget, 1 GiB by default, so it does not keep growing
-    with the set. And the process needs headroom for everything else
-    (mempool, peers, verification). Ten million UTXOs come after about
-    2.35 years, with about 24 GiB of database.
-* **Which runs out first depends on the host and the workload, and these
-  figures do not settle it.** Disk grows about 10 GiB a year; memory is
-  about 1 GiB a year of UTXO set plus a bounded cache plus headroom. When
-  a given host (say 8 GiB of memory) runs out of memory is not
-  established by a run to 324,000 UTXOs: a longer run, or one with a
-  smaller cache budget, would measure it. What the figures do show is
-  that the UTXO set's memory grows without bound while everything else
-  in memory is bounded, so an on-disk UTXO table with an in-memory cache
-  is the change that removes the growing term; how much pruning saves is
-  open until it is measured.
-* **Wallet queries no longer scan the whole set** (they did when these
-  figures were taken, hence the table's wallet columns): they read the
-  wallet index below.
+and signing (about 112–134 ms a block) is timed apart. The reorg (nine
+payments disconnected, fifteen inputs restored) took 3.1 ms in memory and
+4.3 ms on disk. Submission stays at 8.6–10.0 ms a block through these
+heights; that is the measured range, not a constant cost, since choosing
+the best chain scans the block index and so grows with history. What
+this says about storage:
+* **Disk is the growing term.** With the set on disk the database grows
+  about 265 KiB a block at this workload (the address index adds about a
+  third), 13.3 GiB a year (52,560 blocks). Encoded blocks are a third of
+  the file, about 90 KiB a block or 4.5 GiB a year. That is the payload
+  ratio, not a pruning saving: what pruning block bodies would free
+  depends on how the database lays out and compacts pages, and needs a
+  prune-and-compact measurement. With every block a full 16 MiB, the
+  blocks alone would be about 821 GiB a year.
+* **Memory is bounded.** The UTXO cache (its budget), the database's page
+  cache (1 GiB by default) and the block index (about 100 bytes a block)
+  are what the chain holds; the set itself, about 255 bytes a UTXO in
+  memory before, no longer is. The process still needs headroom for the
+  mempool, peers and verification.
+* **Pruning is what's left.** Block bodies and undo data are kept for
+  ever; how much pruning them saves is open until it is measured.
 
 **The wallet index.** A wallet's queries (`getbalance`,
 `getwalletinfo`, `listunspent`, `listpolicycoins`, coin selection for
 `send` and `sweeppolicy`) used to filter every UTXO under the chain lock.
-The chain now keeps two things beside the set, updated with it on every
-change (block, payment, reorg undo):
-* **The wallet index:** each *watched* address with its unspent outputs.
-  `Chain::utxos_for` reads it when every address asked about is watched,
-  in time following those addresses' outputs. Asked about any address not
-  watched, it passes over the whole set as before (counted by
-  `Chain::full_scans`), so an answer never depends on what was watched,
-  only its speed. Its size follows the watched outputs: about 137 bytes
-  each.
-* **Funded-address counts:** how many outputs pay each address
-  fingerprint (its first 8 bytes). `Chain::may_be_funded` answers from it
-  without a pass: never wrong when an address holds outputs, and wrongly
-  "maybe" only when another funded address shares its first 8 bytes (odds
-  about n/2^64 for n funded addresses). About 34 bytes per funded address,
-  built when the chain opens.
+Now:
+* **The wallet index** (in memory): each *watched* address with its
+  unspent outputs, kept in step with every change (block, payment, reorg
+  undo). `Chain::utxos_for` answers watched addresses from it, in time
+  following their outputs. Its size follows the watched outputs: about
+  300 bytes each (it holds them by value, since the set is on disk), on
+  top of the cache's budget.
+* **The store's address index** answers everything else exactly:
+  `Chain::is_funded`, `Chain::watch`, and `Chain::utxos_for` for an
+  address not watched (counted by `Chain::unwatched_queries`), each a
+  range read, never a pass over the set. (Before the set moved to disk,
+  this was a count of outputs per fingerprint held in memory, about 34
+  bytes per funded address, and an unwatched query passed over the set.)
 
 A node keeps its wallet's addresses watched. Each RPC method that uses
 the wallet takes it through one guard that first watches the addresses
 the wallet has gained since the last time (`Wallet::watch_since`: its keys
 and tracked policies, in the order gained), then reads with that same
 guard, so no address can be added between the two. Each new address costs
-one lookup, and one pass covers all of them if any may hold outputs. So a
-wallet loaded at start costs one pass on its first use, and new addresses
-(no one has paid them yet) cost a lookup each; registering addresses as
-they come is linear (`Chain::watch_lookups` counts them). Methods that
+one lookup and one read of the address index, so registering addresses
+as they come is linear (`Chain::watch_lookups` counts them). Methods that
 don't use the wallet (`getblockcount`, `setmining`, `stop`, ...) never
-wait for it, even while it signs. The index lives in memory only: after a
-restart the node watches again.
+wait for it, even while it signs. The wallet index lives in memory only:
+after a restart the node watches again.
 
 Discovery (`restorewallet`, `rescanwallet`) used to copy every funded
 address first (1 GiB and 3 s at ten million) and decide each gap against
 that one copy. It now derives keys with no chain access and asks the
-chain, under one lock per answer, which addresses may hold outputs
-(`may_be_funded`), naming the tip of its last answer
+chain, under one lock per answer, which addresses hold outputs
+(`is_funded`), naming the tip of its last answer
 (`Wallet::discover_coherent`):
 * **While the tip stays put,** the chain answers for just the keys derived
   since, so on a still chain each key is asked about once: keys 19, 39,
@@ -1961,43 +2048,42 @@ it.
 
 Measured by `tests/scale_wallet.rs` (ignored; release build; its own test
 binary): wide coinbases to distinct addresses, one output in 1,000 to one
-of the wallet's 20 receiving addresses and one in 2,000 to its policy.
-Times are from a run without allocation counting; memory from one with.
+of the wallet's 20 receiving addresses and one in 2,000 to its policy,
+with the UTXO set on disk. Times are from a run without allocation
+counting; memory from one with.
 
 | | 100,000 UTXOs | 1,000,000 UTXOs | 10,000,000 UTXOs |
 |---|---:|---:|---:|
 | The wallet's outputs | 150 | 1,500 | 15,000 |
-| Wallet balances, by a pass / by the index | 4–5 ms / 16–53 µs | 68–80 ms / 0.2–0.3 ms | 0.57–0.65 s / 7.4–9.4 ms |
-| Spendable coins, pass / index | 3.5–4.7 ms / 6–7 µs | 71–82 ms / 0.17–0.31 ms | 0.53–0.78 s / 4.8–7.2 ms |
-| Policy coins, pass / index | 2.9–3.8 ms / 18–25 µs | 71–80 ms / 0.20–0.27 ms | 0.51–0.80 s / 3.0–5.2 ms |
-| Watching the wallet's 22 addresses (one pass) | 3–3.5 ms | 70–81 ms | 0.52–0.66 s |
-| The index's memory | 0.02 MiB | 0.16 MiB | 1.96 MiB |
-| Watching 20 addresses no one paid | 10–13 µs | 13–22 µs | 20–86 µs |
-| Discovery: funded-address snapshot (before) | 8–9 ms, +8 MiB | 0.20–0.24 s, +130 MiB | 3.0–3.5 s, +1,040 MiB |
-| Discovery: 1,000 `may_be_funded` lookups | 50–92 µs | 79–89 µs | 0.10–0.21 ms |
-| A block of 2,000 outputs, all the wallet's / reorg taking it off | 10–12 ms / 3.5–3.7 ms | 13 ms / 7.0–8.5 ms | 17–29 ms / 20–30 ms |
-| Restart (`Chain::open`) | 49–61 ms | 0.74–0.93 s | 10.1–10.7 s |
+| Wallet balances, from the store's index / the wallet index | 0.20–0.32 ms / 14–17 µs | 3.2–3.4 ms / 0.11 ms | 48 ms / 1.6 ms |
+| Spendable coins, store / wallet index | 90–115 µs / 4–5 µs | 1.9–2.0 ms / 0.13 ms | 35–36 ms / 2.3 ms |
+| Policy coins, store / wallet index | 45–49 µs / 10–12 µs | 1.0–1.1 ms / 0.13–0.26 ms | 15–16 ms / 2.0 ms |
+| Watching the wallet's 22 addresses | 0.13 ms | 2.1–2.2 ms | 46 ms |
+| The wallet index's memory | 0.04 MiB | 0.35 MiB | 4.3 MiB |
+| Watching 20 addresses no one paid | 44–52 µs | 66–73 µs | 99–116 µs |
+| Discovery: 1,000 `is_funded` lookups | 2.9–3.3 ms | 5.0 ms | 8.4–8.8 ms |
+| Discovery: snapshot of every funded address (before #39) | 29–32 ms | 0.53 s, +195 MiB | 9.6 s, +1,560 MiB |
+| A block of 2,000 outputs, all the wallet's / reorg taking it off | 13–14 ms / 6.4–7.3 ms | 16–17 ms / 11 ms | 18–20 ms / 19–71 ms |
+| Restart, then watching the wallet | 1.2 ms | 9.5 ms | 0.10–0.12 s |
 
-Ranges are over this PR's runs (the dense block's over two: before them
-the benchmark's block paid the wallet only 3 of its 2,000 outputs). The
-block's 2,000 outputs all pay the wallet, which the benchmark asserts
-exactly; it checks that the index gives exactly what a pass gives after
-the block, after the reorg, and after a restart.
+With the set in memory (#39), restart and watching took 10–12 s at ten
+million UTXOs, and the wallet index answered balances in 7–9 ms (it held
+outpoints, and read each output from the set). The block's 2,000
+outputs all pay the wallet, which the benchmark asserts exactly; it
+checks that the wallet index gives exactly what a pass gives after the
+block, after the reorg, and after a restart.
 
-What it costs. The counts are the price of watching new addresses and
-discovering without a pass: about 34 MiB per million funded addresses
-(here every output has its own address, the most they can cost), and
-restart at ten million UTXOs takes 10.1–10.7 s against 8.2–8.6 s without
-them (the hashing of ten million fingerprints). Tests:
-`tests/wallet_index.rs` checks the index and the counts against a pass
-through payments, an output spent in its own block, a reorg and a
-restart; that discovery finds a key funded throughout however the
-chain changes between its answers, never issues a funded key it has
-already derived, and asks about each key once on a still chain; `tests/rpc.rs` checks that no wallet
-method over RPC passes over the set (including a wallet loaded from its
-file at start and a rescan) and that issuing addresses one at a time
-looks each up once; `tests/signing_lock.rs` checks that `getblockcount`
-answers while `send` is signing.
+Tests: `tests/wallet_index.rs` checks the wallet index and the store's
+address index against a pass through payments, an output spent in its
+own block, a reorg and a restart, and tells apart an address built to
+share another's fingerprint; that discovery finds a key funded
+throughout however the chain changes between its answers, never issues a
+funded key it has already derived, and asks about each key once on a
+still chain. `tests/rpc.rs` checks that no wallet method over RPC misses
+the wallet index (including a wallet loaded from its file at start and a
+rescan) and that issuing addresses one at a time looks each up once;
+`tests/signing_lock.rs` checks that `getblockcount` answers while `send`
+is signing.
 
 **One atomic commit per block.** `submit_block` tracks every index entry,
 UTXO, undo record and active-chain height it changes. At the end it writes
@@ -3128,19 +3214,17 @@ path. That is a policy outcome for the snapshot **[decision]**.
    would allow GiB-scale scratchpads (§4).
 7. **Further eclipse resistance** (§5b): mainnet seed entries (at launch), Tor and I2P
    addresses, and protecting outbound slots against stale-tip peers.
-8. **Storage scaling.** The UTXO set and block index are held fully in
-   memory and loaded at start-up (§5a): at a million UTXOs the open chain
-   holds about 565 MiB, 340 MiB of it the UTXO set, its index and the
-   funded-address counts, and restarts in under a second (§5a, "At scale"). A mixed history of real payments
-   (§5a, "A mixed history") grows linearly: the UTXO set by about 1 GiB
-   of memory a year on top of a bounded database cache, and the disk by
-   about 10 GiB a year, 45% of it encoded blocks. Which limit a host
-   meets first is not yet measured; an on-disk UTXO table removes the
-   memory term that grows, pruning's actual saving needs a
-   prune-and-compact measurement. Wallet queries read a wallet index
-   (§5a, "The wallet index") rather than the set. Well beyond that, the UTXO set should
-   move to an on-disk table with an in-memory cache. Block pruning is also
-   not yet supported.
+8. **Storage scaling.** The UTXO set is on disk with a bounded cache in
+   memory (§5a, "The UTXO set on disk"): memory no longer grows with it,
+   and restart takes about a millisecond at ten million UTXOs. Wallet
+   queries read a wallet index, and everything else about addresses the
+   store's address index (§5a, "The wallet index"). What's left is disk:
+   about 13 GiB a year at the mixed workload (§5a, "A mixed history"), a
+   third of it encoded blocks. Block pruning isn't supported, and what it
+   would save needs a prune-and-compact measurement; nothing compacts the
+   database's free pages either. Blocks with many outputs to distinct
+   addresses connect slowly at ten million UTXOs (about 19 µs an output,
+   from the address index's random writes).
 9. **Independent review of the KEM crates,** including constant-time
    testing (§5).
 10. **Side-channel hardening of the claim prover** (§6). Its secp256k1

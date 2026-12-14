@@ -1,10 +1,11 @@
 //! Persistent chain storage.
 //!
-//! The chain keeps its working state in memory: the block index (headers
-//! only), the active chain and the UTXO set. A [`Store`] holds the durable
-//! copy of that state, plus the two things too large to keep in memory:
-//! block bodies, and the undo data used to disconnect blocks during
-//! reorganisations.
+//! The chain keeps the block index (headers only) and the active chain in
+//! memory. A [`Store`] holds the durable copy of those, and what is too
+//! large to keep in memory: block bodies, the undo data used to disconnect
+//! blocks during reorganisations, and the UTXO set, with an index of its
+//! outputs by address fingerprint. The chain reads unspent outputs from the
+//! store through a bounded cache of its own.
 //!
 //! After every block submission the chain hands the store one [`Batch`]
 //! with the *final* values of everything that changed, and the store
@@ -23,12 +24,14 @@ use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::Hash512;
 use crate::tx::{OutPoint, TxOut};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 
-/// On-disk format version. Bump on any incompatible change.
-pub const FORMAT_VERSION: u32 = 4;
+/// On-disk format version. Bump on any incompatible change. Version 5:
+/// outpoint keys put the output index big-endian (so the UTXO table is in
+/// outpoint order), and an address-fingerprint index of the UTXO set.
+pub const FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -109,7 +112,9 @@ pub struct Undo {
 pub struct Batch {
     pub blocks: Vec<(Hash512, Block)>,
     pub entries: Vec<(Hash512, IndexEntry)>,
-    pub utxos: Vec<(OutPoint, Option<UtxoEntry>)>,
+    /// Each changed output with the address it pays (for the address
+    /// index): its final value, or `None` if it no longer exists.
+    pub utxos: Vec<(OutPoint, Address, Option<UtxoEntry>)>,
     pub undo: Vec<(Hash512, Option<Undo>)>,
     /// One-time nullifiers (claimed snapshot entries, used LMS leaves):
     /// `true` to record, `false` to forget (a reorg undid it).
@@ -139,10 +144,9 @@ impl Batch {
 pub struct Snapshot {
     pub entries: Vec<(Hash512, IndexEntry)>,
     pub active: Vec<Hash512>,
-    /// Built at its final size from the table's row count and handed to
-    /// the chain as it is: the set is never held twice, nor grown by
-    /// doubling, while a node restarts.
-    pub utxos: std::collections::HashMap<OutPoint, UtxoEntry>,
+    /// How many unspent outputs the store holds (the set itself stays in
+    /// the store, read through the chain's cache).
+    pub utxo_count: u64,
     /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
     pub nullifiers: Vec<Hash512>,
     /// Digest of the consensus parameters the database was created under.
@@ -159,6 +163,14 @@ pub trait Store: Send {
     fn load(&mut self, chain_id: &Hash512) -> Result<Option<Snapshot>, StoreError>;
     fn block(&self, hash: &Hash512) -> Result<Option<Block>, StoreError>;
     fn undo(&self, hash: &Hash512) -> Result<Option<Undo>, StoreError>;
+    /// One unspent output, as of the last commit.
+    fn utxo(&self, op: &OutPoint) -> Result<Option<UtxoEntry>, StoreError>;
+    /// Every unspent output, in outpoint order, as of the last commit.
+    fn for_each_utxo(&self, f: &mut dyn FnMut(&OutPoint, &UtxoEntry)) -> Result<(), StoreError>;
+    /// The unspent outputs whose address has fingerprint `fp`
+    /// ([`crate::chain::address_fingerprint`]), as of the last commit.
+    /// Another address can share a fingerprint: callers check the address.
+    fn utxos_by_fingerprint(&self, fp: u64) -> Result<Vec<(OutPoint, UtxoEntry)>, StoreError>;
     /// Apply a batch atomically.
     fn commit(&mut self, batch: Batch) -> Result<(), StoreError>;
 }
@@ -167,10 +179,11 @@ pub trait Store: Send {
 // Record encodings
 // ---------------------------------------------------------------------------
 
+/// The txid, then the index big-endian: keys sort in outpoint order.
 fn encode_outpoint(op: &OutPoint) -> [u8; 68] {
     let mut k = [0u8; 68];
     k[..64].copy_from_slice(op.txid.as_bytes());
-    k[64..].copy_from_slice(&op.index.to_le_bytes());
+    k[64..].copy_from_slice(&op.index.to_be_bytes());
     k
 }
 
@@ -180,8 +193,17 @@ fn decode_outpoint(b: &[u8]) -> Result<OutPoint, StoreError> {
     }
     Ok(OutPoint {
         txid: Hash512(b[..64].try_into().unwrap()),
-        index: u32::from_le_bytes(b[64..].try_into().unwrap()),
+        index: u32::from_be_bytes(b[64..].try_into().unwrap()),
     })
+}
+
+/// An address-index key: the address fingerprint (big-endian), then the
+/// outpoint.
+fn encode_addr_key(fp: u64, op: &OutPoint) -> [u8; 76] {
+    let mut k = [0u8; 76];
+    k[..8].copy_from_slice(&fp.to_be_bytes());
+    k[8..].copy_from_slice(&encode_outpoint(op));
+    k
 }
 
 fn put_utxo(w: &mut Writer, u: &UtxoEntry) {
@@ -290,11 +312,13 @@ fn hash_key(b: &[u8]) -> Result<Hash512, StoreError> {
 // In-memory store
 // ---------------------------------------------------------------------------
 
-/// Keeps bodies and undo data in memory; nothing survives a restart.
+/// Keeps everything in memory; nothing survives a restart.
 #[derive(Default)]
 pub struct MemStore {
     blocks: HashMap<Hash512, Block>,
     undo: HashMap<Hash512, Undo>,
+    utxos: BTreeMap<OutPoint, UtxoEntry>,
+    by_fingerprint: BTreeSet<(u64, OutPoint)>,
 }
 
 impl Store for MemStore {
@@ -307,6 +331,27 @@ impl Store for MemStore {
     fn undo(&self, hash: &Hash512) -> Result<Option<Undo>, StoreError> {
         Ok(self.undo.get(hash).cloned())
     }
+    fn utxo(&self, op: &OutPoint) -> Result<Option<UtxoEntry>, StoreError> {
+        Ok(self.utxos.get(op).cloned())
+    }
+    fn for_each_utxo(&self, f: &mut dyn FnMut(&OutPoint, &UtxoEntry)) -> Result<(), StoreError> {
+        for (op, u) in &self.utxos {
+            f(op, u);
+        }
+        Ok(())
+    }
+    fn utxos_by_fingerprint(&self, fp: u64) -> Result<Vec<(OutPoint, UtxoEntry)>, StoreError> {
+        let lo = OutPoint {
+            txid: Hash512([0; 64]),
+            index: 0,
+        };
+        Ok(self
+            .by_fingerprint
+            .range((fp, lo)..)
+            .take_while(|(f, _)| *f == fp)
+            .map(|(_, op)| (*op, self.utxos[op].clone()))
+            .collect())
+    }
     fn commit(&mut self, batch: Batch) -> Result<(), StoreError> {
         self.blocks.extend(batch.blocks);
         for (h, u) in batch.undo {
@@ -314,6 +359,19 @@ impl Store for MemStore {
                 Some(u) => self.undo.insert(h, u),
                 None => self.undo.remove(&h),
             };
+        }
+        for (op, addr, u) in batch.utxos {
+            let k = (crate::chain::address_fingerprint(&addr), op);
+            match u {
+                Some(u) => {
+                    self.utxos.insert(op, u);
+                    self.by_fingerprint.insert(k);
+                }
+                None => {
+                    self.utxos.remove(&op);
+                    self.by_fingerprint.remove(&k);
+                }
+            }
         }
         Ok(())
     }
@@ -332,6 +390,15 @@ impl Store for ClosedStore {
     fn undo(&self, _: &Hash512) -> Result<Option<Undo>, StoreError> {
         Err(StoreError("store closed".into()))
     }
+    fn utxo(&self, _: &OutPoint) -> Result<Option<UtxoEntry>, StoreError> {
+        Err(StoreError("store closed".into()))
+    }
+    fn for_each_utxo(&self, _: &mut dyn FnMut(&OutPoint, &UtxoEntry)) -> Result<(), StoreError> {
+        Err(StoreError("store closed".into()))
+    }
+    fn utxos_by_fingerprint(&self, _: u64) -> Result<Vec<(OutPoint, UtxoEntry)>, StoreError> {
+        Err(StoreError("store closed".into()))
+    }
     fn commit(&mut self, _: Batch) -> Result<(), StoreError> {
         Err(StoreError("store closed".into()))
     }
@@ -346,6 +413,9 @@ const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks");
 const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index");
 const ACTIVE: TableDefinition<u32, &[u8]> = TableDefinition::new("active");
 const UTXOS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
+/// The UTXO set by address: keys are an address fingerprint and an
+/// outpoint, values empty.
+const ADDRS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addrs");
 const UNDO: TableDefinition<&[u8], &[u8]> = TableDefinition::new("undo");
 /// One-time nullifiers (empty values): claimed snapshot entries and used
 /// LMS leaves, domain-separated so they never collide.
@@ -371,6 +441,7 @@ impl DiskStore {
         tx.open_table(INDEX).map_err(se)?;
         tx.open_table(ACTIVE).map_err(se)?;
         tx.open_table(UTXOS).map_err(se)?;
+        tx.open_table(ADDRS).map_err(se)?;
         tx.open_table(UNDO).map_err(se)?;
         tx.open_table(NULLIFIERS).map_err(se)?;
         tx.commit().map_err(se)?;
@@ -394,7 +465,10 @@ impl Store for DiskStore {
             .map(|v| u32::from_le_bytes(v.value().try_into().unwrap_or([0; 4])));
         if version != Some(FORMAT_VERSION) {
             return Err(StoreError(format!(
-                "unsupported database format {version:?} (expected {FORMAT_VERSION})"
+                "unsupported database format {version:?} (expected {FORMAT_VERSION}): this \
+                 version stores the chain differently; move chain.redb aside and resync from \
+                 peers (the wallet, its signing state and the node identity are separate files \
+                 and are kept; docs/OPERATING.md, \"Consensus upgrades\")"
             )));
         }
 
@@ -422,14 +496,7 @@ impl Store for DiskStore {
             }
             active.push(hash_key(v.value())?);
         }
-        let table = tx.open_table(UTXOS).map_err(se)?;
-        let rows = usize::try_from(table.len().map_err(se)?)
-            .map_err(|_| StoreError("too many UTXOs".into()))?;
-        let mut utxos = std::collections::HashMap::with_capacity(rows);
-        for row in table.iter().map_err(se)? {
-            let (k, v) = row.map_err(se)?;
-            utxos.insert(decode_outpoint(k.value())?, decode_utxo(v.value())?);
-        }
+        let utxo_count = tx.open_table(UTXOS).map_err(se)?.len().map_err(se)?;
         let mut nullifiers = vec![];
         for row in tx.open_table(NULLIFIERS).map_err(se)?.iter().map_err(se)? {
             let (k, _) = row.map_err(se)?;
@@ -438,7 +505,7 @@ impl Store for DiskStore {
         Ok(Some(Snapshot {
             entries,
             active,
-            utxos,
+            utxo_count,
             nullifiers,
             consensus,
         }))
@@ -462,6 +529,56 @@ impl Store for DiskStore {
         }
     }
 
+    fn utxo(&self, op: &OutPoint) -> Result<Option<UtxoEntry>, StoreError> {
+        let tx = self.db.begin_read().map_err(se)?;
+        let t = tx.open_table(UTXOS).map_err(se)?;
+        match t.get(&encode_outpoint(op)[..]).map_err(se)? {
+            Some(v) => Ok(Some(decode_utxo(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn for_each_utxo(&self, f: &mut dyn FnMut(&OutPoint, &UtxoEntry)) -> Result<(), StoreError> {
+        let tx = self.db.begin_read().map_err(se)?;
+        for row in tx.open_table(UTXOS).map_err(se)?.iter().map_err(se)? {
+            let (k, v) = row.map_err(se)?;
+            f(&decode_outpoint(k.value())?, &decode_utxo(v.value())?);
+        }
+        Ok(())
+    }
+
+    fn utxos_by_fingerprint(&self, fp: u64) -> Result<Vec<(OutPoint, UtxoEntry)>, StoreError> {
+        // One read transaction for the index rows and the outputs they name.
+        let tx = self.db.begin_read().map_err(se)?;
+        let t = tx.open_table(ADDRS).map_err(se)?;
+        let utxos = tx.open_table(UTXOS).map_err(se)?;
+        let lo = encode_addr_key(
+            fp,
+            &OutPoint {
+                txid: Hash512([0; 64]),
+                index: 0,
+            },
+        );
+        let hi = encode_addr_key(
+            fp,
+            &OutPoint {
+                txid: Hash512([0xff; 64]),
+                index: u32::MAX,
+            },
+        );
+        let mut out = vec![];
+        for row in t.range(&lo[..]..=&hi[..]).map_err(se)? {
+            let (k, _) = row.map_err(se)?;
+            let op = decode_outpoint(&k.value()[8..])?;
+            let u = utxos
+                .get(&k.value()[8..])
+                .map_err(se)?
+                .ok_or_else(|| StoreError("address index names a missing output".into()))?;
+            out.push((op, decode_utxo(u.value())?));
+        }
+        Ok(out)
+    }
+
     fn commit(&mut self, batch: Batch) -> Result<(), StoreError> {
         if batch.is_empty() {
             return Ok(());
@@ -482,11 +599,19 @@ impl Store for DiskStore {
                     .map_err(se)?;
             }
             let mut t = tx.open_table(UTXOS).map_err(se)?;
-            for (op, u) in &batch.utxos {
+            let mut a = tx.open_table(ADDRS).map_err(se)?;
+            for (op, addr, u) in &batch.utxos {
                 let k = encode_outpoint(op);
+                let ak = encode_addr_key(crate::chain::address_fingerprint(addr), op);
                 match u {
-                    Some(u) => t.insert(&k[..], &encode_utxo(u)[..]).map_err(se)?,
-                    None => t.remove(&k[..]).map_err(se)?,
+                    Some(u) => {
+                        t.insert(&k[..], &encode_utxo(u)[..]).map_err(se)?;
+                        a.insert(&ak[..], &[][..]).map_err(se)?;
+                    }
+                    None => {
+                        t.remove(&k[..]).map_err(se)?;
+                        a.remove(&ak[..]).map_err(se)?;
+                    }
                 };
             }
             let mut t = tx.open_table(NULLIFIERS).map_err(se)?;

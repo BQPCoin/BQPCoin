@@ -419,7 +419,8 @@ fn balances_follow_maturity_pending_spends_restarts_and_reorgs() {
         c.data_dir = Some(dir.clone());
         Node::start(c).unwrap()
     };
-    let balances = |n: &Node| n.with_state(|s| a.balances(&s.chain, &|op| s.mempool.spends(op)));
+    let balances =
+        |n: &Node| n.with_state(|s| a.balances(&s.chain, &|op| s.mempool.spends(op)).unwrap());
     let b = |spendable, immature, reserved, confirmed| Balances {
         spendable,
         immature,
@@ -527,7 +528,7 @@ fn balances_follow_maturity_pending_spends_restarts_and_reorgs() {
         "after a reorg"
     );
     // getbalance's scalar: the confirmed total.
-    assert_eq!(n.with_state(|s| a.balance(&s.chain)), 500 * COIN);
+    assert_eq!(n.with_state(|s| a.balance(&s.chain).unwrap()), 500 * COIN);
     drop(n);
     let _ = std::fs::remove_dir_all(&dir);
 }

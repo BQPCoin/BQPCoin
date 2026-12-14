@@ -189,13 +189,23 @@ pub struct CacheCaps {
     /// Headers whose PoW was verified during sync, ahead of their blocks:
     /// more than the pending headers plus the download window.
     pub pow: usize,
+    /// Unspent outputs kept in memory beside the store, recently created or
+    /// read ones (about [`UTXO_CACHE_ENTRY_BYTES`] each; the default about
+    /// 190 MiB): the UTXO set itself stays in the store. 0 reads every
+    /// output from the store.
+    pub utxos: usize,
 }
+
+/// What one cached unspent output costs in memory, measured
+/// (`tests/scale.rs`): how a cache budget in bytes becomes entries.
+pub const UTXO_CACHE_ENTRY_BYTES: usize = 200;
 
 impl CacheCaps {
     pub const DEFAULT: CacheCaps = CacheCaps {
         signatures: 65_536,
         claims: 4_096,
         pow: 32_768,
+        utxos: 1_000_000,
     };
 }
 
@@ -241,20 +251,33 @@ pub struct Chain {
     entries: HashMap<Hash512, IndexEntry>,
     /// Active chain: `active[h]` is the hash of the block at height `h`.
     active: Vec<Hash512>,
-    utxos: HashMap<OutPoint, UtxoEntry>,
+    /// The UTXO set lives in the store. Changes not yet committed, each with
+    /// the address it pays: the new value, or `None` once spent. Read before
+    /// the cache and the store; drained into the store by each commit.
+    pending_utxos: HashMap<OutPoint, (Address, Option<UtxoEntry>)>,
+    /// Committed unspent outputs kept in memory: those created by recent
+    /// blocks, and those read to validate transactions. At most
+    /// `utxo_cache_cap` once a commit has finished.
+    utxo_cache: HashMap<OutPoint, UtxoEntry>,
+    utxo_cache_cap: usize,
+    /// Committed outputs read to validate the block or transaction being
+    /// checked: kept apart from the cache, and emptied (and its memory
+    /// returned) once the check is done, so validation never grows the
+    /// cache past its budget.
+    validation_reads: HashMap<OutPoint, UtxoEntry>,
+    /// How many unspent outputs there are (the store's count plus what is
+    /// pending).
+    utxo_count: u64,
+    /// Outputs read from the store (cache misses), for tests and
+    /// measurements.
+    utxo_reads: std::sync::atomic::AtomicU64,
     /// The wallet index: each watched address (see [`Self::watch`]) with its
-    /// unspent outputs, kept in step with `utxos`. Its size follows the
-    /// watched addresses' outputs, not the whole set.
-    watched: HashMap<Address, HashSet<OutPoint>>,
-    /// How many unspent outputs pay each address fingerprint (an address's
-    /// first 8 bytes): whether an address may hold anything, without a
-    /// pass. Watching an address no one has paid then needs no pass, and a
-    /// wallet's discovery asks it directly.
-    funded: HashMap<u64, u32>,
-    /// Full passes over the UTXO set made by [`Self::utxos_for`] because an
-    /// address asked about wasn't watched.
-    full_scans: std::sync::atomic::AtomicU64,
-    watch_passes: u64,
+    /// unspent outputs, kept in step with every change. Its size follows
+    /// the watched addresses' outputs, not the whole set.
+    watched: HashMap<Address, HashMap<OutPoint, UtxoEntry>>,
+    /// Queries for an address not watched, answered from the store's
+    /// address index instead of the wallet index.
+    unwatched_queries: std::sync::atomic::AtomicU64,
     watch_lookups: u64,
     /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
     /// Their tags differ (`BQPCOIN/snapshot-nullifier/v1`,
@@ -265,7 +288,6 @@ pub struct Chain {
     pending_blocks: HashMap<Hash512, Block>,
     pending_undo: HashMap<Hash512, Option<Undo>>,
     dirty_entries: HashSet<Hash512>,
-    dirty_utxos: HashSet<OutPoint>,
     dirty_nullifiers: HashSet<Hash512>,
     active_dirty_from: Option<usize>,
     pending_meta: Vec<(&'static str, Vec<u8>)>,
@@ -335,18 +357,20 @@ impl Chain {
             params,
             entries: HashMap::new(),
             active: vec![],
-            utxos: HashMap::new(),
+            pending_utxos: HashMap::new(),
+            utxo_cache: HashMap::new(),
+            utxo_cache_cap: CacheCaps::DEFAULT.utxos,
+            validation_reads: HashMap::new(),
+            utxo_count: 0,
+            utxo_reads: std::sync::atomic::AtomicU64::new(0),
             watched: HashMap::new(),
-            funded: HashMap::new(),
-            full_scans: std::sync::atomic::AtomicU64::new(0),
-            watch_passes: 0,
+            unwatched_queries: std::sync::atomic::AtomicU64::new(0),
             watch_lookups: 0,
             nullifiers: HashSet::new(),
             store,
             pending_blocks: HashMap::new(),
             pending_undo: HashMap::new(),
             dirty_entries: HashSet::new(),
-            dirty_utxos: HashSet::new(),
             dirty_nullifiers: HashSet::new(),
             active_dirty_from: None,
             pending_meta: vec![],
@@ -369,17 +393,7 @@ impl Chain {
             Some(snap) => {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
-                chain.utxos = snap.utxos;
-                // Sized for one address per output and trimmed after, so
-                // filling it never rehashes.
-                chain.funded = HashMap::with_capacity(chain.utxos.len());
-                for u in chain.utxos.values() {
-                    *chain
-                        .funded
-                        .entry(address_fingerprint(&u.output.address))
-                        .or_insert(0) += 1;
-                }
-                chain.funded.shrink_to_fit();
+                chain.utxo_count = snap.utxo_count;
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
@@ -465,37 +479,137 @@ impl Chain {
         self.dirty_entries.insert(*hash);
     }
 
-    fn utxo_insert(&mut self, op: OutPoint, e: UtxoEntry) {
-        if let Some(ops) = self.watched.get_mut(&e.output.address) {
-            ops.insert(op);
+    /// Refuse state reads once a commit has failed: memory may then be
+    /// ahead of the store (a tip the store doesn't have), so no answer read
+    /// from either can be trusted to belong to the tip reported.
+    fn check_not_failed(&self) -> Result<(), StoreError> {
+        match &self.failed {
+            Some(f) => Err(StoreError(format!(
+                "the chain stopped after a storage failure ({f}); restart the node"
+            ))),
+            None => Ok(()),
         }
-        if let Some(old) = self.utxos.insert(op, e) {
-            // Never in practice (outpoints are unique), but the counts must
-            // follow the set exactly.
-            self.unfund(&old.output.address);
-        }
-        let a = self.utxos[&op].output.address;
-        *self.funded.entry(address_fingerprint(&a)).or_insert(0) += 1;
-        self.dirty_utxos.insert(op);
     }
 
-    fn utxo_remove(&mut self, op: &OutPoint) -> Option<UtxoEntry> {
-        self.dirty_utxos.insert(*op);
-        let e = self.utxos.remove(op)?;
+    /// An unspent output: uncommitted changes first, then outputs read for
+    /// the current check, then the cache, then the store.
+    fn lookup(&self, op: &OutPoint) -> Result<Option<UtxoEntry>, StoreError> {
+        self.check_not_failed()?;
+        if let Some((_, v)) = self.pending_utxos.get(op) {
+            return Ok(v.clone());
+        }
+        if let Some(u) = self.validation_reads.get(op) {
+            return Ok(Some(u.clone()));
+        }
+        if let Some(u) = self.utxo_cache.get(op) {
+            return Ok(Some(u.clone()));
+        }
+        self.utxo_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.store.utxo(op)
+    }
+
+    /// Read these outputs ahead of validation (into `validation_reads`), so
+    /// a store failure is reported as one, never as a missing input (which
+    /// would make a valid block invalid). While connecting a block a failed
+    /// read stops the chain (`stop`), as a failed write does; while checking
+    /// a loose transaction it is only reported, since nothing in memory has
+    /// moved ahead of the store.
+    fn prefetch(
+        &mut self,
+        ops: impl IntoIterator<Item = OutPoint>,
+        stop: bool,
+    ) -> Result<(), ChainError> {
+        if let Err(e) = self.check_not_failed() {
+            return Err(ChainError::Storage(e.0));
+        }
+        for op in ops {
+            if self.pending_utxos.contains_key(&op)
+                || self.validation_reads.contains_key(&op)
+                || self.utxo_cache.contains_key(&op)
+            {
+                continue;
+            }
+            self.utxo_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.store.utxo(&op) {
+                Ok(Some(u)) => {
+                    self.validation_reads.insert(op, u);
+                }
+                Ok(None) => {}
+                Err(e) if stop => return Err(self.storage_failed(e)),
+                Err(e) => return Err(ChainError::Storage(e.0)),
+            }
+        }
+        Ok(())
+    }
+
+    fn utxo_insert(&mut self, op: OutPoint, e: UtxoEntry) {
+        if let Some(ops) = self.watched.get_mut(&e.output.address) {
+            ops.insert(op, e.clone());
+        }
+        self.utxo_cache.remove(&op);
+        self.validation_reads.remove(&op);
+        self.utxo_count += 1;
+        self.pending_utxos.insert(op, (e.output.address, Some(e)));
+    }
+
+    fn utxo_remove(&mut self, op: &OutPoint) -> Result<Option<UtxoEntry>, ChainError> {
+        let e = match self.lookup(op) {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(self.storage_failed(err)),
+        };
         if let Some(ops) = self.watched.get_mut(&e.output.address) {
             ops.remove(op);
         }
-        self.unfund(&e.output.address);
-        Some(e)
+        self.utxo_cache.remove(op);
+        self.validation_reads.remove(op);
+        self.utxo_count -= 1;
+        self.pending_utxos.insert(*op, (e.output.address, None));
+        Ok(Some(e))
     }
 
-    fn unfund(&mut self, a: &Address) {
-        let fp = address_fingerprint(a);
-        let n = self.funded.get_mut(&fp).expect("counted when added");
-        *n -= 1;
-        if *n == 0 {
-            self.funded.remove(&fp);
+    /// Drop committed outputs from the cache, arbitrary ones, down to three
+    /// quarters of its budget once it is over, and give back the memory of
+    /// a table grown well past the budget (dropping entries alone keeps it).
+    fn trim_utxo_cache(&mut self) {
+        let cap = self.utxo_cache_cap;
+        let len = self.utxo_cache.len();
+        if len > cap {
+            let keep = cap / 4 * 3;
+            let mut drop = len - keep;
+            self.utxo_cache.retain(|_, _| {
+                if drop > 0 {
+                    drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
+        if self.utxo_cache.capacity() > 2 * cap.max(16) {
+            self.utxo_cache.shrink_to(cap);
+        }
+    }
+
+    /// Done with the outputs read for a check: drop them, and their table's
+    /// memory if it grew large (a wide block's inputs).
+    fn clear_validation_reads(&mut self) {
+        if self.validation_reads.capacity() > 64 {
+            self.validation_reads = HashMap::new();
+        } else {
+            self.validation_reads.clear();
+        }
+    }
+
+    /// The slots the chain's in-memory UTXO tables hold allocated (at least
+    /// their entries): the cache, the validation reads and the uncommitted
+    /// changes. What bounds their memory, for tests.
+    pub fn utxo_cache_capacity(&self) -> usize {
+        self.utxo_cache.capacity()
+            + self.validation_reads.capacity()
+            + self.pending_utxos.capacity()
     }
 
     fn nullify(&mut self, nullifier: Hash512) {
@@ -566,10 +680,24 @@ impl Chain {
             .map(|h| (h, self.entries[&h].clone()))
             .collect();
         batch.utxos = self
-            .dirty_utxos
+            .pending_utxos
             .drain()
-            .map(|op| (op, self.utxos.get(&op).cloned()))
+            .map(|(op, (a, v))| (op, a, v))
             .collect();
+        // Draining keeps the table's memory: give it back after a large
+        // batch (a wide block, a reorg's several).
+        if self.pending_utxos.capacity() > 1024 {
+            self.pending_utxos = HashMap::new();
+        }
+        // Outputs this commit creates join the cache once stored, at most
+        // its budget of them (a wide block's are mostly left out).
+        let created: Vec<(OutPoint, UtxoEntry)> = batch
+            .utxos
+            .iter()
+            .filter_map(|(op, _, v)| v.clone().map(|v| (*op, v)))
+            .take(self.utxo_cache_cap)
+            .collect();
+        self.clear_validation_reads();
         batch.nullifiers = self
             .dirty_nullifiers
             .drain()
@@ -579,7 +707,12 @@ impl Chain {
             batch.active_from = Some(from as u32);
             batch.active_tail = self.active[from..].to_vec();
         }
-        self.store.commit(batch).map_err(|e| self.storage_failed(e))
+        self.store
+            .commit(batch)
+            .map_err(|e| self.storage_failed(e))?;
+        self.utxo_cache.extend(created);
+        self.trim_utxo_cache();
+        Ok(())
     }
 
     pub fn params(&self) -> &Params {
@@ -627,8 +760,15 @@ impl Chain {
     pub fn header(&self, hash: &Hash512) -> Option<&BlockHeader> {
         self.entries.get(hash).map(|e| &e.header)
     }
-    pub fn utxo(&self, op: &OutPoint) -> Option<&UtxoEntry> {
-        self.utxos.get(op)
+    /// An unspent output (`None` if unknown, or on a read error: use
+    /// [`Self::try_utxo`] where telling the two apart matters).
+    pub fn utxo(&self, op: &OutPoint) -> Option<UtxoEntry> {
+        self.lookup(op).ok().flatten()
+    }
+
+    /// An unspent output, or the store's read error.
+    pub fn try_utxo(&self, op: &OutPoint) -> Result<Option<UtxoEntry>, StoreError> {
+        self.lookup(op)
     }
     /// Whether the snapshot entry with this nullifier (the hash of its BTC
     /// outpoint) was claimed on the active chain.
@@ -643,18 +783,25 @@ impl Chain {
     /// and claim proofs don't depend on the chain, so this neither verifies
     /// nor prepares them: it is cheap enough to run on every pooled
     /// transaction at each new tip.
-    pub fn inputs_valid_for_next_block(&self, tx: &Transaction) -> bool {
-        check_tx_inputs(
+    /// A read error is returned as one, never taken for a spent input.
+    pub fn inputs_valid_for_next_block(&self, tx: &Transaction) -> Result<bool, StoreError> {
+        let mut inputs = HashMap::new();
+        for i in &tx.inputs {
+            if let Some(u) = self.lookup(&i.prev)? {
+                inputs.insert(i.prev, u);
+            }
+        }
+        Ok(check_tx_inputs(
             Checks::StateOnly,
             tx,
             self.height() + 1,
             self.median_time_past(&self.tip()),
             &self.params,
             &self.chain_id,
-            |op| self.utxos.get(op).cloned(),
+            |op| inputs.get(op).cloned(),
             |n| self.nullifiers.contains(n),
         )
-        .is_ok()
+        .is_ok())
     }
 
     /// Whether a one-time nullifier (a claimed entry or a used leaf) is
@@ -676,6 +823,18 @@ impl Chain {
         self.sig_cache = BoundedSet::new(caps.signatures);
         self.claim_cache = BoundedSet::new(caps.claims);
         self.pow_verified = BoundedSet::new(caps.pow);
+        self.utxo_cache_cap = caps.utxos;
+        self.trim_utxo_cache();
+    }
+
+    /// Unspent outputs held in the cache beside the store.
+    pub fn utxo_cache_len(&self) -> usize {
+        self.utxo_cache.len()
+    }
+
+    /// Unspent outputs read from the store so far (cache misses).
+    pub fn utxo_reads(&self) -> u64 {
+        self.utxo_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Entries held by the (signature, claim, PoW) caches.
@@ -704,27 +863,34 @@ impl Chain {
     }
 
     pub fn utxo_count(&self) -> usize {
-        self.utxos.len()
+        self.utxo_count as usize
     }
+
+    /// Every unspent output in outpoint order, from the store. Between
+    /// blocks every change is committed (`submit_block` commits before it
+    /// returns), so the store holds the whole set.
+    fn for_each_utxo(&self, f: &mut dyn FnMut(&OutPoint, &UtxoEntry)) -> Result<(), StoreError> {
+        self.check_not_failed()?;
+        debug_assert!(self.pending_utxos.is_empty(), "uncommitted UTXO changes");
+        self.store.for_each_utxo(f)
+    }
+
     /// Order-independent digest of the full UTXO set: SHAKE256 over the
     /// entries sorted by outpoint. Lets two nodes, or one node before and
     /// after a restart, check that they agree on the ledger.
     ///
-    /// The entries are sorted by reference (16 bytes each) and their 145
-    /// encoded bytes each stream into the sponge through a stack buffer: no
-    /// copy of the set's encoding (145 bytes per entry, about 138 MiB at a
-    /// million) is ever built. The digest is the same as
+    /// The store keeps the set in outpoint order, so its rows stream into
+    /// the sponge as they are read, through a stack buffer: neither the set
+    /// nor its encoding is ever held in memory. The digest is the same as
     /// [`Self::utxo_digest_reference`]'s, which builds it.
-    pub fn utxo_digest(&self) -> Hash512 {
-        let mut v: Vec<(&OutPoint, &UtxoEntry)> = self.utxos.iter().collect();
-        v.sort_unstable_by_key(|(op, _)| **op);
+    pub fn try_utxo_digest(&self) -> Result<Hash512, StoreError> {
         let mut h = crate::hash::TaggedHasher::new("BQPCOIN/utxo-digest/v1");
         // A few entries at a time (4,640 bytes on the stack), so the sponge
         // is fed in long runs rather than one call per entry.
         const BATCH: usize = 32;
         let mut buf = [0u8; UTXO_DIGEST_ENTRY * BATCH];
         let mut used = 0;
-        for (op, u) in v {
+        self.for_each_utxo(&mut |op, u| {
             let e = &mut buf[used..used + UTXO_DIGEST_ENTRY];
             e[..64].copy_from_slice(op.txid.as_bytes());
             e[64..68].copy_from_slice(&op.index.to_le_bytes());
@@ -737,18 +903,25 @@ impl Chain {
                 h.update(&buf);
                 used = 0;
             }
-        }
+        })?;
         h.update(&buf[..used]);
-        h.finalize()
+        Ok(h.finalize())
+    }
+
+    /// [`Self::try_utxo_digest`], for tests and tools: panics on a read error.
+    pub fn utxo_digest(&self) -> Hash512 {
+        self.try_utxo_digest().expect("reading the UTXO set")
     }
 
     /// [`Self::utxo_digest`] as it was first written: the whole set encoded
-    /// into one buffer, then hashed. For tests and measurements only,
-    /// pinning the streaming version to the same digest.
+    /// into one buffer (sorted afresh), then hashed. For tests and
+    /// measurements only, pinning the streaming version to the same digest.
     #[doc(hidden)]
     pub fn utxo_digest_reference(&self) -> Hash512 {
-        let mut v: Vec<_> = self.utxos.iter().collect();
-        v.sort_by_key(|(op, _)| **op);
+        let mut v = vec![];
+        self.for_each_utxo(&mut |op, u| v.push((*op, u.clone())))
+            .expect("reading the UTXO set");
+        v.sort_by_key(|(op, _)| *op);
         let mut w = crate::encoding::Writer::new();
         for (op, u) in v {
             w.raw(op.txid.as_bytes())
@@ -760,56 +933,77 @@ impl Chain {
         }
         tagged_hash("BQPCOIN/utxo-digest/v1", &[&w.buf])
     }
+
     /// Every address holding an unspent output: one pass over the UTXO
-    /// set, for checks of many addresses (a wallet's discovery).
+    /// set. For measurements; a wallet asks [`Self::is_funded`].
     pub fn funded_addresses(&self) -> HashSet<Address> {
-        self.utxos.values().map(|u| u.output.address).collect()
+        let mut out = HashSet::new();
+        self.for_each_utxo(&mut |_, u| {
+            out.insert(u.output.address);
+        })
+        .expect("reading the UTXO set");
+        out
     }
 
-    /// Might `a` hold an unspent output? Never false when it does; true
-    /// when it doesn't only if another funded address shares its first 8
-    /// bytes (odds about n/2^64 for n funded addresses). For a wallet's
-    /// discovery: an address taken as used by such a match only moves its
-    /// issuance cursor on.
-    pub fn may_be_funded(&self, a: &Address) -> bool {
-        self.funded.contains_key(&address_fingerprint(a))
+    /// The unspent outputs paying `a`, from the store's address index: no
+    /// pass over the set. (Between blocks the store holds every change.)
+    fn outputs_of(&self, a: &Address) -> Result<HashMap<OutPoint, UtxoEntry>, StoreError> {
+        self.check_not_failed()?;
+        debug_assert!(self.pending_utxos.is_empty(), "uncommitted UTXO changes");
+        Ok(self
+            .store
+            .utxos_by_fingerprint(address_fingerprint(a))?
+            .into_iter()
+            // Another address can share the fingerprint.
+            .filter(|(_, u)| u.output.address == *a)
+            .collect())
+    }
+
+    /// Does `a` hold an unspent output? Exact, from the store's address
+    /// index: for a wallet's discovery.
+    pub fn is_funded(&self, a: &Address) -> Result<bool, StoreError> {
+        Ok(!self.outputs_of(a)?.is_empty())
+    }
+
+    /// A wallet's discovery asking the chain, as a node answers it
+    /// ([`crate::wallet::Wallet::discover_coherent`]): `None` if the tip
+    /// isn't `since` any more, else which of `addrs` hold outputs, at this
+    /// tip. A read error is returned, never taken for "unfunded".
+    pub fn discovery_view(
+        &self,
+        since: Option<&Hash512>,
+        addrs: &[Address],
+    ) -> Result<Option<crate::wallet::ChainView>, StoreError> {
+        let tip = self.tip();
+        if since.is_some_and(|t| *t != tip) {
+            return Ok(None);
+        }
+        let mut funded = HashSet::new();
+        for a in addrs {
+            if self.is_funded(a)? {
+                funded.insert(*a);
+            }
+        }
+        Ok(Some(crate::wallet::ChainView { tip, funded }))
     }
 
     /// Follow these addresses in the wallet index, so [`Self::utxos_for`]
-    /// finds their outputs without a pass over the whole set. Addresses
-    /// already watched cost a lookup, and so do new ones no one has paid
-    /// ([`Self::may_be_funded`]); new ones that may hold outputs cost one
-    /// pass over the set between them. Returns how many were new.
-    pub fn watch(&mut self, addrs: impl IntoIterator<Item = Address>) -> usize {
-        let mut examined = 0u64;
-        let new: HashSet<Address> = addrs
-            .into_iter()
-            .inspect(|_| examined += 1)
-            .filter(|a| !self.watched.contains_key(a))
-            .collect();
-        self.watch_lookups += examined;
-        for a in &new {
-            self.watched.insert(*a, HashSet::new());
-        }
-        let paid: HashSet<Address> = new
-            .iter()
-            .filter(|a| self.may_be_funded(a))
-            .copied()
-            .collect();
-        if !paid.is_empty() {
-            self.watch_passes += 1;
-            for (op, u) in &self.utxos {
-                if paid.contains(&u.output.address) {
-                    self.watched.get_mut(&u.output.address).unwrap().insert(*op);
-                }
+    /// answers for them from memory. Each new address costs one read of the
+    /// store's address index (no pass over the set); addresses already
+    /// watched cost a lookup. Returns how many were new; an address whose
+    /// read fails stays unwatched (and is answered from the store).
+    pub fn watch(&mut self, addrs: impl IntoIterator<Item = Address>) -> Result<usize, StoreError> {
+        let mut new = 0;
+        for a in addrs {
+            self.watch_lookups += 1;
+            if self.watched.contains_key(&a) {
+                continue;
             }
+            let outs = self.outputs_of(&a)?;
+            self.watched.insert(a, outs);
+            new += 1;
         }
-        new.len()
-    }
-
-    /// How many times [`Self::watch`] passed over the whole set.
-    pub fn watch_passes(&self) -> u64 {
-        self.watch_passes
+        Ok(new)
     }
 
     /// How many addresses [`Self::watch`] has been given in all (each a
@@ -828,48 +1022,48 @@ impl Chain {
         self.watched.len()
     }
 
-    /// How many times [`Self::utxos_for`] had to pass over the whole UTXO
-    /// set because it was asked about an address not watched.
-    pub fn full_scans(&self) -> u64 {
-        self.full_scans.load(std::sync::atomic::Ordering::Relaxed)
+    /// How many addresses [`Self::utxos_for`] was asked about that weren't
+    /// watched (each answered from the store's address index).
+    pub fn unwatched_queries(&self) -> u64 {
+        self.unwatched_queries
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The unspent outputs paying any of `addrs`, in no particular order.
-    /// When every address is watched this reads the wallet index, in time
-    /// following their outputs; otherwise it passes over the whole set
-    /// (counted by [`Self::full_scans`]), so the answer never depends on
-    /// what was watched, only its speed does.
-    pub fn utxos_for<'a>(
-        &'a self,
-        addrs: &'a HashSet<Address>,
-    ) -> Box<dyn Iterator<Item = (&'a OutPoint, &'a UtxoEntry)> + 'a> {
-        if addrs.iter().all(|a| self.watched.contains_key(a)) {
-            Box::new(
-                addrs
-                    .iter()
-                    .flat_map(move |a| self.watched[a].iter().map(move |op| (op, &self.utxos[op]))),
-            )
-        } else {
-            self.full_scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Box::new(
-                self.utxos
-                    .iter()
-                    .filter(|(_, u)| addrs.contains(&u.output.address)),
-            )
+    /// The unspent outputs paying any of `addrs`, in no particular order:
+    /// watched addresses' from the wallet index in memory, others' from the
+    /// store's address index (counted by [`Self::unwatched_queries`]). A
+    /// read error is returned, never a partial answer.
+    pub fn utxos_for(
+        &self,
+        addrs: &HashSet<Address>,
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, StoreError> {
+        self.check_not_failed()?;
+        let mut out = vec![];
+        for a in addrs {
+            match self.watched.get(a) {
+                Some(outs) => out.extend(outs.iter().map(|(op, u)| (*op, u.clone()))),
+                None => {
+                    self.unwatched_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    out.extend(self.outputs_of(a)?);
+                }
+            }
         }
+        Ok(out)
     }
 
-    /// [`Self::utxos_for`] by a pass over the whole set, ignoring the wallet
-    /// index: what the index must agree with. For tests and measurements.
+    /// [`Self::utxos_for`] by a pass over the whole set, ignoring both
+    /// indexes: what they must agree with. For tests and measurements.
     #[doc(hidden)]
-    pub fn utxos_for_by_scan<'a>(
-        &'a self,
-        addrs: &'a HashSet<Address>,
-    ) -> impl Iterator<Item = (&'a OutPoint, &'a UtxoEntry)> + 'a {
-        self.utxos
-            .iter()
-            .filter(|(_, u)| addrs.contains(&u.output.address))
+    pub fn utxos_for_by_scan(&self, addrs: &HashSet<Address>) -> Vec<(OutPoint, UtxoEntry)> {
+        let mut out = vec![];
+        self.for_each_utxo(&mut |op, u| {
+            if addrs.contains(&u.output.address) {
+                out.push((*op, u.clone()));
+            }
+        })
+        .expect("reading the UTXO set");
+        out
     }
 
     /// Target required for a block building on the current tip.
@@ -1367,7 +1561,13 @@ impl Chain {
     }
 
     /// Bytes of a losing branch's transactions held for the mempool, at
-    /// most (default [`DEFAULT_REORG_RECOVERY_BYTES`]).
+    /// most (default [`DEFAULT_REORG_RECOVERY_BYTES`]); a node holds no more
+    /// than this across reorganisations while its pool waits to reconcile.
+    pub fn reorg_recovery_bytes(&self) -> usize {
+        self.reorg_recovery_bytes
+    }
+
+    /// Set [`Self::reorg_recovery_bytes`].
     pub fn set_reorg_recovery_bytes(&mut self, bytes: usize) {
         self.reorg_recovery_bytes = bytes;
     }
@@ -1390,7 +1590,10 @@ impl Chain {
                 Ok(())
             }
             Err(e) => {
-                self.revert(undo);
+                // The outputs it created are uncommitted, so undoing them
+                // reads nothing from the store; a storage failure here
+                // still outranks the block's own error.
+                self.revert(undo)?;
                 Err(e)
             }
         }
@@ -1399,22 +1602,23 @@ impl Chain {
     fn disconnect(&mut self, hash: Hash512) -> Result<(), ChainError> {
         debug_assert_eq!(self.tip(), hash);
         let undo = self.take_undo(&hash)?;
-        self.revert(undo);
+        self.revert(undo)?;
         self.active_pop();
         Ok(())
     }
 
     /// Undo a block's UTXO changes, newest first.
-    fn revert(&mut self, undo: Undo) {
+    fn revert(&mut self, undo: Undo) -> Result<(), ChainError> {
         for op in undo.ops.into_iter().rev() {
             match op {
                 UndoOp::Created(o) => {
-                    self.utxo_remove(&o);
+                    self.utxo_remove(&o)?;
                 }
                 UndoOp::Spent(o, entry) => self.utxo_insert(o, entry),
                 UndoOp::Nullified(n) => self.unnullify(&n),
             }
         }
+        Ok(())
     }
 
     fn apply_block(
@@ -1439,6 +1643,7 @@ impl Chain {
             self.median_time_past(&block.header.prev)
         };
         for tx in &block.txs[1..] {
+            self.prefetch(tx.inputs.iter().map(|i| i.prev), true)?;
             let checks = check_tx_inputs(
                 Checks::Full,
                 tx,
@@ -1446,7 +1651,7 @@ impl Chain {
                 median_time,
                 &self.params,
                 &self.chain_id,
-                |op| self.utxos.get(op).cloned(),
+                |op| self.utxo(op),
                 |n| self.nullifiers.contains(n),
             )?;
             fees = fees
@@ -1456,7 +1661,7 @@ impl Chain {
             claim_jobs.extend(checks.claim);
             let txid = tx.txid();
             for i in &tx.inputs {
-                let spent = self.utxo_remove(&i.prev).expect("checked above");
+                let spent = self.utxo_remove(&i.prev)?.expect("checked above");
                 undo.ops.push(UndoOp::Spent(i.prev, spent));
             }
             for nullifier in tx.nullifiers() {
@@ -1504,6 +1709,10 @@ impl Chain {
         if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(ChainError::DuplicateInput);
         }
+        if let Err(e) = self.prefetch(tx.inputs.iter().map(|i| i.prev), false) {
+            self.clear_validation_reads();
+            return Err(e);
+        }
         let checks = check_tx_inputs(
             Checks::Full,
             tx,
@@ -1511,9 +1720,13 @@ impl Chain {
             self.median_time_past(&self.tip()),
             &self.params,
             &self.chain_id,
-            |op| self.utxos.get(op).cloned(),
+            |op| self.utxo(op),
             |n| self.nullifiers.contains(n),
-        )?;
+        );
+        // The inputs read for it are dropped whether or not it passed, so
+        // checking transactions never grows memory.
+        self.clear_validation_reads();
+        let checks = checks?;
         verify_signatures(checks.sigs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(
             checks.claim.into_iter().collect(),

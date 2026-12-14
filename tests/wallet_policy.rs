@@ -238,7 +238,7 @@ fn a_restored_wallet_recognises_its_policy_keys() {
     let mut chain = paying(funder.primary_address(), 2);
     fund(&mut chain, &funder, addr, 10 * COIN);
     let missing =
-        |w: &Wallet, chain: &Chain| w.policy_coins(chain)[0].clauses[0].signatures_missing;
+        |w: &Wallet, chain: &Chain| w.policy_coins(chain).unwrap()[0].clauses[0].signatures_missing;
     assert_eq!(missing(&alice, &chain), 1);
 
     // From the seed and the descriptor alone, the same view.
@@ -289,7 +289,7 @@ fn policy_coins_report_what_each_clause_needs() {
     let addr = w.import_descriptor(&Descriptor::new(policy)).unwrap();
     let mut chain = paying(w.primary_address(), 2);
     let out = fund(&mut chain, &w, addr, 10 * COIN);
-    let coin = &w.policy_coins(&chain)[0];
+    let coin = &w.policy_coins(&chain).unwrap()[0];
     assert_eq!(coin.outpoint, out);
     let created = coin.height;
     let s = &coin.clauses;
@@ -297,7 +297,7 @@ fn policy_coins_report_what_each_clause_needs() {
     assert!(s[1].alone() && s[1].min_height == created + 3);
     assert_eq!((s[2].signatures_missing, s[2].preimages_missing), (0, 1));
     assert_eq!(
-        w.policy_balance(&chain),
+        w.policy_balance(&chain).unwrap(),
         PolicyBalance {
             locked: 10 * COIN,
             ..Default::default()
@@ -309,13 +309,13 @@ fn policy_coins_report_what_each_clause_needs() {
     );
     // The preimage makes clause 2 ready at once.
     w.add_preimage(secret).unwrap();
-    assert_eq!(w.policy_balance(&chain).spendable, 10 * COIN);
+    assert_eq!(w.policy_balance(&chain).unwrap().spendable, 10 * COIN);
     // Spent by a pending transaction, the same output is reserved instead,
     // and the one-pass breakdown agrees with the separate ones, with and
     // without the pending spend.
     let pending = |op: &OutPoint| *op == out;
     assert_eq!(
-        w.policy_balance_excluding(&chain, &pending),
+        w.policy_balance_excluding(&chain, &pending).unwrap(),
         PolicyBalance {
             reserved: 10 * COIN,
             ..Default::default()
@@ -326,13 +326,16 @@ fn policy_coins_report_what_each_clause_needs() {
         &pending as &dyn Fn(&OutPoint) -> bool,
     ] {
         assert_eq!(
-            w.wallet_balances(&chain, p),
-            (w.balances(&chain, p), w.policy_balance_excluding(&chain, p))
+            w.wallet_balances(&chain, p).unwrap(),
+            (
+                w.balances(&chain, p).unwrap(),
+                w.policy_balance_excluding(&chain, p).unwrap()
+            )
         );
     }
     assert_eq!(
-        w.wallet_balances(&chain, &pending).0.confirmed,
-        w.balance(&chain)
+        w.wallet_balances(&chain, &pending).unwrap().0.confirmed,
+        w.balance(&chain).unwrap()
     );
     let tx = w.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
@@ -350,13 +353,13 @@ fn policy_coins_report_what_each_clause_needs() {
     ))
     .unwrap();
     while Wallet::next_block(&chain).0 < created + 3 {
-        assert_eq!(w2.policy_balance(&chain).locked, 10 * COIN);
+        assert_eq!(w2.policy_balance(&chain).unwrap().locked, 10 * COIN);
         extend(&mut chain, vec![]);
     }
-    assert_eq!(w2.policy_balance(&chain).spendable, 10 * COIN);
+    assert_eq!(w2.policy_balance(&chain).unwrap().spendable, 10 * COIN);
     let tx = w2.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     extend(&mut chain, vec![tx]);
-    assert!(w2.policy_coins(&chain).is_empty());
+    assert!(w2.policy_coins(&chain).unwrap().is_empty());
 }
 
 #[test]
@@ -371,14 +374,17 @@ fn coinbase_policy_outputs_wait_for_maturity() {
     chain.submit_block(b, None).unwrap();
     let maturity = chain.params().coinbase_maturity;
     assert_eq!(
-        w.policy_coins(&chain)[0].clauses[0].min_height,
+        w.policy_coins(&chain).unwrap()[0].clauses[0].min_height,
         1 + maturity
     );
-    assert_eq!(w.policy_balance(&chain).locked, chain.params().subsidy(1));
+    assert_eq!(
+        w.policy_balance(&chain).unwrap().locked,
+        chain.params().subsidy(1)
+    );
     for _ in 0..maturity {
         extend(&mut chain, vec![]);
     }
-    let out = w.policy_coins(&chain)[0].outpoint;
+    let out = w.policy_coins(&chain).unwrap()[0].outpoint;
     let tx = w.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
 }
@@ -429,7 +435,10 @@ fn co_signers_complete_a_two_of_three_spend() {
         out,
     } = escrow();
     let (alice, bob, carol) = (&wallets[0], &wallets[1], &wallets[2]);
-    assert_eq!(alice.policy_balance(&chain).needs_others, 10 * COIN);
+    assert_eq!(
+        alice.policy_balance(&chain).unwrap().needs_others,
+        10 * COIN
+    );
     let pay = vec![TxOut {
         value: 10 * COIN - 1_000,
         address: payee(),
@@ -459,7 +468,7 @@ fn co_signers_complete_a_two_of_three_spend() {
     assert!(ptx.is_complete());
     assert_eq!(chain.check_transaction(&ptx.finalize().unwrap()), Ok(1_000));
     extend(&mut chain, vec![tx]);
-    assert!(alice.policy_coins(&chain).is_empty());
+    assert!(alice.policy_coins(&chain).unwrap().is_empty());
 }
 
 #[test]
@@ -745,7 +754,7 @@ fn preimages_are_restored_from_their_own_backup() {
     restored
         .import_descriptor(&Descriptor::parse(&d.to_string()).unwrap())
         .unwrap();
-    assert_eq!(restored.policy_balance(&chain).needs_others, COIN);
+    assert_eq!(restored.policy_balance(&chain).unwrap().needs_others, COIN);
     assert_eq!(
         restored.sweep_policy(&chain, out, payee(), 1_000),
         Err(WalletError::NotSpendableAlone(out))
@@ -753,7 +762,7 @@ fn preimages_are_restored_from_their_own_backup() {
     for p in backup {
         restored.add_preimage(p).unwrap();
     }
-    assert_eq!(restored.policy_balance(&chain).spendable, COIN);
+    assert_eq!(restored.policy_balance(&chain).unwrap().spendable, COIN);
     let tx = restored.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
 }
@@ -792,7 +801,7 @@ fn stateful_policy_keys_use_one_time_leaves() {
     for _ in 0..2 {
         extend(&mut chain, vec![]);
     }
-    let coins = w.policy_coins(&chain);
+    let coins = w.policy_coins(&chain).unwrap();
     let tag = |tx: &Transaction| match &tx.inputs[0].witness {
         Witness::Policy(p) => match &p.satisfactions[0] {
             policy::Satisfaction::Signatures(s) => s[0].1[0],

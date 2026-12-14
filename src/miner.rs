@@ -25,21 +25,16 @@ pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time
     let height = chain.height() + 1;
     let params = chain.params();
     let txs = mempool.select(template_budget(params));
-    // Fees are recomputed from the UTXO set so the template can't overpay.
+    // The fees the pool validated at admission: an input's value can't
+    // change while its transaction stays valid, so no read of the UTXO set
+    // is needed (or can fail and leave a fee out). The pool must be
+    // reconciled with this tip (a node's `block_template` sees to it): a
+    // transaction the chain has spent or confirmed would make the block
+    // invalid, whatever its fee.
     let fees: u64 = txs
         .iter()
-        .map(|tx| {
-            let input: u64 = tx
-                .inputs
-                .iter()
-                .filter_map(|i| chain.utxo(&i.prev))
-                .map(|u| u.output.value)
-                .sum();
-            // A claim's value is its input (consensus checks it).
-            let claimed = tx.claim.as_ref().map_or(0, |c| c.entry.value);
-            (input + claimed).saturating_sub(tx.total_output().unwrap_or(0))
-        })
-        .sum();
+        .map(|tx| mempool.fee(&tx.txid()).unwrap_or(0))
+        .fold(0u64, |a, f| a.saturating_add(f));
     // A large claim can push subsidy + fees past the transaction value
     // limit. Taking less than allowed is always valid, so cap the reward
     // there rather than build an invalid block.

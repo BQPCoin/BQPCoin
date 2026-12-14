@@ -178,6 +178,7 @@ fn tiny_caches_evict_and_verify_again_with_identical_outcomes() {
         signatures: 2,
         claims: 2,
         pow: 2,
+        utxos: 2,
     };
     let (tip, digest, verified, pow) = run(CacheCaps::DEFAULT);
     let (tip_t, digest_t, verified_t, pow_t) = run(tiny);
@@ -205,6 +206,7 @@ fn a_disabled_cache_verifies_every_time() {
         signatures: 0,
         claims: 0,
         pow: 0,
+        utxos: 0,
     };
     let (tip, digest, _, _) = run(CacheCaps::DEFAULT);
     let (tip_n, digest_n, verified_n, pow_n) = run(none);

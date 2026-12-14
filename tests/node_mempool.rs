@@ -81,6 +81,101 @@ fn a_restarted_node_reloads_its_pool_and_announces_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The chain database's unspent outputs, replaced by unreadable bytes (or
+/// put back): what a disk that fails to read looks like to the node.
+fn damage_utxos(
+    chain_db: &Path,
+    saved: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let utxos: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("utxos");
+    let db = redb::Database::open(chain_db).unwrap();
+    let mut rows = vec![];
+    let tx = db.begin_write().unwrap();
+    {
+        let mut t = tx.open_table(utxos).unwrap();
+        match saved {
+            None => {
+                use redb::ReadableTable as _;
+                for row in t.iter().unwrap() {
+                    let (k, v) = row.unwrap();
+                    rows.push((k.value().to_vec(), v.value().to_vec()));
+                }
+                for (k, _) in &rows {
+                    t.insert(&k[..], &[0xff][..]).unwrap();
+                }
+            }
+            Some(saved) => {
+                for (k, v) in &saved {
+                    t.insert(&k[..], &v[..]).unwrap();
+                }
+            }
+        }
+    }
+    tx.commit().unwrap();
+    rows
+}
+
+/// The saved pool is replayed at start; if the chain can't be read while it
+/// is, the node doesn't start, and the file is left as it was (a start that
+/// went on with an empty pool would overwrite it at its first save). Once
+/// the disk reads again, both payments come back.
+#[test]
+fn a_failed_read_while_replaying_the_pool_stops_the_start_and_keeps_the_file() {
+    let d = dir("replay-fail");
+    let (w, v) = (
+        Wallet::from_seed([3; 64], SigScheme::SlhDsaShake128f),
+        Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f),
+    );
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("nr-a", Some(&d));
+    for to in [
+        w.primary_address(),
+        v.primary_address(),
+        w.primary_address(),
+    ] {
+        a.mine_block(to).unwrap();
+    }
+    let ids: Vec<Hash512> = [&w, &v]
+        .iter()
+        .map(|x| {
+            let tx = a
+                .with_state(|s| x.pay(&s.chain, payee, COIN, 1_000))
+                .unwrap();
+            a.submit_tx(tx).unwrap()
+        })
+        .collect();
+    drop(a);
+    let file = d.join(MEMPOOL_FILE);
+    let before = std::fs::read(&file).unwrap();
+    let chain_db = d.join(bqpcoin::net::node::CHAIN_DB_FILE);
+    let saved = damage_utxos(&chain_db, None);
+    let params = Params::regtest();
+    let id = KeyPair::from_seed(params.p2p_identity_scheme, b"nr-a");
+    let mut c = NodeConfig::new(params, id);
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.set_max_outbound(0);
+    c.data_dir = Some(d.clone());
+    let err = Node::start(c).err().expect("the start must fail");
+    assert!(
+        err.to_string().contains("reloading the saved mempool"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the saved pool was overwritten"
+    );
+    damage_utxos(&chain_db, Some(saved));
+    let a = node("nr-a", Some(&d));
+    let report = a.mempool_loaded().unwrap().unwrap();
+    assert_eq!((report.accepted, report.rejected), (2, 0));
+    for id in &ids {
+        assert!(a.with_state(|s| s.mempool.contains(id)));
+    }
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A peer that connects while still behind the funding block asks for the
 /// announced payment before it can check it (a missing input), and asks
 /// again once it has caught up: it gets the payment on the same
@@ -166,7 +261,7 @@ fn shutdown_saves_everything_it_accepted_and_accepts_nothing_after() {
     for _ in 0..5 {
         a.mine_block(w.primary_address()).unwrap();
     }
-    let coins = a.with_state(|s| w.spendable(&s.chain));
+    let coins = a.with_state(|s| w.spendable(&s.chain).unwrap());
     let pay = |i: usize| {
         a.with_state(|s| w.pay_excluding(&s.chain, &|op| *op != coins[i].0, payee, COIN, 1_000))
             .unwrap()

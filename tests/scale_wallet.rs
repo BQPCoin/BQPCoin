@@ -87,11 +87,11 @@ type Coins = BTreeSet<(OutPoint, u64)>;
 
 /// The wallet's coins by the index and by a pass, which must agree.
 fn agree(chain: &Chain, set: &HashSet<Address>, what: &str) -> usize {
-    let by = |it: Box<dyn Iterator<Item = (&OutPoint, &bqpcoin::chain::UtxoEntry)> + '_>| -> Coins {
-        it.map(|(op, u)| (*op, u.output.value)).collect()
+    let by = |v: Vec<(OutPoint, bqpcoin::chain::UtxoEntry)>| -> Coins {
+        v.into_iter().map(|(op, u)| (op, u.output.value)).collect()
     };
-    let index = by(chain.utxos_for(set));
-    let scan = by(Box::new(chain.utxos_for_by_scan(set)));
+    let index = by(chain.utxos_for(set).unwrap());
+    let scan = by(chain.utxos_for_by_scan(set));
     assert_eq!(index, scan, "{what}: the index and a pass disagree");
     index.len()
 }
@@ -153,42 +153,49 @@ fn the_wallet_index_at_scale() {
         let (chain, restart, _, _) = measure_kept(|| Chain::open(params.clone(), &path).unwrap());
         let mut chain = chain;
         let utxos = chain.utxo_count();
-        // Before watching: every query passes over the set (as before this
-        // index). Each is run once untimed first.
+        // Before watching: every query reads the store's address index. Each
+        // is run once untimed first.
         let pending = |_: &OutPoint| false;
-        let _ = wallet.wallet_balances(&chain, &pending);
+        let _ = wallet.wallet_balances(&chain, &pending).unwrap();
         let ((b0, pb0), bal_scan, bal_scan_peak) =
-            measure(|| wallet.wallet_balances(&chain, &pending));
-        let (sp0, sp_scan, _) = measure(|| wallet.spendable(&chain).len());
-        let (pc0, pc_scan, _) = measure(|| wallet.policy_coins(&chain).len());
-        assert!(chain.full_scans() >= 4);
-        // Watching: one pass over the set for all the wallet's addresses.
-        let (new, watch, watch_peak, index) = measure_kept(|| chain.watch(set.iter().copied()));
+            measure(|| wallet.wallet_balances(&chain, &pending).unwrap());
+        let (sp0, sp_scan, _) = measure(|| wallet.spendable(&chain).unwrap().len());
+        let (pc0, pc_scan, _) = measure(|| wallet.policy_coins(&chain).unwrap().len());
+        assert!(chain.unwatched_queries() >= 4);
+        // Watching: one read of the store's address index per address.
+        let (new, watch, watch_peak, index) =
+            measure_kept(|| chain.watch(set.iter().copied()).unwrap());
         assert_eq!(new, set.len());
-        let scans = chain.full_scans();
-        let _ = wallet.wallet_balances(&chain, &pending);
+        let scans = chain.unwatched_queries();
+        let _ = wallet.wallet_balances(&chain, &pending).unwrap();
         let ((b1, pb1), bal_idx, bal_idx_peak) =
-            measure(|| wallet.wallet_balances(&chain, &pending));
-        let (sp1, sp_idx, _) = measure(|| wallet.spendable(&chain).len());
-        let (pc1, pc_idx, _) = measure(|| wallet.policy_coins(&chain).len());
-        assert_eq!(chain.full_scans(), scans, "watched queries read the index");
+            measure(|| wallet.wallet_balances(&chain, &pending).unwrap());
+        let (sp1, sp_idx, _) = measure(|| wallet.spendable(&chain).unwrap().len());
+        let (pc1, pc_idx, _) = measure(|| wallet.policy_coins(&chain).unwrap().len());
+        assert_eq!(
+            chain.unwatched_queries(),
+            scans,
+            "watched queries read the index"
+        );
         assert_eq!((b0, sp0, pc0), (b1, sp1, pc1));
         assert_eq!(pb0, pb1);
         let coins = agree(&chain, &set, "after watching");
-        // Discovery: before, a snapshot of every funded address; now a
-        // lookup per derived address.
+        // Discovery: a snapshot of every funded address (before #39); now an
+        // exact lookup of the store's address index per derived address.
         let (_, fund, fund_peak) = measure(|| chain.funded_addresses().len());
         let probes: Vec<Address> = (0..1_000u64)
             .map(|i| Address(tagged_hash("BQPCOIN/scale-probe/v1", &[&i.to_le_bytes()])))
             .collect();
-        let (hits, lookups, _) =
-            measure(|| probes.iter().filter(|a| chain.may_be_funded(a)).count());
+        let (hits, lookups, _) = measure(|| {
+            probes
+                .iter()
+                .filter(|a| chain.is_funded(a).unwrap())
+                .count()
+        });
         assert_eq!(hits, 0);
-        assert!(set.iter().all(|a| chain.may_be_funded(a)));
-        // Watching addresses no one has paid (a wallet's new keys): no pass.
-        let passes = chain.watch_passes();
-        let (_, fresh, _) = measure(|| chain.watch(probes[..20].iter().copied()));
-        assert_eq!(chain.watch_passes(), passes);
+        assert!(set.iter().all(|a| chain.is_funded(a).unwrap()));
+        // Watching addresses no one has paid (a wallet's new keys).
+        let (_, fresh, _) = measure(|| chain.watch(probes[..20].iter().copied()).unwrap());
         // A block whose 2,000 outputs all pay the wallet, then a two-block
         // rival that takes it off: the index follows both ways.
         let fork = chain.tip();
@@ -214,7 +221,7 @@ fn the_wallet_index_at_scale() {
         // Restart: open, then watch (what a node serving a wallet does).
         let ((chain, _), reopen, _) = measure(|| {
             let mut c = Chain::open(params.clone(), &path).unwrap();
-            let k = c.watch(set.iter().copied());
+            let k = c.watch(set.iter().copied()).unwrap();
             (c, k)
         });
         assert_eq!(agree(&chain, &set, "after a restart"), coins);
@@ -225,14 +232,14 @@ fn the_wallet_index_at_scale() {
         );
         println!("  restart (Chain::open)              {restart:>10.2?}");
         println!(
-            "  wallet balances, pass / index      {bal_scan:>10.2?} / {bal_idx:>8.2?}  peak +{:.2} / +{:.2} MiB",
+            "  wallet balances, store / wallet index {bal_scan:>10.2?} / {bal_idx:>8.2?}  peak +{:.2} / +{:.2} MiB",
             mib(bal_scan_peak),
             mib(bal_idx_peak)
         );
-        println!("  spendable coins, pass / index      {sp_scan:>10.2?} / {sp_idx:>8.2?}");
-        println!("  policy coins, pass / index         {pc_scan:>10.2?} / {pc_idx:>8.2?}");
+        println!("  spendable coins, store / wallet index {sp_scan:>10.2?} / {sp_idx:>8.2?}");
+        println!("  policy coins, store / wallet index {pc_scan:>10.2?} / {pc_idx:>8.2?}");
         println!(
-            "  watch {} addresses (one pass)      {watch:>10.2?}  peak +{:.2} MiB, index holds {:.2} MiB",
+            "  watch {} addresses (index reads)   {watch:>10.2?}  peak +{:.2} MiB, index holds {:.2} MiB",
             set.len(),
             mib(watch_peak),
             mib(index)
@@ -241,7 +248,7 @@ fn the_wallet_index_at_scale() {
             "  discovery: snapshot of funded addresses {fund:>8.2?} (peak +{:.1} MiB); 1,000 lookups {lookups:>8.2?}",
             mib(fund_peak)
         );
-        println!("  watch 20 addresses no one paid      {fresh:>10.2?} (no pass)");
+        println!("  watch 20 addresses no one paid      {fresh:>10.2?}");
         println!(
             "  a block of 2,000 outputs, all the wallet's {connect:>8.2?}; reorg taking it off {reorg:>8.2?}"
         );

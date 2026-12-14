@@ -69,6 +69,10 @@ pub enum LoadError {
     Corrupt(&'static str),
     /// Saved by a node of another chain.
     WrongChain,
+    /// The chain couldn't read its state while the transactions were
+    /// checked again: the file's transactions were not judged, and the file
+    /// must not be replaced by what this load left in the pool.
+    Storage(String),
 }
 
 impl std::fmt::Display for LoadError {
@@ -78,6 +82,7 @@ impl std::fmt::Display for LoadError {
             LoadError::TooLarge(n) => write!(f, "{n} bytes: larger than the pool's budget"),
             LoadError::Corrupt(w) => write!(f, "corrupt: {w}"),
             LoadError::WrongChain => write!(f, "saved by a node of another chain"),
+            LoadError::Storage(e) => write!(f, "the chain couldn't be read while reloading: {e}"),
         }
     }
 }
@@ -276,6 +281,12 @@ impl Mempool {
         Ok(txid)
     }
 
+    /// The fee a pooled transaction pays, as found when it was admitted
+    /// (its inputs' values can't change while it stays valid).
+    pub fn fee(&self, txid: &Hash512) -> Option<Amount> {
+        self.txs.get(txid).map(|e| e.fee)
+    }
+
     /// Highest fee-rate transactions fitting in `max_bytes`.
     pub fn select(&self, max_bytes: usize) -> Vec<Transaction> {
         let mut entries: Vec<&PoolEntry> = self.txs.values().collect();
@@ -301,17 +312,28 @@ impl Mempool {
     /// Returns the transactions removed, for a caller that can tell which
     /// might become valid again (a child of a parent a reorganisation took
     /// off the chain).
-    pub fn sync_with_chain(&mut self, chain: &Chain) -> Vec<Transaction> {
-        let stale: HashSet<Hash512> = self
-            .txs
-            .iter()
-            .filter(|(_, e)| {
-                e.tx.inputs.iter().any(|i| chain.utxo(&i.prev).is_none())
-                    || e.tx.nullifiers().iter().any(|n| chain.is_nullified(n))
-                    || !chain.inputs_valid_for_next_block(&e.tx)
-            })
-            .map(|(h, _)| *h)
-            .collect();
+    ///
+    /// Every pooled transaction is judged before any is removed, so a read
+    /// error removes nothing: it is returned, and the pool stays as it was
+    /// (to be reconciled at the next tip), rather than losing valid
+    /// payments whose inputs only failed to read.
+    pub fn sync_with_chain(
+        &mut self,
+        chain: &Chain,
+    ) -> Result<Vec<Transaction>, crate::store::StoreError> {
+        let mut stale: HashSet<Hash512> = HashSet::new();
+        for (h, e) in &self.txs {
+            let mut gone = e.tx.nullifiers().iter().any(|n| chain.is_nullified(n));
+            for i in &e.tx.inputs {
+                if gone {
+                    break;
+                }
+                gone = chain.try_utxo(&i.prev)?.is_none();
+            }
+            if gone || !chain.inputs_valid_for_next_block(&e.tx)? {
+                stale.insert(*h);
+            }
+        }
         let mut removed = vec![];
         for h in stale {
             if let Some(e) = self.txs.get(&h) {
@@ -319,7 +341,7 @@ impl Mempool {
             }
             self.remove(&h);
         }
-        removed
+        Ok(removed)
     }
 
     /// Save the pool to `path` for a chain with ID `chain_id`: a magic and
@@ -399,12 +421,24 @@ impl Mempool {
         };
         decode_all(&mut |_| {})?;
         // Replayed from the same bytes, one at a time, through admission.
+        // A storage failure is not a verdict on a transaction: it stops the
+        // replay, and the load fails (the file is left as it is).
         let mut report = LoadReport::default();
-        decode_all(&mut |tx| match self.add(tx, chain) {
-            Ok(_) => report.accepted += 1,
-            Err(_) => report.rejected += 1,
+        let mut storage: Option<String> = None;
+        decode_all(&mut |tx| {
+            if storage.is_some() {
+                return;
+            }
+            match self.add(tx, chain) {
+                Ok(_) => report.accepted += 1,
+                Err(MempoolError::Invalid(ChainError::Storage(e))) => storage = Some(e),
+                Err(_) => report.rejected += 1,
+            }
         })?;
-        Ok(report)
+        match storage {
+            Some(e) => Err(LoadError::Storage(e)),
+            None => Ok(report),
+        }
     }
 }
 
@@ -505,7 +539,8 @@ impl Deferred {
                 gone(self);
                 continue;
             }
-            if !chain.inputs_valid_for_next_block(&tx) {
+            // Not yet valid, or not readable now: try again at the next tip.
+            if !chain.inputs_valid_for_next_block(&tx).unwrap_or(false) {
                 keep.push_back((id, tx, size, expires));
                 continue;
             }
@@ -514,7 +549,13 @@ impl Deferred {
                     gone(self);
                     entered.push(id);
                 }
-                Err(e) if Self::is_height_dependent(&e) => keep.push_back((id, tx, size, expires)),
+                // Refused for where the chain is, or unreadable now: later.
+                Err(e)
+                    if Self::is_height_dependent(&e)
+                        || matches!(e, MempoolError::Invalid(ChainError::Storage(_))) =>
+                {
+                    keep.push_back((id, tx, size, expires))
+                }
                 Err(_) => gone(self),
             }
         }

@@ -24,6 +24,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletError {
+    /// The chain couldn't read its unspent outputs (a storage failure):
+    /// nothing was decided from a partial answer.
+    ChainRead(String),
     InsufficientFunds {
         available: Amount,
         needed: Amount,
@@ -64,9 +67,16 @@ pub enum WalletError {
     Partial(PartialError),
 }
 
+impl From<crate::store::StoreError> for WalletError {
+    fn from(e: crate::store::StoreError) -> Self {
+        WalletError::ChainRead(e.0)
+    }
+}
+
 impl std::fmt::Display for WalletError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            WalletError::ChainRead(e) => write!(f, "the chain couldn't read its outputs: {e}"),
             WalletError::TooLarge {
                 bytes,
                 limit,
@@ -348,10 +358,14 @@ pub struct ChainView {
 }
 
 /// How [`Wallet::discover_coherent`] asks the chain: given the tip of its
-/// last answer (if any) and some addresses, which of them may hold outputs,
-/// or `None` if the tip has moved since.
-pub type ViewFn<'a> =
-    dyn FnMut(Option<&crate::hash::Hash512>, &[Address]) -> Option<ChainView> + 'a;
+/// last answer (if any) and some addresses, which of them hold outputs, or
+/// `None` if the tip has moved since ([`Chain::discovery_view`]). A read
+/// error ends discovery with that error.
+pub type ViewFn<'a> = dyn FnMut(
+        Option<&crate::hash::Hash512>,
+        &[Address],
+    ) -> Result<Option<ChainView>, crate::store::StoreError>
+    + 'a;
 
 /// Where a discovery scan has got to: the next index to look at, and the
 /// highest funded index seen.
@@ -717,15 +731,16 @@ impl Wallet {
 
     /// Every unspent output of a tracked policy, with what each clause
     /// still needs.
-    pub fn policy_coins(&self, chain: &Chain) -> Vec<PolicyCoin> {
+    pub fn policy_coins(&self, chain: &Chain) -> Result<Vec<PolicyCoin>, WalletError> {
         let addrs = self.policy_addresses();
         let maturity = chain.params().coinbase_maturity;
         let mut v: Vec<PolicyCoin> = chain
-            .utxos_for(&addrs)
+            .utxos_for(&addrs)?
+            .iter()
             .map(|(op, u)| self.policy_coin(op, u, maturity))
             .collect();
         v.sort_by_key(|c| c.outpoint);
-        v
+        Ok(v)
     }
 
     /// The status of one tracked policy output.
@@ -781,7 +796,7 @@ impl Wallet {
     /// block.
     /// Nothing counts as reserved here: see
     /// [`Self::policy_balance_excluding`].
-    pub fn policy_balance(&self, chain: &Chain) -> PolicyBalance {
+    pub fn policy_balance(&self, chain: &Chain) -> Result<PolicyBalance, WalletError> {
         self.policy_balance_excluding(chain, &|_| false)
     }
 
@@ -791,16 +806,16 @@ impl Wallet {
         &self,
         chain: &Chain,
         pending: &dyn Fn(&OutPoint) -> bool,
-    ) -> PolicyBalance {
+    ) -> Result<PolicyBalance, WalletError> {
         let mut b = PolicyBalance::default();
         if self.descriptors.is_empty() {
-            return b;
+            return Ok(b);
         }
         let (h, t) = Self::next_block(chain);
-        for c in self.policy_coins(chain) {
+        for c in self.policy_coins(chain)? {
             b.add(&c, h, t, pending(&c.outpoint));
         }
-        b
+        Ok(b)
     }
 
     /// [`Self::balances`] and [`Self::policy_balance_excluding`] together,
@@ -809,9 +824,9 @@ impl Wallet {
         &self,
         chain: &Chain,
         pending: &dyn Fn(&OutPoint) -> bool,
-    ) -> (Balances, PolicyBalance) {
+    ) -> Result<(Balances, PolicyBalance), WalletError> {
         if self.descriptors.is_empty() {
-            return (self.balances(chain, pending), PolicyBalance::default());
+            return Ok((self.balances(chain, pending)?, PolicyBalance::default()));
         }
         let mut addrs = self.addresses();
         addrs.extend(self.descriptors.keys().copied());
@@ -819,14 +834,14 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let (h, t) = Self::next_block(chain);
         let (mut b, mut pb) = (Balances::default(), PolicyBalance::default());
-        for (op, u) in chain.utxos_for(&addrs) {
+        for (op, u) in &chain.utxos_for(&addrs)? {
             if self.descriptors.contains_key(&u.output.address) {
                 pb.add(&self.policy_coin(op, u, maturity), h, t, pending(op));
                 continue;
             }
             b.add(u, next, maturity, pending(op));
         }
-        (b, pb)
+        Ok((b, pb))
     }
 
     /// Start spending tracked policy outputs, each `(outpoint, clause
@@ -842,7 +857,7 @@ impl Wallet {
         let mut total: Amount = 0;
         for &(op, i) in inputs {
             let u = chain
-                .utxo(&op)
+                .try_utxo(&op)?
                 .ok_or(WalletError::UnknownPolicyOutput(op))?;
             let policy = self
                 .policy(&u.output.address)
@@ -896,7 +911,7 @@ impl Wallet {
         }
         for (i, p) in ptx.inputs().iter().enumerate() {
             let prev = ptx.tx().inputs[i].prev;
-            if chain.utxo(&prev).map(|u| &u.output) != Some(&p.spent) {
+            if chain.try_utxo(&prev)?.map(|u| u.output).as_ref() != Some(&p.spent) {
                 return Err(WalletError::SpentMismatch(prev));
             }
         }
@@ -1076,7 +1091,7 @@ impl Wallet {
         cursors: Option<&SigningCursors>,
     ) -> Result<PartialDraft, WalletError> {
         let coin = self
-            .policy_coins(chain)
+            .policy_coins(chain)?
             .into_iter()
             .find(|c| c.outpoint == outpoint)
             .ok_or(WalletError::UnknownPolicyOutput(outpoint))?;
@@ -1316,7 +1331,7 @@ impl Wallet {
     /// derived regardless. Repeatable: keys the wallet has aren't derived
     /// again, so after more of the chain arrives it continues from where
     /// funds now appear (a rescan). `funded` is usually a
-    /// lookup the chain answers without a pass ([`Chain::may_be_funded`]),
+    /// lookup the chain answers without a pass ([`Chain::is_funded`]),
     /// taking its lock for each lookup but never while keys derive. Returns
     /// how many keys the wallet has.
     pub fn discover(
@@ -1395,7 +1410,11 @@ impl Wallet {
             let mut fresh = vec![];
             self.discover_from(&mut scan, &|a| seen.contains(a), gap, keys, &mut fresh)?;
             let new: Vec<Address> = fresh.iter().map(|i| self.pubs[i].address()).collect();
-            match tip.as_ref().and_then(|t| view(Some(t), &new)) {
+            let answer = match tip.as_ref() {
+                Some(t) => view(Some(t), &new)?,
+                None => None,
+            };
+            match answer {
                 // Same tip: only the new keys were asked about.
                 Some(v) => {
                     tip = Some(v.tip);
@@ -1409,7 +1428,9 @@ impl Wallet {
                 // First answer, or the chain moved: every key, afresh.
                 None => {
                     let all: Vec<Address> = self.pubs.values().map(|k| k.address()).collect();
-                    let v = view(None, &all).expect("a view without a tip always answers");
+                    let v = view(None, &all)?.ok_or_else(|| {
+                        WalletError::ChainRead("a view without a tip didn't answer".into())
+                    })?;
                     tip = Some(v.tip);
                     if v.funded == seen {
                         return Ok(self.pubs.len() as u32);
@@ -1435,22 +1456,27 @@ impl Wallet {
     }
 
     /// Spendable outputs at the next block height (mature only).
-    pub fn spendable(&self, chain: &Chain) -> Vec<(OutPoint, TxOut)> {
+    pub fn spendable(&self, chain: &Chain) -> Result<Vec<(OutPoint, TxOut)>, WalletError> {
         let addrs = self.addresses();
         let next = chain.height() + 1;
         let maturity = chain.params().coinbase_maturity;
         let mut v: Vec<_> = chain
-            .utxos_for(&addrs)
+            .utxos_for(&addrs)?
+            .into_iter()
             .filter(|(_, u)| !u.coinbase || next - u.height >= maturity)
-            .map(|(op, u)| (*op, u.output.clone()))
+            .map(|(op, u)| (op, u.output))
             .collect();
         v.sort_by_key(|(op, _)| *op);
-        v
+        Ok(v)
     }
 
-    pub fn balance(&self, chain: &Chain) -> Amount {
+    pub fn balance(&self, chain: &Chain) -> Result<Amount, WalletError> {
         let addrs = self.addresses();
-        chain.utxos_for(&addrs).map(|(_, u)| u.output.value).sum()
+        Ok(chain
+            .utxos_for(&addrs)?
+            .iter()
+            .map(|(_, u)| u.output.value)
+            .sum())
     }
 
     /// The confirmed balance split by what can be spent in the next block:
@@ -1458,15 +1484,19 @@ impl Wallet {
     /// `pending` saying which are), `immature` (coinbases not yet mature
     /// at the next height) and `reserved` (mature, spent by a pending
     /// transaction). They add up to `confirmed`, which is [`Self::balance`].
-    pub fn balances(&self, chain: &Chain, pending: &dyn Fn(&OutPoint) -> bool) -> Balances {
+    pub fn balances(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+    ) -> Result<Balances, WalletError> {
         let addrs = self.addresses();
         let next = chain.height() + 1;
         let maturity = chain.params().coinbase_maturity;
         let mut b = Balances::default();
-        for (op, u) in chain.utxos_for(&addrs) {
+        for (op, u) in &chain.utxos_for(&addrs)? {
             b.add(u, next, maturity, pending(op));
         }
-        b
+        Ok(b)
     }
 
     /// Build and sign a payment. Change returns to the primary address.
@@ -1514,7 +1544,7 @@ impl Wallet {
         let needed = amount
             .checked_add(fee)
             .ok_or(WalletError::Partial(PartialError::Amounts))?;
-        let mut coins = self.spendable(chain);
+        let mut coins = self.spendable(chain)?;
         coins.retain(|(op, _)| !pending(op));
         coins.sort_by_key(|(_, o)| std::cmp::Reverse(o.value));
         let mut selected = vec![];

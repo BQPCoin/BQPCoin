@@ -645,6 +645,11 @@ fn bad_option_combinations_fail_before_any_connection() {
     // (repeatable --connect and --seed are fine).
     let (ok, err) = run(&["node", "--listen", "127.0.0.1:0", "--listen", "127.0.0.1:1"]);
     assert!(!ok && err.contains("--listen given twice"), "{err}");
+    let (ok, err) = run(&["node", "--utxo-cache", "lots"]);
+    assert!(
+        !ok && err.contains("--utxo-cache takes a whole number of MiB"),
+        "{err}"
+    );
     assert!(
         std::fs::read_dir(&d).unwrap().next().is_none(),
         "nothing written"

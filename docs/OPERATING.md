@@ -65,12 +65,18 @@ the commit builds.
   about 176 ms on one x86 core, so syncing a long chain is CPU-bound. Mining
   is optional (`--mine-to`); at launch difficulty one core finds a block
   about every 12 minutes.
-* **Memory.** 8 MiB per PoW evaluation, plus the UTXO set and block index,
-  which are held in memory (about 255 B per UTXO), plus the database's page
-  cache (bounded, 1 GiB at most by default). A young testnet needs well
-  under 1 GiB. ARCHITECTURE §5a gives measurements at scale.
+* **Memory.** Bounded, not growing with the chain: 8 MiB per PoW
+  evaluation, the UTXO cache (`--utxo-cache MIB`, default 190 MiB; the
+  UTXO set itself is on disk), the database's page cache (1 GiB at most by
+  default), the block index (about 100 bytes a block), and the wallet's
+  own outputs (about 300 bytes each, kept in memory for its queries,
+  outside the cache's budget). About 1.5 GiB covers a node with ten
+  million UTXOs at the defaults; a smaller `--utxo-cache` trades memory for
+  more reads of the disk. ARCHITECTURE §5a gives measurements at scale.
 * **Disk.** The chain database grows with the chain; a busy year of mixed
-  payments measured about 10 GiB (ARCHITECTURE §5a, "A mixed history").
+  payments measured about 13 GiB (ARCHITECTURE §5a, "A mixed history"),
+  and the database holds free pages after large writes, which later
+  writes reuse.
 * **A file system with inode generations** (ext4, XFS or Btrfs on Linux)
   if the wallet uses the stateful LMS hybrid scheme; without it the wallet
   signs with the stateless fallback. Never run stateful keys from a VM
@@ -216,7 +222,16 @@ start ("chain database was created under different consensus rules"). And
 nodes on different rules don't connect: the handshake binds the network
 ID, which commits to the rules. So an upgrade such as consensus rules
 version 7 to 8 (ASERT difficulty) is a switch every operator makes
-together:
+together.
+
+A database written in an older storage format is refused the same way
+("unsupported database format"), and moving it aside and resyncing is the
+whole procedure: format 5 keeps the UTXO set on disk and indexes it by
+address, which earlier versions didn't. A format change alone doesn't
+change the rules, so it needs no coordination: each operator can resync
+when they upgrade.
+
+For a consensus upgrade:
 
 1. Agree a time, and seeds (`--seed NODEID@HOST:PORT`) that will run the
    new release.
