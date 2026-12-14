@@ -204,11 +204,12 @@ cargo test --locked --release
 ```
 
 Re-extracting the vectors from their pinned sources and comparing them
-with the vendored ones (downloads about 70 MB from GitHub and GitLab; the
-HQC crate's own KAT is read from the cargo registry, `$CARGO_HOME` or `~/.cargo`, so after `cargo
-fetch`). Every source is checked against its pinned SHA-256, and the output
-is deterministic, so the `diff` is empty unless a vendored file differs from
-what its sources give:
+with the vendored ones. This downloads about 70 MB from GitHub and GitLab,
+and reads the HQC crate's own KAT from the cargo registry (under
+`$CARGO_HOME`, or `~/.cargo`), so run it after `cargo fetch`. Every source
+is checked against its pinned SHA-256, and the output is deterministic, so
+the `diff` is empty unless a vendored file differs from what its sources
+give:
 
 ```bash
 python3 scripts/extract_kats.py --cache /tmp/kat-sources --out /tmp/kat-check
