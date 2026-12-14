@@ -69,6 +69,10 @@ pub enum LoadError {
     Corrupt(&'static str),
     /// Saved by a node of another chain.
     WrongChain,
+    /// The chain couldn't read its state while the transactions were
+    /// checked again: the file's transactions were not judged, and the file
+    /// must not be replaced by what this load left in the pool.
+    Storage(String),
 }
 
 impl std::fmt::Display for LoadError {
@@ -78,6 +82,7 @@ impl std::fmt::Display for LoadError {
             LoadError::TooLarge(n) => write!(f, "{n} bytes: larger than the pool's budget"),
             LoadError::Corrupt(w) => write!(f, "corrupt: {w}"),
             LoadError::WrongChain => write!(f, "saved by a node of another chain"),
+            LoadError::Storage(e) => write!(f, "the chain couldn't be read while reloading: {e}"),
         }
     }
 }
@@ -410,12 +415,24 @@ impl Mempool {
         };
         decode_all(&mut |_| {})?;
         // Replayed from the same bytes, one at a time, through admission.
+        // A storage failure is not a verdict on a transaction: it stops the
+        // replay, and the load fails (the file is left as it is).
         let mut report = LoadReport::default();
-        decode_all(&mut |tx| match self.add(tx, chain) {
-            Ok(_) => report.accepted += 1,
-            Err(_) => report.rejected += 1,
+        let mut storage: Option<String> = None;
+        decode_all(&mut |tx| {
+            if storage.is_some() {
+                return;
+            }
+            match self.add(tx, chain) {
+                Ok(_) => report.accepted += 1,
+                Err(MempoolError::Invalid(ChainError::Storage(e))) => storage = Some(e),
+                Err(_) => report.rejected += 1,
+            }
         })?;
-        Ok(report)
+        match storage {
+            Some(e) => Err(LoadError::Storage(e)),
+            None => Ok(report),
+        }
     }
 }
 
@@ -526,7 +543,13 @@ impl Deferred {
                     gone(self);
                     entered.push(id);
                 }
-                Err(e) if Self::is_height_dependent(&e) => keep.push_back((id, tx, size, expires)),
+                // Refused for where the chain is, or unreadable now: later.
+                Err(e)
+                    if Self::is_height_dependent(&e)
+                        || matches!(e, MempoolError::Invalid(ChainError::Storage(_))) =>
+                {
+                    keep.push_back((id, tx, size, expires))
+                }
                 Err(_) => gone(self),
             }
         }

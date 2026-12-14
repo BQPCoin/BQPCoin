@@ -598,22 +598,54 @@ pub struct State {
     /// not there yet, a coinbase not mature, a timelock not reached), tried
     /// again at every new tip.
     pub deferred: crate::mempool::Deferred,
+    /// The pool hasn't been reconciled with the current tip (a read failed
+    /// while it was): it may hold transactions the chain has confirmed or
+    /// spent, so no block template is built from it until it is.
+    pub unreconciled: bool,
+    /// Transactions taken off the chain by reorganisations since the pool
+    /// was last reconciled, kept until it is (to go back in the pool, and to
+    /// defer their children).
+    reorged_back: Vec<Transaction>,
 }
 
 impl State {
+    pub fn new(chain: Chain, mempool: Mempool) -> Self {
+        State {
+            chain,
+            mempool,
+            deferred: crate::mempool::Deferred::default(),
+            unreconciled: false,
+            reorged_back: vec![],
+        }
+    }
+
     /// After a new tip: the pool follows the chain, and deferred
     /// transactions that can now enter do. Returns those, to announce.
-    fn on_new_tip(&mut self) -> Vec<Hash512> {
+    pub fn on_new_tip(&mut self) -> Vec<Hash512> {
         let back = self.chain.take_reorged_out();
-        // A read error leaves the pool as it was, to be reconciled at the
-        // next tip (removing on a failed read would drop valid payments).
+        self.reorged_back.extend(back);
+        self.unreconciled = true;
+        self.reconcile()
+    }
+
+    /// Reconcile the pool with the current tip, if it isn't yet. A read
+    /// error leaves the pool (and the transactions reorganisations took
+    /// off) as they were, still unreconciled, to try again before the next
+    /// template or at the next tip: removing on a failed read would drop
+    /// valid payments, and mining from it could include confirmed ones.
+    pub fn reconcile(&mut self) -> Vec<Hash512> {
+        if !self.unreconciled {
+            return vec![];
+        }
         let removed = match self.mempool.sync_with_chain(&self.chain) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[node] pool not reconciled with the chain: {e}");
-                vec![]
+                return vec![];
             }
         };
+        self.unreconciled = false;
+        let back = std::mem::take(&mut self.reorged_back);
         // A pending payment whose parent a reorganisation took off the
         // chain lost its input, but only until the parent confirms again:
         // it waits in the deferred set, retried at each tip, rather than
@@ -629,10 +661,17 @@ impl State {
         // the pool (or, if refused only for where the chain is, wait in
         // the deferred set), so a payment it alone confirmed isn't lost.
         // Those that enter are announced, like deferred ones.
+        // One whose inputs can't be read now is kept for the next try, and
+        // the pool stays unreconciled meanwhile.
         let mut entered = vec![];
         for tx in back {
             match self.mempool.add(tx.clone(), &mut self.chain) {
                 Ok(id) => entered.push(id),
+                Err(crate::mempool::MempoolError::Invalid(ChainError::Storage(e))) => {
+                    eprintln!("[node] a reorganised transaction waits: {e}");
+                    self.reorged_back.push(tx);
+                    self.unreconciled = true;
+                }
                 Err(e) if crate::mempool::Deferred::is_height_dependent(&e) => {
                     let h = self.chain.height();
                     self.deferred.defer(tx, h);
@@ -643,6 +682,22 @@ impl State {
         entered.extend(self.deferred.retry(&mut self.chain, &mut self.mempool));
         entered
     }
+}
+
+/// The block a miner on this node works on: the pool's transactions, once
+/// the pool is reconciled with the tip (tried again here if a read failed
+/// before); until it can be, a block of the coinbase alone, never one from
+/// a pool that may hold transactions the chain has confirmed or spent.
+/// Also returns the transactions that entered the pool on reconciling, to
+/// announce.
+pub fn block_template(st: &mut State, reward_to: Address, time: u64) -> (Block, Vec<Hash512>) {
+    let entered = st.reconcile();
+    let block = if st.unreconciled {
+        crate::miner::build_template(&st.chain, &Mempool::new(), reward_to, time)
+    } else {
+        crate::miner::build_template(&st.chain, &st.mempool, reward_to, time)
+    };
+    (block, entered)
 }
 
 struct Shared {
@@ -798,10 +853,15 @@ impl Shared {
                 break Err(ChainError::ShuttingDown);
             }
             let epoch = sh.tip_epoch.load(Ordering::SeqCst);
-            let mut block = {
-                let st = sh.lock();
-                crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+            let (mut block, entered) = {
+                let mut st = sh.lock();
+                block_template(&mut st, reward_to, now_secs())
             };
+            if !entered.is_empty() {
+                for m in inv_tx_messages(&entered) {
+                    sh.broadcast_tx(&m, None);
+                }
+            }
             // Same header as where the last search stopped (same parent,
             // transactions and timestamp): carry on from its next nonce.
             if let Some(r) = resume.take()
@@ -2699,11 +2759,10 @@ impl Node {
         let shared = Arc::new(Shared {
             config,
             node_id,
-            state: Mutex::new(State {
+            state: Mutex::new(State::new(
                 chain,
-                mempool: Mempool::with_max_bytes(mempool_max_bytes),
-                deferred: Default::default(),
-            }),
+                Mempool::with_max_bytes(mempool_max_bytes),
+            )),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
             banned: Mutex::new(HashMap::new()),
@@ -2736,7 +2795,11 @@ impl Node {
             mempool_save: Mutex::new(()),
         });
         // The saved mempool, each transaction checked again; a bad file is
-        // reported and ignored, never fatal.
+        // reported and ignored, never fatal. A chain that can't be read
+        // while replaying it is fatal: the node doesn't start (so the file,
+        // whose transactions weren't judged, is never overwritten by the
+        // partial pool).
+        let mut replay_failed = None;
         let mempool_loaded = shared.config.data_dir.as_ref().and_then(|dir| {
             let path = dir.join(MEMPOOL_FILE);
             if !path.exists() {
@@ -2744,7 +2807,11 @@ impl Node {
             }
             let mut st = shared.lock();
             let State { chain, mempool, .. } = &mut *st;
-            let r = mempool.load(&path, chain).map_err(|e| e.to_string());
+            let r = mempool.load(&path, chain);
+            if let Err(crate::mempool::LoadError::Storage(e)) = &r {
+                replay_failed = Some(e.clone());
+            }
+            let r = r.map_err(|e| e.to_string());
             drop(st);
             match &r {
                 Ok(rep) => log!(
@@ -2757,6 +2824,12 @@ impl Node {
             }
             Some(r)
         });
+        if let Some(e) = replay_failed {
+            return Err(io::Error::other(format!(
+                "the chain couldn't be read while reloading the saved mempool ({e}); \
+                 {MEMPOOL_FILE} is left as it was"
+            )));
+        }
         let mut threads = vec![];
         if let Some(listener) = listener {
             let sh = shared.clone();

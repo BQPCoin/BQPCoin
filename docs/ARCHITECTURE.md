@@ -1816,16 +1816,31 @@ stays in the store:
   before its checks run (`prefetch`), into a table of their own that is
   emptied, and its memory returned, once the block or transaction is
   checked, passed or refused: checking transactions never grows the cache.
-  A store that fails to read is a storage failure (the chain stops, as on
-  a failed write), never a missing input: that would mark a valid block
-  invalid, for good.
+  A store that fails to read is a storage error, never a missing input:
+  that would mark a valid block invalid, for good. While connecting a
+  block it stops the chain, as a failed write does; while checking a loose
+  transaction it is only reported (nothing in memory moved ahead of the
+  store), and the chain goes on. The table of uncommitted changes also
+  gives its memory back after a large commit (a wide block, a reorg's
+  several).
 * **No answer from a failed read.** Every read of the set returns the
   store's error rather than a partial answer: a wallet's balance and coins
   (`Chain::utxos_for`), discovery (`Chain::discovery_view`; a restore that
   can't read installs nothing), and the pool's reconciliation at a new tip
   (`Mempool::sync_with_chain` judges every transaction before removing
-  any, so a failed read removes nothing; the node tries again at the next
-  tip).
+  any, so a failed read removes nothing).
+* **No block from an unreconciled pool.** A pool whose reconciliation
+  failed may still hold transactions the chain has confirmed or spent, so
+  the node marks it unreconciled (`State::unreconciled`) and tries again
+  before every block template and at every tip; until it succeeds, a
+  miner's template holds the coinbase alone (`node::block_template`), never
+  a block the chain would refuse. Transactions a reorganisation took off
+  the chain are kept until the pool reconciles, and so is one whose inputs
+  can't be read when it goes back in; deferred transactions are kept too.
+* **No start from a replay that couldn't read.** The saved pool is
+  replayed through admission at start; a storage error during that replay
+  isn't a verdict on a transaction (`LoadError::Storage`): the node doesn't
+  start, so the file is never overwritten by the partial pool.
 * **A failed commit stops every read.** When a commit fails, memory may be
   ahead of the store (block 4's tip and count, block 3's set). From then
   on, until a restart, every read of the set fails, so nothing can pair
@@ -1873,11 +1888,22 @@ switched off (`BQPCOIN_SCALE_NO_COUNT`).
 | `utxo_digest` (streaming) | 39–55 ms | 0.41 s | 5.4–5.7 s |
 | One new block on top | 4.5–5.7 ms | 6.2–6.9 ms | 7.7 ms |
 
-At a small budget (`--utxo-cache 1`, 5,242 outputs), a block of 100,000
-outputs leaves the cache with 3,930 entries in about 6,900 table slots,
-about 1 MiB; with the budget then set to 0, none and no slots. (The heap
-grew 86–211 MiB over that block: the database's page cache, which redb
-bounds at 1 GiB.)
+The database is measured as built, before anything else is added. Last,
+on the chain reopened at a small budget (`--utxo-cache 1`, 5,242
+outputs), a block of 100,000 outputs against a control block of one, by
+the live heap's change (signed):
+
+| | 1-output block | 100,000-output block |
+|---|---:|---:|
+| Store open (100k / 1M UTXOs before it) | +0.06 / +16 MiB | +58 / +166 MiB |
+| Then a budget of 0 | 0 | −1.2 MiB |
+| After closing the store, against before the block | −0.06 / −0.12 MiB | −6.9 / −7.0 MiB |
+| UTXO table slots (budget 1 MiB / 0) | 6 / 6 | 7,168 / 0 |
+
+What the open store holds is the database's page cache (redb bounds it at
+1 GiB); with it closed, the chain keeps nothing of the wide block: its
+cache, validation reads and uncommitted changes are back at or below
+where they were.
 
 Before (format 4, at a million UTXOs): 514 MiB of database, 565 MiB held
 right after a 0.85–0.88 s restart, 340 MiB left once the store closed

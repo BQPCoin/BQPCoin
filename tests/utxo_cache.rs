@@ -469,3 +469,121 @@ fn the_caches_memory_follows_its_budget() {
     c.set_cache_caps(caps(0));
     assert!(c.utxo_cache_capacity() <= 64);
 }
+
+/// Mine a template.
+fn mined(chain: &Chain, mut b: Block) -> Block {
+    bqpcoin::miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+    b
+}
+
+fn next_time(chain: &Chain) -> u64 {
+    T0 + 600 * (chain.height() as u64 + 1)
+}
+
+/// Payments A and B are pooled; a block confirms A, and reads fail while
+/// the pool is reconciled with it. The pool keeps both (a failed read
+/// removes nothing) and stays unreconciled, so the miner's template holds
+/// the coinbase alone, never A again. Once reads work, the next template
+/// reconciles first: A is gone, B is in, and the block is valid.
+#[test]
+fn no_template_from_an_unreconciled_pool() {
+    use bqpcoin::net::node::{State, block_template};
+    let db = TempDb::new("unreconciled");
+    let (mut c, fail, _) = failing_chain(&db);
+    let (alice, carol) = (wallet(1), wallet(3));
+    let (a, cl) = (alice.primary_address(), carol.primary_address());
+    let to = wallet(2).primary_address();
+    for r in [a, cl, a, cl, a] {
+        extend(&mut c, vec![], r, 0);
+    }
+    let pay_a = alice.pay(&c, to, 20 * COIN, 1_000).unwrap();
+    let pay_b = carol.pay(&c, to, 10 * COIN, 1_000).unwrap();
+    let mut st = State::new(c, Mempool::new());
+    let id_a = st.mempool.add(pay_a.clone(), &mut st.chain).unwrap();
+    let id_b = st.mempool.add(pay_b, &mut st.chain).unwrap();
+    let blk = block_on(&st.chain, st.chain.tip(), vec![pay_a], a, 0);
+    assert!(matches!(
+        st.chain.submit_block(blk, None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    fail.store(true, Ordering::SeqCst);
+    st.on_new_tip();
+    assert!(st.unreconciled);
+    assert!(st.mempool.contains(&id_a) && st.mempool.contains(&id_b));
+    let time = next_time(&st.chain);
+    let (tpl, _) = block_template(&mut st, a, time);
+    assert_eq!(tpl.txs.len(), 1, "a template from an unreconciled pool");
+    fail.store(false, Ordering::SeqCst);
+    let (tpl, _) = block_template(&mut st, a, time);
+    assert!(!st.unreconciled);
+    assert!(!st.mempool.contains(&id_a) && st.mempool.contains(&id_b));
+    let ids: Vec<Hash512> = tpl.txs.iter().map(|t| t.txid()).collect();
+    assert_eq!(ids[1..], [id_b], "B in, A out");
+    let blk = mined(&st.chain, tpl);
+    assert!(matches!(
+        st.chain.submit_block(blk, None),
+        Ok(Accepted::NewTip { .. })
+    ));
+}
+
+/// A reorg takes payment P off the chain, and reads fail while the pool is
+/// reconciled: P is kept, not lost, and goes back in the pool once the
+/// pool reconciles (here, on the next template).
+#[test]
+fn a_reorgs_transactions_wait_for_reconciliation() {
+    use bqpcoin::net::node::{State, block_template};
+    let db = TempDb::new("reorg-unreconciled");
+    let (mut c, fail, _) = failing_chain(&db);
+    let alice = wallet(1);
+    let a = alice.primary_address();
+    let b = wallet(2).primary_address();
+    for _ in 0..4 {
+        extend(&mut c, vec![], a, 0);
+    }
+    let fork = c.tip();
+    let pay = alice.pay(&c, b, 20 * COIN, 1_000).unwrap();
+    let id = pay.txid();
+    extend(&mut c, vec![pay], a, 0);
+    let mut st = State::new(c, Mempool::new());
+    // A rival branch from the fork, one longer, without the payment.
+    let mut prev = fork;
+    for tag in 0..2 {
+        let blk = block_on(&st.chain, prev, vec![], b, 5 + tag);
+        prev = blk.hash();
+        let _ = st.chain.submit_block(blk, None).unwrap();
+    }
+    assert_eq!(st.chain.tip(), prev, "the rival overtook");
+    fail.store(true, Ordering::SeqCst);
+    st.on_new_tip();
+    assert!(st.unreconciled && !st.mempool.contains(&id));
+    fail.store(false, Ordering::SeqCst);
+    let time = next_time(&st.chain);
+    let (tpl, _) = block_template(&mut st, a, time);
+    assert!(st.mempool.contains(&id), "the reorg's payment was lost");
+    assert!(tpl.txs.iter().any(|t| t.txid() == id));
+}
+
+/// A read that fails while a loose transaction is checked is reported as a
+/// storage error, and the chain goes on: only a failure while connecting a
+/// block (or committing) stops it.
+#[test]
+fn a_failed_read_checking_a_transaction_doesnt_stop_the_chain() {
+    let db = TempDb::new("failing-check");
+    let (mut c, fail, _) = failing_chain(&db);
+    let alice = wallet(1);
+    let a = alice.primary_address();
+    for _ in 0..4 {
+        extend(&mut c, vec![], a, 0);
+    }
+    let pay = alice
+        .pay(&c, wallet(2).primary_address(), COIN, 1_000)
+        .unwrap();
+    fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        c.check_transaction(&pay),
+        Err(ChainError::Storage(_))
+    ));
+    fail.store(false, Ordering::SeqCst);
+    assert!(c.check_transaction(&pay).is_ok(), "the chain stopped");
+    extend(&mut c, vec![pay], a, 0);
+}

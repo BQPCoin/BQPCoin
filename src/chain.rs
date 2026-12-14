@@ -511,8 +511,15 @@ impl Chain {
 
     /// Read these outputs ahead of validation (into `validation_reads`), so
     /// a store failure is reported as one, never as a missing input (which
-    /// would make a valid block invalid).
-    fn prefetch(&mut self, ops: impl IntoIterator<Item = OutPoint>) -> Result<(), ChainError> {
+    /// would make a valid block invalid). While connecting a block a failed
+    /// read stops the chain (`stop`), as a failed write does; while checking
+    /// a loose transaction it is only reported, since nothing in memory has
+    /// moved ahead of the store.
+    fn prefetch(
+        &mut self,
+        ops: impl IntoIterator<Item = OutPoint>,
+        stop: bool,
+    ) -> Result<(), ChainError> {
         if let Err(e) = self.check_not_failed() {
             return Err(ChainError::Storage(e.0));
         }
@@ -530,7 +537,8 @@ impl Chain {
                     self.validation_reads.insert(op, u);
                 }
                 Ok(None) => {}
-                Err(e) => return Err(self.storage_failed(e)),
+                Err(e) if stop => return Err(self.storage_failed(e)),
+                Err(e) => return Err(ChainError::Storage(e.0)),
             }
         }
         Ok(())
@@ -595,10 +603,13 @@ impl Chain {
         }
     }
 
-    /// The slots the UTXO cache and the validation reads hold allocated (at
-    /// least their entries): what bounds their memory, for tests.
+    /// The slots the chain's in-memory UTXO tables hold allocated (at least
+    /// their entries): the cache, the validation reads and the uncommitted
+    /// changes. What bounds their memory, for tests.
     pub fn utxo_cache_capacity(&self) -> usize {
-        self.utxo_cache.capacity() + self.validation_reads.capacity()
+        self.utxo_cache.capacity()
+            + self.validation_reads.capacity()
+            + self.pending_utxos.capacity()
     }
 
     fn nullify(&mut self, nullifier: Hash512) {
@@ -673,6 +684,11 @@ impl Chain {
             .drain()
             .map(|(op, (a, v))| (op, a, v))
             .collect();
+        // Draining keeps the table's memory: give it back after a large
+        // batch (a wide block, a reorg's several).
+        if self.pending_utxos.capacity() > 1024 {
+            self.pending_utxos = HashMap::new();
+        }
         // Outputs this commit creates join the cache once stored, at most
         // its budget of them (a wide block's are mostly left out).
         let created: Vec<(OutPoint, UtxoEntry)> = batch
@@ -1621,7 +1637,7 @@ impl Chain {
             self.median_time_past(&block.header.prev)
         };
         for tx in &block.txs[1..] {
-            self.prefetch(tx.inputs.iter().map(|i| i.prev))?;
+            self.prefetch(tx.inputs.iter().map(|i| i.prev), true)?;
             let checks = check_tx_inputs(
                 Checks::Full,
                 tx,
@@ -1687,7 +1703,7 @@ impl Chain {
         if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(ChainError::DuplicateInput);
         }
-        if let Err(e) = self.prefetch(tx.inputs.iter().map(|i| i.prev)) {
+        if let Err(e) = self.prefetch(tx.inputs.iter().map(|i| i.prev), false) {
             self.clear_validation_reads();
             return Err(e);
         }

@@ -142,6 +142,8 @@ fn measurements_at_scale() {
             }
             chain.close();
         });
+        // The database as built: n UTXOs, nothing added yet.
+        let disk: u64 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         // What the open chain holds (block index, cache, the database's own
         // cache), measured as soon as it is open, before anything else.
         let (chain, restart, restart_peak, held) =
@@ -177,27 +179,10 @@ fn measurements_at_scale() {
         let (funded, fund, fund_peak) = measure(|| chain.funded_addresses().len());
         let b = wide_block(&chain, 1, u64::MAX / 2);
         let (_, block, block_peak) = measure(|| add(&mut chain, b));
-        // A small budget (--utxo-cache 1: 5,242 outputs), then a block of
-        // 100,000 outputs: what the cache keeps (its entries and the
-        // table's slots), then with the budget set to 0.
-        chain.set_cache_caps(CacheCaps {
-            utxos: (1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES,
-            ..CacheCaps::DEFAULT
-        });
-        let b = wide_block(&chain, 100_000, u64::MAX / 4);
-        let (_, wide, wide_peak, wide_kept) = measure_kept(|| add(&mut chain, b));
-        let small = (chain.utxo_cache_len(), chain.utxo_cache_capacity());
-        let (_, _, _, zero_kept) = measure_kept(|| {
-            chain.set_cache_caps(CacheCaps {
-                utxos: 0,
-                ..CacheCaps::DEFAULT
-            })
-        });
-        let zero = (chain.utxo_cache_len(), chain.utxo_cache_capacity());
         let before_close = LIVE.load(Ordering::Relaxed);
         chain.close();
         let after_close = LIVE.load(Ordering::Relaxed);
-        let disk: u64 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        drop(chain);
         if std::env::var_os("BQPCOIN_SCALE_COMPACT").is_some() {
             let mut db = redb::Database::open(&path).unwrap();
             db.compact(redb::CompactionMode::Balanced).unwrap();
@@ -246,19 +231,6 @@ fn measurements_at_scale() {
             mib(block_peak)
         );
         println!(
-            "  a 100,000-output block at a 1 MiB budget {wide:>8.2?}  peak +{:.1} MiB, kept +{:.2} MiB; cache {} entries / {} slots",
-            mib(wide_peak),
-            mib(wide_kept),
-            small.0,
-            small.1
-        );
-        println!(
-            "  then a budget of 0: kept {:+.2} MiB; cache {} entries / {} slots",
-            zero_kept as isize as f64 / 1048576.0,
-            zero.0,
-            zero.1
-        );
-        println!(
             "  held by the open chain      {:>7.1} MiB (right after Chain::open)",
             mib(held)
         );
@@ -267,6 +239,48 @@ fn measurements_at_scale() {
             mib(before_close),
             mib(after_close)
         );
+        // Memory after a block, at a small budget (--utxo-cache 1: 5,242
+        // outputs), measured last (the database measured above is as
+        // built): a control block of one output, then one of 100,000. For
+        // each, the live heap's change (signed) with the store open, after
+        // setting the budget to 0, and after closing the store (the
+        // database's page cache gone, what the chain itself kept).
+        for (label, n_out, first) in [
+            ("1-output", 1, u64::MAX / 8),
+            ("100,000-output", 100_000, u64::MAX / 4),
+        ] {
+            let live = || LIVE.load(Ordering::Relaxed) as i64;
+            let mut chain = Chain::open(params.clone(), &path).unwrap();
+            chain.set_cache_caps(CacheCaps {
+                utxos: (1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES,
+                ..CacheCaps::DEFAULT
+            });
+            let b = wide_block(&chain, n_out, first);
+            let l0 = live();
+            let t = std::time::Instant::now();
+            add(&mut chain, b);
+            let took = t.elapsed();
+            let l1 = live();
+            let slots = chain.utxo_cache_capacity();
+            chain.set_cache_caps(CacheCaps {
+                utxos: 0,
+                ..CacheCaps::DEFAULT
+            });
+            let l2 = live();
+            let zero_slots = chain.utxo_cache_capacity();
+            chain.close();
+            let l3 = live();
+            drop(chain);
+            let m = |d: i64| d as f64 / 1048576.0;
+            println!(
+                "  {label} block at a 1 MiB budget {took:>8.2?}: heap {:+.2} MiB (store open), {:+.2} at budget 0, {:+.2} after closing the store; {} / {} UTXO slots",
+                m(l1 - l0),
+                m(l2 - l1),
+                m(l3 - l0),
+                slots,
+                zero_slots
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
