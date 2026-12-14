@@ -70,15 +70,37 @@
 //!
 //! # Side channels
 //!
-//! The prover-side arithmetic here ([`mul`], [`public_key`], and the
-//! witness generation behind the claim) is **not constant-time**. It uses
-//! variable-time big integers, branches on scalar bits, and indexes tables
-//! by secret windows. It leaks timing and cache information about the
-//! private key. Hardening it is a prerequisite before real wallet keys go
-//! anywhere near it.
+//! Everything that touches a private key ([`scalar`], [`public_point`],
+//! [`public_key`], and the witness generation behind every claim) runs on
+//! fixed-width integers from `crypto-bigint`, written to be constant-time:
+//! * the range check `0 < k < n` and every comparison are `Choice`s, and
+//!   only the final validity is branched on;
+//! * each row's table point is chosen by scanning all 16 candidates with a
+//!   masked select, never by indexing with a secret window, and the one-hot
+//!   columns are written for all 16 candidates;
+//! * field arithmetic is Montgomery arithmetic with a fixed modulus, and
+//!   inversion is crypto-bigint's constant-time safegcd;
+//! * the mulmod witnesses (quotients and carries) use constant-time
+//!   multiplication and division over fixed widths, with the consistency
+//!   checks accumulated as `Choice`s;
+//! * an exceptional addition (one of the three keys the prover can't
+//!   prove, see Completeness) is detected as a `Choice` over all rows and
+//!   reported once at the end, so whether a key is exceptional is all that
+//!   control flow reveals.
+//!
+//! The variable-time big integers that remain ([`mul`], the tables,
+//! [`parse_public_key`]) only ever see public values. Two things are not
+//! covered: the test-only `force_doublings` path branches on secret
+//! equalities, and the STARK prover that consumes the trace (Plonky3's
+//! Goldilocks arithmetic) has rare value-dependent branches of its own
+//! (ARCHITECTURE.md §6). Constant-time source is not proof of
+//! constant-time machine code: `tests/secp256k1_ct.rs` is a statistical
+//! check, not a guarantee.
 
 use std::sync::OnceLock;
 
+use crypto_bigint::modular::ConstMontyForm;
+use crypto_bigint::{Choice, CtEq, CtGt, CtLt, CtSelect, NonZero, U256, const_monty_params};
 use num_bigint::{BigInt, BigUint};
 use p3_air::AirBuilder;
 use p3_field::{Dup, PrimeCharacteristicRing};
@@ -190,8 +212,9 @@ fn add(a: Option<&Affine>, b: Option<&Affine>) -> Option<Affine> {
     }
 }
 
-/// `k·P` by double-and-add (`None` is the point at infinity). Not
-/// constant-time: it branches on the bits of `k`.
+/// `k·P` by double-and-add (`None` is the point at infinity). Variable
+/// time: it branches on the bits of `k`, so it is for public scalars only
+/// (the tables, tests). Private keys go through [`public_point`].
 pub fn mul(k: &BigUint, pt: &Affine) -> Option<Affine> {
     let mut acc: Option<Affine> = None;
     for i in (0..k.bits()).rev() {
@@ -258,16 +281,134 @@ pub fn parse_public_key(bytes: &[u8]) -> Option<Affine> {
     }
 }
 
-/// The scalar as an integer, if it is a valid private key (1 ≤ k < n).
-pub fn scalar(k: &[u8; 32]) -> Option<BigUint> {
-    let k = BigUint::from_bytes_be(k);
-    (k != BigUint::ZERO && &k < group_order()).then_some(k)
+// ---------------------------------------------------------------------------
+// Constant-time arithmetic (everything a private key touches)
+// ---------------------------------------------------------------------------
+
+const_monty_params!(
+    FieldModulus,
+    U256,
+    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+    "secp256k1's base field modulus p"
+);
+/// An element of the base field, in Montgomery form.
+type Fe = ConstMontyForm<FieldModulus, { U256::LIMBS }>;
+
+const P: U256 =
+    U256::from_be_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f");
+const N: U256 =
+    U256::from_be_hex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+
+/// A private key, 0 < k < n, in a fixed-width integer.
+#[derive(Clone)]
+pub struct Scalar(U256);
+
+impl Scalar {
+    pub(crate) fn as_uint(&self) -> &U256 {
+        &self.0
+    }
 }
 
-/// The compressed public key of a private key. Not constant-time (see the
-/// module docs).
+impl std::fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scalar(..)")
+    }
+}
+
+/// The scalar, if it is a valid private key (1 ≤ k < n). Constant-time
+/// but for the answer.
+pub fn scalar(k: &[u8; 32]) -> Option<Scalar> {
+    let v = U256::from_be_slice(k);
+    let ok = v.is_zero().not().and(v.ct_lt(&N));
+    ok.to_bool().then_some(Scalar(v))
+}
+
+/// A point computed from a private key: never the point at infinity, with
+/// canonical coordinates. Its encodings are computed in constant time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KeyPoint {
+    x: U256,
+    y: U256,
+}
+
+impl std::fmt::Debug for KeyPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyPoint(..)")
+    }
+}
+
+impl KeyPoint {
+    /// The 33-byte compressed encoding.
+    pub fn compressed(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
+        out[0] = 0x02 | self.y.bit(0).to_u8();
+        out[1..].copy_from_slice(&be_bytes(&self.x));
+        out
+    }
+
+    /// The 65-byte uncompressed encoding, `0x04 ‖ x ‖ y`.
+    pub fn uncompressed(&self) -> [u8; 65] {
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&be_bytes(&self.x));
+        out[33..].copy_from_slice(&be_bytes(&self.y));
+        out
+    }
+
+    /// As a variable-time [`Affine`]: for public points only (tests).
+    pub fn to_affine(&self) -> Affine {
+        Affine {
+            x: BigUint::from_bytes_be(&be_bytes(&self.x)),
+            y: BigUint::from_bytes_be(&be_bytes(&self.y)),
+        }
+    }
+}
+
+fn be_bytes(v: &U256) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(v.to_be_bytes().as_ref());
+    out
+}
+
+fn to_u256(v: &BigUint) -> U256 {
+    let b = v.to_bytes_be();
+    let mut out = [0u8; 32];
+    out[32 - b.len()..].copy_from_slice(&b);
+    U256::from_be_slice(&out)
+}
+
+/// `k·G` for a private key (`None` if `k` isn't one), in constant time.
+///
+/// The gadget's additions can't handle the three exceptional keys (see
+/// Completeness). Those are public values, derived from the public offset,
+/// so for them alone the result comes from the variable-time reference:
+/// all that reveals is that `k` is one of three keys anyone can compute.
+pub fn public_point(k: &[u8; 32]) -> Option<KeyPoint> {
+    let ks = scalar(k)?;
+    match walk(ks.as_uint(), false, |_| {}) {
+        Ok(q) => Some(q),
+        Err(_) => mul(&BigUint::from_bytes_be(k), generator()).map(|q| KeyPoint {
+            x: to_u256(&q.x),
+            y: to_u256(&q.y),
+        }),
+    }
+}
+
+/// The compressed public key of a private key, in constant time (see
+/// [`public_point`]).
 pub fn public_key(k: &[u8; 32]) -> Option<[u8; 33]> {
-    mul(&scalar(k)?, generator()).map(|q| compress(&q))
+    public_point(k).map(|q| q.compressed())
+}
+
+/// The variable-time reference, for tests: `k·G` by double-and-add, as the
+/// compressed encoding. **Never use with a secret.**
+#[doc(hidden)]
+pub fn public_key_vartime(k: &[u8; 32]) -> Option<[u8; 33]> {
+    let k = BigUint::from_bytes_be(k);
+    if k == BigUint::ZERO || &k >= group_order() {
+        return None;
+    }
+    mul(&k, generator()).map(|q| compress(&q))
 }
 
 // ---------------------------------------------------------------------------
@@ -369,13 +510,6 @@ fn limbs(v: &BigUint, n: usize) -> Vec<i128> {
     out
 }
 
-fn value_of(limbs: &[i128]) -> BigInt {
-    limbs
-        .iter()
-        .rev()
-        .fold(BigInt::ZERO, |acc, &l| (acc << LIMB_BITS) + l)
-}
-
 fn add_limbs(a: &[i128], b: &[i128], sub: &[i128]) -> Vec<i128> {
     let n = a.len().max(b.len()).max(sub.len());
     (0..n)
@@ -402,43 +536,6 @@ fn p_limbs() -> Vec<i128> {
 
 fn kp_limbs(k: u32) -> Vec<i128> {
     limbs(&(field_modulus() * k), Q_LIMBS)
-}
-
-/// The witness of `A·B ≡ C (mod p)` via `A·B + K·p − C = q·p`: the
-/// quotient's limbs and the carries, from the same limb vectors the
-/// constraints use.
-fn mulmod_witness(a: &[i128], b: &[i128], c: &[i128], k: u32) -> (Vec<i128>, Vec<i128>) {
-    let kp = kp_limbs(k);
-    let p = BigInt::from(field_modulus().clone());
-    let e = value_of(a) * value_of(b) + value_of(&kp) - value_of(c);
-    assert!(e >= BigInt::ZERO, "mulmod: negative identity");
-    let (q, r) = (&e / &p, &e % &p);
-    assert_eq!(r, BigInt::ZERO, "mulmod: not a congruence");
-    let q = limbs(&q.to_biguint().unwrap(), Q_LIMBS);
-    let mut coeffs = vec![0i128; COEFFS];
-    for (i, v) in conv(a, b).iter().enumerate() {
-        coeffs[i] += v;
-    }
-    for (i, v) in kp.iter().enumerate() {
-        coeffs[i] += v;
-    }
-    for (i, v) in c.iter().enumerate() {
-        coeffs[i] -= v;
-    }
-    for (i, v) in conv(&q, &p_limbs()).iter().enumerate() {
-        coeffs[i] -= v;
-    }
-    let mut carries = Vec::with_capacity(CARRIES);
-    let mut carry = 0i128;
-    for &e in coeffs.iter().take(CARRIES) {
-        let total = e + carry;
-        assert_eq!(total % (1 << LIMB_BITS), 0, "mulmod: carry chain");
-        carry = total >> LIMB_BITS;
-        assert!(carry.abs() < CARRY_OFFSET, "mulmod: carry out of range");
-        carries.push(carry);
-    }
-    assert_eq!(coeffs[COEFFS - 1] + carry, 0, "mulmod: top coefficient");
-    (q, carries)
 }
 
 // ---------------------------------------------------------------------------
@@ -495,11 +592,14 @@ fn bool_columns() -> impl Iterator<Item = usize> {
 // Witness
 // ---------------------------------------------------------------------------
 
-fn put_digits(row: &mut [Val], at: usize, v: &BigUint, n: usize) {
-    debug_assert!(v.bits() as usize <= n * DIGIT_BITS);
+/// The digits of a fixed-width value, low first, read from its bytes at
+/// public offsets: constant-time.
+fn put_digits(row: &mut [Val], at: usize, v: &U256, n: usize) {
+    const _: () = assert!(DIGIT_BITS == 4, "digits are nibbles");
+    let b = be_bytes(v);
     for i in 0..n {
-        let d = (v >> (DIGIT_BITS * i)) & BigUint::from(DIGIT_MASK);
-        row[at + i] = Val::from_u32(d.to_u32_digits().first().copied().unwrap_or(0));
+        let byte = b[31 - i / 2];
+        row[at + i] = Val::from_u8((byte >> (4 * (i % 2))) & 0x0f);
     }
 }
 
@@ -522,10 +622,208 @@ pub enum ScalarError {
     Exceptional,
 }
 
+/// A point with canonical coordinates, as fixed-width integers.
+type Xy = (U256, U256);
+
+/// The tables of [`tables`], as fixed-width integers.
+struct CtTables {
+    start: Xy,
+    rows: Vec<[Xy; 16]>,
+}
+
+fn ct_tables() -> &'static CtTables {
+    static T: OnceLock<CtTables> = OnceLock::new();
+    T.get_or_init(|| {
+        let tb = tables();
+        let xy = |a: &Affine| (to_u256(&a.x), to_u256(&a.y));
+        CtTables {
+            start: xy(&tb.start),
+            rows: tb.rows.iter().map(|r| r.each_ref().map(xy)).collect(),
+        }
+    })
+}
+
+/// The 16-bit limbs of a value below 2^256.
+fn limbs_ct(v: &U256) -> Vec<i128> {
+    let b = be_bytes(v);
+    (0..LIMBS)
+        .map(|j| (b[31 - 2 * j] as i128) | ((b[30 - 2 * j] as i128) << 8))
+        .collect()
+}
+
+/// Window `i` (4 bits) of `k`, read at a public offset.
+fn window_ct(k: &U256, i: usize) -> u8 {
+    (be_bytes(k)[31 - i / 2] >> (4 * (i % 2))) & 0x0f
+}
+
+/// The candidate whose index is `w`, by a masked scan of all 16, with the
+/// one-hot of `w`: no memory access depends on `w`.
+fn select_ct(entries: &[Xy; 16], w: u8) -> (Xy, [u8; 16]) {
+    let (mut x, mut y, mut onehot) = (U256::ZERO, U256::ZERO, [0u8; 16]);
+    for (j, (ex, ey)) in entries.iter().enumerate() {
+        let c = Choice::from_u8_eq(w, j as u8);
+        x = x.ct_select(ex, c);
+        y = y.ct_select(ey, c);
+        onehot[j] = c.to_u8();
+    }
+    ((x, y), onehot)
+}
+
+/// One addition row: the accumulator in, the table point added, the result,
+/// the slope and the inverse of the x-difference (all canonical).
+struct Step {
+    t: usize,
+    acc: Xy,
+    pt: Xy,
+    next: Xy,
+    lam: U256,
+    inv: U256,
+    onehot: [u8; 16],
+    /// Tests only (`force_doublings`): an addition of equal points, filled
+    /// in as a doubling with no inverse.
+    doubled: bool,
+}
+
+/// Run the gadget's 65 additions for the 256-bit integer `k` in constant
+/// time, handing each row to `row`; the result is `k·G`. An exceptional
+/// addition is only reported after the last row.
+fn walk(
+    k: &U256,
+    force_doublings: bool,
+    mut row: impl FnMut(&Step),
+) -> Result<KeyPoint, ScalarError> {
+    let tb = ct_tables();
+    let mut acc = tb.start;
+    let mut exceptional = Choice::FALSE;
+    for t in (0..ADD_ROWS).rev() {
+        // Row 0 adds −S, the same point in all 16 entries: window 0.
+        let w = if t == 0 { 0 } else { window_ct(k, t - 1) };
+        let (pt, onehot) = select_ct(&tb.rows[t], w);
+        let (x1, y1) = (Fe::new(&acc.0), Fe::new(&acc.1));
+        let (x2, y2) = (Fe::new(&pt.0), Fe::new(&pt.1));
+        let dx = x2.sub(&x1);
+        let x_eq = dx.retrieve().is_zero();
+        let maybe_inv = dx.invert();
+        let mut inv = U256::ZERO.ct_select(
+            &maybe_inv.to_inner_unchecked().retrieve(),
+            maybe_inv.is_some(),
+        );
+        let mut lam = y2.sub(&y1).mul(&Fe::new(&inv));
+        // Tests only: a secret-dependent branch, never taken in proving.
+        let doubled = force_doublings && x_eq.and(y2.retrieve().ct_eq(&y1.retrieve())).to_bool();
+        if doubled {
+            let three_x2 = x1.square().mul(&Fe::new(&U256::from_u64(3)));
+            let two_y = y1.double();
+            lam = three_x2.mul(&two_y.invert().to_inner_unchecked());
+            inv = U256::ZERO;
+        } else {
+            exceptional = exceptional.or(x_eq);
+        }
+        let x3 = lam.square().sub(&x1).sub(&x2);
+        let y3 = lam.mul(&x1.sub(&x3)).sub(&y1);
+        let next = (x3.retrieve(), y3.retrieve());
+        row(&Step {
+            t,
+            acc,
+            pt,
+            next,
+            lam: lam.retrieve(),
+            inv,
+            onehot,
+            doubled,
+        });
+        acc = next;
+    }
+    if exceptional.to_bool() {
+        return Err(ScalarError::Exceptional);
+    }
+    Ok(KeyPoint { x: acc.0, y: acc.1 })
+}
+
+type U320 = crypto_bigint::U320;
+type U640 = crypto_bigint::U640;
+
+/// The value of a vector of signed 16-bit limbs (at most 20), and whether
+/// it is a non-negative value below 2^320: constant-time.
+fn value_ct(limbs: &[i128]) -> (U320, Choice) {
+    debug_assert!(limbs.len() <= 20);
+    let mut bytes = [0u8; 40];
+    let mut carry = 0i128;
+    // All 20 limbs of the result: a sum of 16-limb values carries past its
+    // last limb.
+    for j in 0..20 {
+        let t = limbs.get(j).copied().unwrap_or(0) + carry;
+        bytes[2 * j] = t as u8;
+        bytes[2 * j + 1] = (t >> 8) as u8;
+        carry = t >> LIMB_BITS;
+    }
+    (
+        U320::from_le_slice(&bytes),
+        Choice::from_u128_eq(carry as u128, 0),
+    )
+}
+
+/// The witness of `A·B ≡ C (mod p)` via `A·B + K·p − C = q·p`: the
+/// quotient's limbs and the carries, from the same limb vectors the
+/// constraints use, in constant time. The `Choice` says whether every
+/// check held; it is false only for an exceptional addition.
+fn mulmod_witness(a: &[i128], b: &[i128], c: &[i128], k: u32) -> (Vec<i128>, Vec<i128>, Choice) {
+    let kp = kp_limbs(k);
+    let (av, a_ok) = value_ct(a);
+    let (bv, b_ok) = value_ct(b);
+    let (cv, c_ok) = value_ct(c);
+    let (kv, _) = value_ct(&kp);
+    let mut ok = a_ok.and(b_ok).and(c_ok);
+    let ab: U640 = av.concatenating_mul(&bv);
+    let sum = ab.wrapping_add(&kv.resize::<{ U640::LIMBS }>());
+    let c640 = cv.resize::<{ U640::LIMBS }>();
+    ok = ok.and(c640.ct_gt(&sum).not());
+    let e = sum.wrapping_sub(&c640);
+    let (q, r) = e.div_rem(&NonZero::<U256>::new_unwrap(P));
+    ok = ok.and(r.is_zero());
+    ok = ok.and(q.ct_lt(&U640::ONE.shl_vartime((Q_LIMBS * LIMB_BITS) as u32)));
+    let qb = q.to_le_bytes();
+    let q: Vec<i128> = (0..Q_LIMBS)
+        .map(|j| (qb.as_ref()[2 * j] as i128) | ((qb.as_ref()[2 * j + 1] as i128) << 8))
+        .collect();
+    let mut coeffs = vec![0i128; COEFFS];
+    for (i, v) in conv(a, b).iter().enumerate() {
+        coeffs[i] += v;
+    }
+    for (i, v) in kp.iter().enumerate() {
+        coeffs[i] += v;
+    }
+    for (i, v) in c.iter().enumerate() {
+        coeffs[i] -= v;
+    }
+    for (i, v) in conv(&q, &p_limbs()).iter().enumerate() {
+        coeffs[i] -= v;
+    }
+    let mut carries = Vec::with_capacity(CARRIES);
+    let mut carry = 0i128;
+    for &e in coeffs.iter().take(CARRIES) {
+        let total = e + carry;
+        ok = ok.and(Choice::from_u128_eq((total & 0xffff) as u128, 0));
+        carry = total >> LIMB_BITS;
+        // |carry| < CARRY_OFFSET.
+        ok = ok.and(Choice::from_u128_lt(
+            (carry + CARRY_OFFSET - 1) as u128,
+            (2 * CARRY_OFFSET - 1) as u128,
+        ));
+        carries.push(carry);
+    }
+    ok = ok.and(Choice::from_u128_eq(
+        (coeffs[COEFFS - 1] + carry) as u128,
+        0,
+    ));
+    (q, carries, ok)
+}
+
 /// Write the gadget's trace for the 256-bit integer `k` into columns
 /// `offset..offset + WIDTH` of a row-major matrix of `stride` columns.
 /// Returns k·G. `k` is *not* range-checked here (the AIR doesn't check it
 /// either): callers that need a private key check it with [`scalar`].
+/// Constant-time in `k` but for whether it is exceptional (module docs).
 ///
 /// With `force_doublings` (tests only), an addition whose two points are
 /// equal is filled in as a correct doubling (tangent slope) instead of
@@ -535,59 +833,31 @@ pub(crate) fn fill(
     values: &mut [Val],
     stride: usize,
     offset: usize,
-    k: &BigUint,
+    k: &U256,
     force_doublings: bool,
-) -> Result<Affine, ScalarError> {
-    assert!(k.bits() <= 256, "a 256-bit scalar");
-    let tb = tables();
-    let window = |i: usize| {
-        let w = (k >> (4 * i)) & BigUint::from(15u32);
-        w.to_u32_digits().first().copied().unwrap_or(0) as usize
-    };
-    let p = field_modulus();
-    let two_p = limbs(&(p * 2u32), Q_LIMBS);
+) -> Result<KeyPoint, ScalarError> {
+    let two_p = limbs(&(field_modulus() * 2u32), Q_LIMBS);
     let row_of = |t: usize| t * stride + offset..t * stride + offset + WIDTH;
     // Idle rows: a valid one-hot.
     for t in START_ROW..TRACE_HEIGHT {
         let r = row_of(t);
         values[r][OH] = Val::ONE;
     }
+    let tb = ct_tables();
     let r = row_of(START_ROW);
-    put_digits(&mut values[r.clone()], X, &tb.start.x, VALUE_DIGITS);
-    put_digits(&mut values[r], Y, &tb.start.y, VALUE_DIGITS);
-    let mut acc = tb.start.clone();
-    for t in (0..ADD_ROWS).rev() {
-        let w = if t == 0 { 0 } else { window(t - 1) };
-        let pt = &tb.rows[t][w];
-        let (next, lam, doubled) = match add_distinct(&acc, pt) {
-            Some((next, lam)) => (next, lam, false),
-            None if force_doublings && &acc == pt => {
-                let p = field_modulus();
-                let lam = (BigUint::from(3u32) * &acc.x * &acc.x) % p
-                    * inverse(&((BigUint::from(2u32) * &acc.y) % p))
-                    % p;
-                (add(Some(&acc), Some(pt)).expect("finite"), lam, true)
-            }
-            None => return Err(ScalarError::Exceptional),
-        };
-        // x₂ − x₁ ≡ 0 on a doubling: there is no inverse, so leave it zero.
-        let inv = if doubled {
-            BigUint::ZERO
-        } else {
-            inverse(&modp(
-                BigInt::from(pt.x.clone()) - BigInt::from(acc.x.clone()),
-            ))
-        };
-        let (x1, y1) = (limbs(&acc.x, LIMBS), limbs(&acc.y, LIMBS));
-        let (x2, y2) = (limbs(&pt.x, LIMBS), limbs(&pt.y, LIMBS));
-        let (x3, y3) = (limbs(&next.x, LIMBS), limbs(&next.y, LIMBS));
-        let (lam_l, inv_l) = (limbs(&lam, LIMBS), limbs(&inv, LIMBS));
+    put_digits(&mut values[r.clone()], X, &tb.start.0, VALUE_DIGITS);
+    put_digits(&mut values[r], Y, &tb.start.1, VALUE_DIGITS);
+    let mut ok = Choice::TRUE;
+    let result = walk(k, force_doublings, |st| {
+        let (x1, y1) = (limbs_ct(&st.acc.0), limbs_ct(&st.acc.1));
+        let (x2, y2) = (limbs_ct(&st.pt.0), limbs_ct(&st.pt.1));
+        let (x3, y3) = (limbs_ct(&st.next.0), limbs_ct(&st.next.1));
+        let (lam_l, inv_l) = (limbs_ct(&st.lam), limbs_ct(&st.inv));
         let dx = add_limbs(&x2, &two_p, &x1);
-        let no_witness = (vec![0; Q_LIMBS], vec![0; CARRIES]);
         let mms = [
             mulmod_witness(&lam_l, &dx, &add_limbs(&y2, &two_p, &y1), 4),
-            if doubled {
-                no_witness
+            if st.doubled {
+                (vec![0; Q_LIMBS], vec![0; CARRIES], Choice::TRUE)
             } else {
                 mulmod_witness(&inv_l, &dx, &[1], 1)
             },
@@ -604,41 +874,44 @@ pub(crate) fn fill(
                 2,
             ),
         ];
-        let r = row_of(t);
-        let row = &mut values[r];
-        put_digits(row, X, &next.x, VALUE_DIGITS);
-        put_digits(row, Y, &next.y, VALUE_DIGITS);
-        put_digits(row, LAM, &lam, VALUE_DIGITS);
-        put_digits(row, INV, &inv, VALUE_DIGITS);
-        row[OH + w] = Val::ONE;
-        for (m, (q, carries)) in mms.iter().enumerate() {
+        let row = &mut values[row_of(st.t)];
+        put_digits(row, X, &st.next.0, VALUE_DIGITS);
+        put_digits(row, Y, &st.next.1, VALUE_DIGITS);
+        put_digits(row, LAM, &st.lam, VALUE_DIGITS);
+        put_digits(row, INV, &st.inv, VALUE_DIGITS);
+        for (j, &b) in st.onehot.iter().enumerate() {
+            row[OH + j] = Val::from_u8(b);
+        }
+        for (m, (q, carries, mm_ok)) in mms.iter().enumerate() {
+            ok = ok.and(*mm_ok);
             let base = MM + m * MM_WIDTH;
             put_limb_digits(row, base, q);
             for (i, &c) in carries.iter().enumerate() {
                 let at = base + Q_DIGITS + i * CARRY_DIGITS;
                 let v = (c + CARRY_OFFSET) as u64;
-                debug_assert!(v < 1 << CARRY_BITS);
                 for d in 0..CARRY_DIGITS {
                     row[at + d] = Val::from_u64((v >> (DIGIT_BITS * d)) & DIGIT_MASK);
                 }
             }
         }
-        acc = next;
-    }
+    });
+    let acc = result?;
+    // Not exceptional, so every witness check holds: anything else is a bug.
+    assert!(ok.to_bool(), "secp256k1 witness: a mulmod check failed");
     // Row 0's result: the parity of y there, and its canonical gaps on the
     // last row.
-    let low = acc.y.iter_u64_digits().next().unwrap_or(0) & DIGIT_MASK;
+    let low = (be_bytes(&acc.y)[31] as u64) & DIGIT_MASK;
     values[row_of(0)][PAR] = Val::from_u64(low & 1);
     let row = &mut values[row_of(TRACE_HEIGHT - 1)];
     row[last_row::PARH] = Val::from_u64(low >> 1);
-    let pm1 = p - 1u32;
+    let pm1 = P.wrapping_sub(&U256::ONE);
     for (v, gap, carry) in [
         (&acc.x, last_row::GX, last_row::GXC),
         (&acc.y, last_row::GY, last_row::GYC),
     ] {
-        let g = &pm1 - v;
+        let g = pm1.wrapping_sub(v);
         put_digits(row, gap, &g, VALUE_DIGITS);
-        let (vl, gl) = (limbs(v, LIMBS), limbs(&g, LIMBS));
+        let (vl, gl) = (limbs_ct(v), limbs_ct(&g));
         let mut c = 0i128;
         for j in 0..LIMBS - 1 {
             c = (vl[j] + gl[j] + c) >> LIMB_BITS;

@@ -263,7 +263,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/config.rs` | The claim proof configuration: Goldilocks⁵, Keccak-f commitments, SHAKE256 transcript, hiding FRI |
 | `src/stark/sha256.rs` | SHA-256 AIR gadget (one block) and the preimage-knowledge statement |
 | `src/stark/ripemd160.rs` | RIPEMD-160 AIR gadget (one block, both lines) |
-| `src/stark/secp256k1.rs` | secp256k1 fixed-base k·G gadget: non-native mod-p arithmetic (base-16 digit range checks, limb identities with carries), doubling-free additions, canonical compressed encoding |
+| `src/stark/secp256k1.rs` | secp256k1 fixed-base k·G gadget: non-native mod-p arithmetic (base-16 digit range checks, limb identities with carries), doubling-free additions, canonical compressed encoding; constant-time witness generation on `crypto-bigint` |
 | `src/stark/claim.rs` | The compressed-key P2PKH / P2WPKH claim: HASH160 composed with k·G |
 | `src/snapshot.rs` | BTC snapshot: outputs parsed from raw scripts, eligibility (a revealed public key, SEC1 or x-only, exposes its outputs in every format and both parities), entries keyed by BTC outpoint, the snapshot tree and its nullifiers |
 | `src/claims.rs` | Claim transactions: proof dispatch by claim variant, verification, and building a claim transaction |
@@ -308,6 +308,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/sigagg.rs` | Signature aggregation: the reference verifier against the `slh-dsa` crate on every parameter set, exact permutation counts, the chain AIR's constraints each isolated, the whole statement bound into the transcript, the profiles' security estimates, prove and verify; ignored benchmarks (proving, counts across signatures) |
 | `tests/snapshot.rs` | Snapshot: outputs parsed from raw scripts, per-format output hashes, one spent output exposing the key's untouched outputs, x-only keys and both parities, entries keyed by outpoint (duplicates rejected, twins kept, order-independent root) |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
+| `tests/secp256k1_ct.rs` | The prover's constant-time secp256k1 arithmetic against the variable-time reference and `k256` (edge cases, 200 random keys, the three exceptional keys, the range check), and a dudect-style timing test with a positive control (ignored by default) |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds (used at once by a new node, only after a delay by one that knows peers), anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
 
 ## Status
@@ -353,8 +354,10 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    uncompressed-key P2PKH, native P2WPKH, P2SH-P2WPKH), and the exposure
    rule (`snapshot::classify`). Consensus enforces them: claim
    transactions against a snapshot root, a claimed set with reorg undo,
-   and proofs bound to the snapshot, outputs and fee. Proof system v2
-   roughly halved the proofs (about 660-850 KB). Outputs
+   and proofs bound to the snapshot, outputs and fee. Since consensus
+   rules v9 the proofs reach 128 bits by the proven estimate
+   (`proven-128`, about 1.12-1.43 MB each), and the prover's secp256k1
+   arithmetic is constant-time. Outputs
    whose key *was* revealed have no claim path: that would need a
    seed-possession proof through a hardened BIP-32 step, which is
    deferred.

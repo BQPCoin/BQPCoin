@@ -240,7 +240,7 @@ fn proves_and_verifies_and_is_bound_to_its_statement() {
         "context"
     );
     assert!(
-        p2sh_p2wpkh::verify_with(&PROVEN_128, hash, CONTEXT, &proof).is_err(),
+        p2sh_p2wpkh::verify_with(&CONJECTURED_128, hash, CONTEXT, &proof).is_err(),
         "profile"
     );
     // The key-hash claim is a different statement, in both directions.

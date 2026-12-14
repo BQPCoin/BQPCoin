@@ -252,8 +252,13 @@ Everything else in the data directory stays and still works: the wallet
 checked again on load, transaction by transaction, so payments spending
 the old chain's outputs drop out.
 
-**Whether the old chain carries over depends on the change.** Version 8
-does not: blocks mined under the window rule don't have ASERT's targets,
+**Whether the old chain carries over depends on the change.** Version 9
+does: it changes only how BTC claim proofs are verified (the `proven-128`
+profile and a 1.5 MiB proof limit), and claims are disabled on mainnet and
+the testnet, so every block valid under version 8 is valid under version 9.
+The database is still refused (it records the version 8 rules), and the
+resync from version 9 peers rebuilds the same chain, balances included.
+Version 8 does not: blocks mined under the window rule don't have ASERT's targets,
 so the new rules start a new chain from the same genesis, and balances on
 the old chain don't exist on the new one (wallet keys do). Because the
 network name and genesis are unchanged, so is the signing domain: a

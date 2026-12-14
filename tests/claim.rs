@@ -313,7 +313,7 @@ fn claim_proof_is_bound_to_hash_context_profile_statement_and_height() {
     assert!(claim::verify(&wrong, CONTEXT, &proof).is_err(), "hash");
     assert!(claim::verify(hash, b"another", &proof).is_err(), "context");
     assert!(
-        claim::verify_with(&PROVEN_128, hash, CONTEXT, &proof).is_err(),
+        claim::verify_with(&CONJECTURED_128, hash, CONTEXT, &proof).is_err(),
         "profile"
     );
     // Knowing the public key (a HASH160 preimage) is a different statement.

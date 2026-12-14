@@ -197,7 +197,7 @@ one is dropped, and its allocation is reused. A hit in the older
 generation is promoted, so an entry in use (a transaction waiting in the
 mempool, then confirmed) survives rotations while the rest ages out.
 Default budgets: 65,536 signatures (several full blocks' inputs, mempool
-to block, and a reorg), 4,096 claim proofs (a full block holds a few
+to block, and a reorg), 4,096 claim proofs (a full block holds about a
 dozen), 32,768 PoW-checked headers (more than the pending headers plus the
 download window). Memory is bounded at all times, and the PoW set no
 longer drops everything at 100,000 entries. An evicted entry is only
@@ -2599,7 +2599,7 @@ system is versioned (see "Smaller proofs: proof system v2" below).
 | Merkle commitments | Keccak-f[1600] sponge, SHAKE256's rate and capacity, 384-bit digests | Non-algebraic. 192-bit collision resistance classically, 128 under BHT |
 | Fiat–Shamir | SHAKE256, tag `BQPCoin/stark/transcript`, 64-byte squeezes | The transcript starts from the proof-system version (`BQPCoin/stark/v2`), the FRI profile, the statement and its context (for a claim: snapshot output and destination), all length-prefixed. A proof made for one context or profile fails for any other |
 | Zero knowledge | Hiding FRI PCS (randomised trace and quotient, 5 random codewords) and salted Merkle leaves (256-bit salts) | Seeded from the OS for every proof. A non-hiding PCS is a compile error |
-| FRI | A named profile (below). Default `conjectured-128-r64`: rate 1/64, 22 queries, no grinding, folding arity up to 8 | Proof size is nearly `width × (8·queries + 80)` bytes, so fewer queries at a lower rate shrink every proof; the rate also allows degree-16 constraints |
+| FRI | A named profile (below). Default `proven-128` (since consensus rules v9): rate 1/64, 43 queries, no grinding, folding arity up to 8 | Proof size is nearly `width × (8·queries + 80)` bytes, so fewer queries at a lower rate shrink every proof; the rate also allows degree-16 constraints |
 
 **Security: what the figures are.** Every figure below is a **Plonky3
 estimator result** for the FRI-based IOP, computed by a test for each
@@ -2614,7 +2614,7 @@ soundness of *multi-round* Fiat–Shamir in the quantum random-oracle model
 ([Don–Fehr–Majenz, arXiv:2003.05207]) is not established here for this
 protocol, and remains open.
 
-| SHA-256 circuit, Plonky3 estimator | `conjectured-128-r64` (default) | `proven-128` (candidate) |
+| SHA-256 circuit, Plonky3 estimator | `conjectured-128-r64` (default until v9) | `proven-128` (default since v9) |
 |---|---|---|
 | FRI | rate 1/64, 22 queries, no grinding | rate 1/64, 43 queries, no grinding |
 | Conjectured | 128 bits (no grinding to discount) | 128 bits |
@@ -2633,16 +2633,22 @@ every claim circuit at rate 1/64:
 | 19, 16 bits | 597 KB | 688 KB | 765 KB | 128 (121) |
 | 20, 16 bits | 621 KB | 713 KB | 792 KB | 128 (127) |
 | 21, 16 bits | 645 KB | 738 KB | 822 KB | 128 (128) |
-| **22, none (default)** | **663 KB** | **760 KB** | **850 KB** | **128 (128)** |
+| **22, none (default until v9)** | **663 KB** | **760 KB** | **850 KB** | **128 (128)** |
 
 With no grinding, the 128 bits don't depend on how grinding is credited
 against Grover, as for `proven-128`. That costs about 3% over 21 queries
 with grinding, and a test asserts the half-credit figure.
 
 The estimator's reference ([2025/2010]) recommends proven bounds for
-deployment. `proven-128` is a tested replacement: a test generates and
-verifies a proof under it, and checks 128 proven bits. Choosing it as the
-default is deferred to the full claim circuit, whose cost it scales.
+deployment. **Consensus rules v9 made `proven-128` the default** (PR #42):
+128 bits by the proven (list-decoding) estimate, where `conjectured-128-r64`
+had 65. Its claim proofs are 1.12–1.43 MB, about 1.7 times as large, so
+`Params::max_claim_proof_bytes` went from 1 MiB to 1.5 MiB in the same
+change (a 16 MiB block holds about 11 of the largest claims, down from
+about 19). Proving and verification times barely change: the trace is the
+same, only the FRI queries grow. The remaining gap is the one below: the
+estimate is for the IOP, not an end-to-end bound against a quantum
+adversary.
 
 **The hiding budget limits the queries.** Each opening discloses mask
 evaluations. The pinned PCS therefore requires `2·(queries + 5·points)`
@@ -2738,7 +2744,7 @@ Tests:
   nothing;
 * proofs bind hash, context, profile, statement and height.
 
-| HASH160 proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
+| HASH160 proof (release build) | `conjectured-128-r64` (default until v9) | `proven-128` (default since v9) |
 |---|---|---|
 | Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
 | Proof size | ~333 KB (was ~370 KB) | ~576 KB |
@@ -2826,11 +2832,58 @@ refusal. **Before composing with BIP-32,** whose HMAC hashes the 32-byte
 private key, the canonical scalar bytes must be constrained wherever they
 enter the hash.
 
-**Side channels.** The prover-side secp256k1 arithmetic is not
-constant-time. It uses variable-time big integers, branches on scalar
-bits, and indexes tables by secret windows. The public `prove` and
-`public_key` functions say so. Hardening is a prerequisite before real
-wallet keys are used (open problem 10).
+**Side channels** (PR #42). Everything that touches a private key runs
+on `crypto-bigint`'s constant-time fixed-width integers: the range check
+(`scalar`), the public key (`public_point`, `public_key`) and the
+witness behind every claim (`secp256k1::fill`).
+* Each row's table point is chosen by a masked scan of all 16
+  candidates, never by indexing with a secret window, and all 16 one-hot
+  columns are written.
+* Field arithmetic is Montgomery arithmetic with a fixed modulus;
+  inversion is constant-time safegcd.
+* The mulmod quotients come from constant-time widening multiplication
+  and division; every consistency check is a `Choice`, and all of them
+  are combined.
+* An exceptional addition is detected as a `Choice` across all 65 rows
+  and reported once at the end, so control flow reveals only whether the
+  key is one of the three exceptional ones, which are public values. For
+  those, `public_point` falls back to the variable-time reference, which
+  reveals nothing more.
+
+The variable-time big integers that remain (the tables, `mul`,
+`parse_public_key`, `public_key_vartime` for tests) only see public
+values.
+
+*Evidence.* `tests/secp256k1_ct.rs` checks the constant-time code against
+the variable-time reference and `k256` on 200 keys and the edge cases, and
+runs a dudect-style timing test (ignored by default: it needs a quiet
+machine). It times a fixed sparse key against random keys, in random
+order, and compares the two classes with Welch's t (|t| > 4.5 indicates a
+leak). Results on this project's 4-core build container:
+
+| Function | Samples | Welch's t (two runs) |
+|---|---|---|
+| `public_point` | 100,000 (first run 20,000) | 2.84 (−0.44) |
+| `claim::generate_trace` (the whole claim witness) | 4,000 | 0.19 (−1.10) |
+| `public_key_vartime` (positive control: double-and-add) | 20,000 | −654.1 (−513.9) |
+| `public_point` with `invert_vartime` (mutation: a plausible regression) | 100,000 | **−10.05** (−4.01 at 20,000) |
+
+The control shows the harness detects a gross leak, and the mutation that
+it detects a subtle one in this code, given enough samples: at 20,000 a
+variable-time inversion stayed under the threshold, so the test uses
+100,000. A low |t| is evidence from one machine, build and input
+distribution, not a proof of constant-time machine code.
+
+*Not covered.*
+* **The STARK prover's field arithmetic.** The trace (secret digits
+  included) passes through Plonky3's Goldilocks addition and reduction,
+  which branch on rare carries and borrows (about one operation in 2^32).
+  That is a value-dependent branch, rare but not zero; removing it means
+  changing or replacing the field implementation.
+* **Key parsing in the claim tool** (WIF's base58 and hex decoding) is not
+  constant-time. It runs once per key, locally.
+* The test-only `force_doublings` path branches on secret equalities; it
+  is never taken when proving.
 
 **The claim** (`src/stark/claim.rs`) proves "I know a private key `k`
 (0 < k < n) such that HASH160 of the compressed encoding of `k·G` is `h`".
@@ -2854,7 +2907,7 @@ This is the claim for compressed-key P2PKH and native P2WPKH outputs.
   * proofs bind hash, context, profile, statement (a HASH160-preimage
     proof doesn't verify as a claim) and height.
 
-| Claim proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
+| Claim proof (release build) | `conjectured-128-r64` (default until v9) | `proven-128` (default since v9) |
 |---|---|---|
 | Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
 | Proof size | ~660 KB (was ~1.26 MB) | ~1.12 MB |
@@ -2875,7 +2928,8 @@ against anyone who saw the public key off chain (an xpub on a watch-only
 service, a shared PSBT). The same scalar multiplication is required anyway
 for the exposed-HD claim.
 
-*Proof size* is ~660 KB (proof system v2; ~1.26 MB in v1). See "Smaller
+*Proof size* is ~1.12 MB under `proven-128` (v9), ~660 KB under
+`conjectured-128-r64` (proof system v2; ~1.26 MB in v1). See "Smaller
 proofs" below for where the bytes go and what remains.
 
 **P2SH-P2WPKH** (`src/stark/p2sh_p2wpkh.rs`) proves "I know a private key
@@ -2923,7 +2977,7 @@ The public values are the script hash.
   claim. Neither the private key, the public key nor the key hash appears
   in the proof.
 
-| P2SH-P2WPKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
+| P2SH-P2WPKH proof (release build) | `conjectured-128-r64` (default until v9) | `proven-128` (default since v9) |
 |---|---|---|
 | Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
 | Proof size | ~850 KB (was ~1.58 MB) | ~1.43 MB |
@@ -2979,7 +3033,7 @@ inputs are 22, 32, 33 and 65 bytes).
 * **Binding:** in both directions against the compressed-key claim, plus
   hash, context, profile and height.
 
-| Uncompressed-key P2PKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
+| Uncompressed-key P2PKH proof (release build) | `conjectured-128-r64` (default until v9) | `proven-128` (default since v9) |
 |---|---|---|
 | Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
 | Proof size | ~763 KB (was ~1.44 MB) | ~1.29 MB |
@@ -3011,7 +3065,8 @@ block Merkle construction, with domain-separated leaves) of
   outputs with the same script and value (a reused address paid the same
   amount twice) are two entries, each claimable once.
 * `None` (mainnet, until a snapshot is fixed) disables claims.
-* `Params::max_claim_proof_bytes` (1 MiB) caps a proof.
+* `Params::max_claim_proof_bytes` (1.5 MiB since consensus rules v9; 1 MiB
+  before) caps a proof.
 * Both parameters are part of the consensus digest, and so of the network
   ID the handshake checks (§5).
 
@@ -3137,12 +3192,13 @@ conjectured bits by Plonky3's estimator):
   unchanged at about 30 ms.
 * `Params::max_claim_proof_bytes` drops from 2 MiB to 1 MiB, about 19%
   above the largest proof.
-* **`proven-128` needs a larger limit.** Its claim proofs are 1.12–1.43 MB,
-  all over 1 MiB, so switching profiles alone would have every claim
-  refused as too large before verification. Adopting it means raising
-  the limit (to at least 1.5 MiB) in the same activation. A test takes a
-  `proven-128` proof of each circuit through admission: too large under
-  the 1 MiB limit, and still refused under a raised one, since consensus
+* **`proven-128` needed a larger limit.** Its claim proofs are
+  1.12–1.43 MB, all over 1 MiB, so switching profiles alone would have
+  had every claim refused as too large before verification. Consensus
+  rules v9 switched the profile and raised the limit to 1.5 MiB together.
+  A test takes each circuit's claim through admission: accepted under the
+  new limit, refused as too large under the old one, and a
+  `conjectured-128-r64` proof refused as invalid, since consensus
   verifies under the default profile only.
 * Each new range check has a test that isolates it (a value-preserving
   digit edit that only the range check rejects), and fails without it.
@@ -3196,7 +3252,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
 | Difficulty | ASERT (aserti3-2d), 12-hour half-life, anchored at block 1; floor 16 evaluations a block (mainnet and testnet; regtest: 10-block window) | — | — | — | built (consensus rules version 8) |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~660 KB (compressed-key P2PKH / P2WPKH), ~850 KB (P2SH-P2WPKH), ~763 KB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); proof system v2 roughly halves proof sizes |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI, `proven-128`), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.12 MB (compressed-key P2PKH / P2WPKH), ~1.43 MB (P2SH-P2WPKH), ~1.29 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); 128 bits by the proven estimate since v9; constant-time prover |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
@@ -3207,8 +3263,9 @@ path. That is a policy outcome for the snapshot **[decision]**.
 2. **Zero knowledge and soundness of the claim prover** (§6):
    * Plonky3's hiding FRI is used and enforced, but it has not been
      independently reviewed.
-   * The default profile meets 128 bits by the conjectured estimate only.
-     The tested `proven-128` profile is a candidate default.
+   * Resolved in consensus rules v9: the default profile, `proven-128`,
+     meets 128 bits by the proven estimate (it was the conjectured
+     estimate only before).
    * An end-to-end soundness bound for multi-round Fiat–Shamir against a
      quantum adversary is open.
 3. **Signature aggregation** for throughput (§3): measured, and not
@@ -3242,10 +3299,13 @@ path. That is a policy outcome for the snapshot **[decision]**.
    (an inventory, known-answer tests for every primitive, findings, and
    what hasn't been checked): above all HQC-192, not yet shown to match a
    published HQC (§5), and constant-time testing of the KEMs (§5).
-10. **Side-channel hardening of the claim prover** (§6). Its secp256k1
-    arithmetic uses variable-time big integers, branches on scalar bits
-    and indexes tables by secret windows. It must be constant-time before
-    real wallet keys are used.
+10. **Side-channel hardening of the claim prover** (§6). Largely
+    resolved (PR #42): everything that touches a private key runs on
+    constant-time fixed-width arithmetic, and a dudect-style test finds no
+    timing difference. Open: the STARK prover's own field arithmetic
+    (Plonky3's Goldilocks) has rare value-dependent branches over the
+    trace, and private-key parsing (WIF, hex) in the claim tool is not
+    constant-time.
 11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
     and network growth" and "ASERT"). Resolved in consensus rules version
     8: ASERT with a 12-hour half-life, anchored at block 1, and a floor of
