@@ -2232,7 +2232,7 @@ before each payment.
    node's tip target (block 145's) is what `evidence.py`'s ASERT gives
    from header 144's time and block 1's (the shell rehearsal's
    `asert_next`). Under ASERT every block has its own target, so 144's
-   and 145's differ; the final report recomputes them all anyway.
+   and 145's can differ; the final report recomputes them all anyway.
 7. **Seed loss.** Collect S's evidence (step 3 of the evidence below,
    `--name S --out S.json`) and check it against the others at this
    checkpoint (`evidence.py report S.json A.json B.json C.json D.json`),

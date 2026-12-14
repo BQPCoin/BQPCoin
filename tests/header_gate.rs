@@ -217,35 +217,31 @@ fn a_page_extending_scheduled_headers_uses_their_branchs_block_1() {
     );
     // Page 2 (blocks 6-10) extends block 5, scheduled but not stored.
     send(&mut est, &mut s, Message::Headers(headers[5..].to_vec()));
-    // Now the bodies, and any asked for later.
+    // Now the bodies, and any asked for later. Reads keep the long deadline:
+    // a timeout part-way through a record would lose its bytes. Once every
+    // block has been served there's nothing more to read, so wait on the tip.
     let mut serve = wanted;
-    let tip = blocks[9].hash();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while b.tip().1 != tip {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the node didn't sync our branch"
-        );
+    let mut served = std::collections::HashSet::new();
+    while served.len() < blocks.len() {
         for h in serve.drain(..) {
             send(&mut est, &mut s, Message::Block(by_hash[&h].clone()));
+            served.insert(h);
         }
-        // Whole records arrive at once on loopback, so a timeout between
-        // them just means nothing more was asked for yet.
-        s.set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        match est.recv.read_record(&mut s) {
-            Ok(bytes) => {
-                if let Ok(Message::GetBlocks(hs)) = Message::decode(&bytes) {
-                    serve = hs;
-                }
-            }
-            Err(bqpcoin::net::transport::TransportError::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => panic!("the node dropped us (banned?): {e}"),
+        if served.len() == blocks.len() {
+            break;
+        }
+        let bytes = est
+            .recv
+            .read_record(&mut s)
+            .unwrap_or_else(|e| panic!("the node dropped us (banned?): {e}"));
+        if let Ok(Message::GetBlocks(hs)) = Message::decode(&bytes) {
+            serve = hs;
         }
     }
+    let tip = blocks[9].hash();
+    assert!(
+        b.wait_until(Duration::from_secs(30), |st| st.chain.tip() == tip),
+        "the node didn't sync our branch"
+    );
     assert_eq!(b.peers().len(), 1, "not banned");
 }
