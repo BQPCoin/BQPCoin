@@ -312,3 +312,37 @@ fn the_evidence_tools_network_table_matches() {
         );
     }
 }
+
+/// `bqpcoin params` states each network's retarget rule.
+#[test]
+fn params_reports_each_networks_retarget_rule() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bqpcoin"))
+        .arg("params")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let section = |name: &str| -> String {
+        let start = text.find(name).unwrap_or_else(|| panic!("{name}: {text}"));
+        text[start..]
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .take(10)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for net in ["bqpcoin-main", "bqpcoin-testnet-1"] {
+        let s = section(net);
+        assert!(
+            s.contains("ASERT at every block, half-life 12 h, anchored at block 1"),
+            "{s}"
+        );
+        assert!(!s.contains("retarget every"), "{s}");
+        assert!(s.contains("(floor ~16)"), "{s}");
+    }
+    let s = section("bqpcoin-regtest");
+    assert!(
+        s.contains("retarget every 10 blocks (window, 4× clamp)"),
+        "{s}"
+    );
+}

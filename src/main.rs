@@ -1107,8 +1107,18 @@ fn params() {
             p.max_block_bytes / (1024 * 1024)
         );
         println!(
-            "  block spacing:     {} s, retarget every {}",
-            p.target_spacing_secs, p.retarget_interval
+            "  block spacing:     {} s, {}",
+            p.target_spacing_secs,
+            match p.retarget {
+                bqpcoin::params::Retarget::Window => format!(
+                    "retarget every {} blocks (window, 4× clamp)",
+                    p.retarget_interval
+                ),
+                bqpcoin::params::Retarget::Asert { half_life_secs } => format!(
+                    "ASERT at every block, half-life {} h, anchored at block 1",
+                    half_life_secs as f64 / 3600.0
+                ),
+            }
         );
         println!(
             "  PoW:               {} MiB scratchpad, {} sequential SHAKE256 calls",

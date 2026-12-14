@@ -233,3 +233,31 @@ fn the_simulators_asert_targets_are_the_chains() {
     }
     assert!(below && above, "the targets moved both ways");
 }
+
+/// A network whose genesis is at time 0 (custom parameters allow it): block
+/// 1's virtual parent then predates time 0, and the anchor arithmetic stays
+/// signed in both consensus and the simulator. Block 2 after a block 1 at
+/// t = 1 is exactly on schedule, so it has the genesis target, and the
+/// simulator agrees with a real chain from genesis.
+#[test]
+fn an_early_genesis_keeps_the_anchor_exact() {
+    let p = Params {
+        genesis_time: 0,
+        ..Params::testnet_rehearsal()
+    };
+    p.validate().unwrap();
+    let Retarget::Asert { half_life_secs } = p.retarget else {
+        panic!()
+    };
+    assert_eq!(p.asert_target(half_life_secs, 1, 1, 1), p.genesis_target);
+    // Simulated histories starting at time 0 (block 1 within the first
+    // seconds), mined as real blocks.
+    let rule = bqpcoin::difficulty::Rule::of(&p);
+    let phases = [Phase {
+        from_seconds: 0.0,
+        cores: 2.0,
+    }];
+    for seed in 0..5 {
+        cross_check_rule(&p, &phases, seed, rule, 1000.0);
+    }
+}

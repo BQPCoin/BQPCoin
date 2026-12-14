@@ -1,4 +1,5 @@
-//! ASERT difficulty arithmetic (aserti3-2d), not yet consensus.
+//! ASERT difficulty arithmetic (aserti3-2d): mainnet's and the testnet's
+//! retarget rule since consensus rules version 8.
 //!
 //! Absolutely Scheduled Exponentially Rising Targets, as Bitcoin Cash has
 //! used since November 2020: each block's target is computed from one fixed
@@ -16,9 +17,11 @@
 //! is checked against Bitcoin Cash's published test vectors (14,000 rows,
 //! `tests/asert.rs`); [`next_target`] is the same on BQPCoin's 128-bit
 //! targets, pinned against an independent Python implementation
-//! (`scripts/asert_reference.py`). `bqpcoin difficulty-sim --rule asert`
-//! simulates it (docs: ARCHITECTURE §4, "ASERT"). Consensus still uses the
-//! window rule in `Params::next_target`.
+//! (`scripts/asert_reference.py`). Consensus calls it through
+//! `Params::asert_target` (anchored at block 1, `Retarget::Asert`);
+//! regtest keeps the window rule (`Params::next_target`).
+//! `bqpcoin difficulty-sim` simulates both (docs: ARCHITECTURE §4,
+//! "ASERT").
 
 use crate::block::Target;
 use std::cmp::Ordering;

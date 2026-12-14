@@ -354,7 +354,12 @@ impl Chain {
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
-                        "database was created under different consensus parameters".into(),
+                        "chain database was created under different consensus rules or parameters \
+                         (for example before a consensus upgrade): move chain.redb aside and \
+                         resync from peers on the same rules; the wallet, its signing state and \
+                         the node identity are separate files and are kept (docs/OPERATING.md, \
+                         \"Consensus upgrades\")"
+                            .into(),
                     )
                     .into());
                 }

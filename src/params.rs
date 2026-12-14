@@ -450,16 +450,21 @@ impl Params {
         if parent_height == 0 {
             return self.genesis_target;
         }
-        crate::asert::next_target(
-            self.genesis_target,
-            self.pow_limit,
+        // Signed: block 1's virtual parent can predate time 0 on a network
+        // whose genesis is that early, and must not be clamped to it.
+        use crate::asert::{U256, next_target_wide};
+        next_target_wide(
+            U256::from_u128(self.genesis_target),
+            U256::from_u128(self.pow_limit),
             1,
-            block1_time.saturating_sub(self.target_spacing_secs),
-            parent_height,
-            parent_time,
-            self.target_spacing_secs,
-            half_life_secs,
+            block1_time as i128 - self.target_spacing_secs as i128,
+            parent_height as i128,
+            parent_time as i128,
+            self.target_spacing_secs as i128,
+            half_life_secs as i128,
         )
+        .to_u128()
+        .expect("at most pow_limit")
     }
 
     /// Number of block intervals measured by the retarget at `height` (a

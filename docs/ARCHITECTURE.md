@@ -1081,7 +1081,14 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
 
-### Launch calibration and network growth **[modelled]**
+### Launch calibration and network growth **[modelled; the window rule, before rules version 8]**
+
+This section measures the window rule that mainnet and the testnet used
+up to consensus rules version 7 (`bqpcoin difficulty-sim --rule window`
+reproduces it); its findings led to ASERT, below, which they use now.
+Regtest still uses a window. The figures here are historical: under
+version 8's floor of 16 evaluations some of them would differ (a network
+of 0.01 cores, for one, gets ten-minute blocks).
 
 `bqpcoin difficulty-sim` (`src/difficulty.rs`, not consensus) runs seeded
 histories of the retarget rule against a schedule of CPU cores
@@ -2218,11 +2225,14 @@ before each payment.
    blocks; record its sync time.
 5. **Payment 1.** `wallet unlock` on A, pay C, and mine one block
    (`setmining true 1`); checkpoint, and check C's confirmed balance.
-6. **The retarget.** Mine to tip 143 exactly (`setmining true N`),
-   checkpoint, and record `next_target`. Then mine two blocks, checkpoint,
-   and check every node's `target` equals it. On the real testnet the
-   first period's span sets it, between a quarter and four times the
-   genesis target.
+6. **ASERT targets.** Mine to tip 143 exactly (`setmining true N`),
+   checkpoint, and record `next_target`: the target block **144** will
+   need. Then mine two blocks and checkpoint. Check header 144's target
+   (`rpc getblockheaders 144 1`) equals the recorded value, and that every
+   node's tip target (block 145's) is what `evidence.py`'s ASERT gives
+   from header 144's time and block 1's (the shell rehearsal's
+   `asert_next`). Under ASERT every block has its own target, so 144's
+   and 145's differ; the final report recomputes them all anyway.
 7. **Seed loss.** Collect S's evidence (step 3 of the evidence below,
    `--name S --out S.json`) and check it against the others at this
    checkpoint (`evidence.py report S.json A.json B.json C.json D.json`),
@@ -2240,7 +2250,7 @@ before each payment.
    and check C's confirmed balance holds both payments.
 
 The numbers to record for sign-off: the build commit, D's sync time, the
-height and tip at each checkpoint, the targets around block 144, each
+height and tip at each checkpoint, the targets of blocks 144 and 145, each
 node's peak memory and verification caches, and the final tip and UTXO
 digest.
 
@@ -2273,13 +2283,14 @@ and checks these:
    tabulates memory, caches and propagation, and exits non-zero if any
    check fails.
 
-The first retarget, at block 144, spans the 142 intervals between blocks
-1 and 143, expected to take 85,200 s. Mined fast, the local rehearsal
-only exercises the clamp at a quarter (`fastest (x1/4)` in the report).
-A hosted run at the real PoW should show the proportional calculation,
-`floor(old × span / 85,200)`, which `evidence.py selftest` and
-`tests/testnet.rs` pin on a synthetic schedule: blocks 900 s apart give
-1.5 times the genesis target (`17ff…fffe` on the rehearsal network).
+Every block's target follows ASERT from block 1 (consensus rules version
+8). Mined fast, the local rehearsal runs far ahead of schedule, so its
+targets harden (block 144 near a quarter of genesis's). A hosted run at
+the real PoW should sit near the schedule, where the target tracks the
+hash rate. `evidence.py selftest` and `tests/testnet.rs` pin block 144's
+target on synthetic schedules from their separate copies of the rule:
+blocks 1 s apart give `04165b…` and blocks 900 s apart `1fb19f…` (about
+1.981 times the genesis target) on the rehearsal network.
 `scripts/testnet_rehearsal.sh` runs all four steps in CI: it watches and
 finally collects A to D, and checks S's evidence against the others just
 before stopping it. It also checks the report refuses a changed UTXO digest, a block-144
