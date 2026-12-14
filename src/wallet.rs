@@ -644,6 +644,22 @@ impl Wallet {
         self.descriptors.keys().copied().collect()
     }
 
+    /// Every address the wallet asks the chain about: its keys' and its
+    /// tracked policies'. A node keeps these watched
+    /// ([`Chain::watch`]) so the wallet's queries read its index.
+    pub fn watch_set(&self) -> HashSet<Address> {
+        let mut a = self.addresses();
+        a.extend(self.descriptors.keys().copied());
+        a
+    }
+
+    /// How many addresses [`Self::watch_set`] holds; it only grows (keys
+    /// and descriptors are added, never removed), so a node re-watches
+    /// when this changes.
+    pub fn watch_len(&self) -> usize {
+        self.by_address.len() + self.descriptors.len()
+    }
+
     /// Remember a hashlock preimage; returns its hash.
     pub fn add_preimage(&mut self, preimage: [u8; 32]) -> Result<[u8; 32], WalletError> {
         let secrets = self.secrets.as_mut().ok_or(WalletError::Locked)?;
@@ -1259,9 +1275,10 @@ impl Wallet {
     /// say how many addresses were handed out. At least `keys` keys are
     /// derived regardless. Repeatable: keys the wallet has aren't derived
     /// again, so after more of the chain arrives it continues from where
-    /// funds now appear (a rescan). `funded` is usually a snapshot of the
-    /// chain's funded addresses ([`Chain::funded_addresses`]), so no chain
-    /// lock is held while keys derive. Returns how many keys the wallet has.
+    /// funds now appear (a rescan). `funded` is usually a
+    /// lookup the chain answers without a pass ([`Chain::may_be_funded`]),
+    /// taking its lock for each lookup but never while keys derive. Returns
+    /// how many keys the wallet has.
     pub fn discover(
         &mut self,
         funded: &dyn Fn(&Address) -> bool,

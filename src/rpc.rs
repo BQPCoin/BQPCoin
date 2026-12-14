@@ -142,6 +142,9 @@ struct WalletHandle {
     kdf: KdfParams,
     loaded: Option<(WalletFile, Wallet)>,
     relock_at: Option<Instant>,
+    /// How many of the loaded wallet's addresses the chain was last asked
+    /// to watch ([`Wallet::watch_len`]).
+    watched: usize,
 }
 
 impl WalletHandle {
@@ -151,6 +154,7 @@ impl WalletHandle {
             kdf,
             loaded: None,
             relock_at: None,
+            watched: 0,
         };
         let path = dir.join(WALLET_FILE);
         if path.exists() {
@@ -218,8 +222,21 @@ impl WalletHandle {
             self.kdf,
         )?;
         self.loaded = Some((file, wallet));
+        self.watched = 0;
         self.lock();
         Ok(())
+    }
+
+    /// Keep the chain watching every address of the loaded wallet, so its
+    /// queries read the wallet index rather than the whole UTXO set. Only
+    /// takes the chain's lock when the wallet has gained addresses.
+    fn keep_watched(&mut self, node: &Node) {
+        if let Some((_, w)) = &self.loaded
+            && w.watch_len() != self.watched
+        {
+            node.watch_addresses(w.watch_set());
+            self.watched = w.watch_len();
+        }
     }
 }
 
@@ -679,7 +696,18 @@ pub const METHODS: &[(&str, &str)] = &[
     ("partialfinalize", "partial_hex [broadcast]"),
 ];
 
+/// Run one method with the wallet's addresses watched first, so its
+/// queries read the chain's wallet index. (A method that adds addresses and
+/// then queries them watches them itself; `rescanwallet` does.)
 fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
+    ctx.wallet
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keep_watched(&ctx.node);
+    dispatch_method(ctx, method, p)
+}
+
+fn dispatch_method(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
     let p = Params(p);
     let node = &ctx.node;
     let wallet = || ctx.wallet.lock().unwrap_or_else(|e| e.into_inner());
@@ -942,6 +970,8 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let mut w = wallet();
             let n = discover(node, w.get_mut()?, keys)?;
             w.save()?;
+            // Watch the keys discovery added before the balance reads them.
+            w.keep_watched(node);
             let wallet = w.get()?;
             Ok(json!({
                 "keys": n,
@@ -1321,12 +1351,15 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
     }
 }
 
-/// Run discovery for `wallet` against one snapshot of the chain's funded
-/// addresses: the node's lock is held only to take the snapshot, not while
-/// keys derive.
+/// Run discovery for `wallet`, asking the chain whether each derived
+/// address may hold anything ([`crate::chain::Chain::may_be_funded`]): the
+/// node's lock is taken for each lookup, not held while keys derive.
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
-    let funded = node.with_state(|s| s.chain.funded_addresses());
-    Ok(wallet.discover(&|a| funded.contains(a), RESTORE_GAP, keys)?)
+    Ok(wallet.discover(
+        &|a| node.with_state(|s| s.chain.may_be_funded(a)),
+        RESTORE_GAP,
+        keys,
+    )?)
 }
 
 /// The tests' signing hook, if one is set.

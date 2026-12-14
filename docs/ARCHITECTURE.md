@@ -1804,13 +1804,18 @@ before. Times are from a run with the counting switched off
 | | 100,000 UTXOs | 1,000,000 UTXOs |
 |---|---:|---:|
 | Database on disk | 48 MiB | 514 MiB |
-| Held by the open chain (right after `Chain::open`) | 42 MiB | 531 MiB |
-| Left once the store is closed (UTXO set, index) | 19 MiB | 306 MiB |
-| Restart (`Chain::open`) | 59 ms, peak +42 MiB | 0.91–0.97 s, peak +531 MiB |
+| Held by the open chain (right after `Chain::open`) | 44 MiB | 565 MiB |
+| Left once the store is closed (UTXO set, index) | 21 MiB | 340 MiB |
+| Restart (`Chain::open`) | 52–78 ms, peak +45 MiB | 0.85–0.88 s, peak +565 MiB |
 | `utxo_digest` | 56 ms, peak +1.5 MiB | 0.72 s, peak +15 MiB |
 | `utxo_digest`, encoding the set first (before) | 70 ms, peak +17.5 MiB | 1.04 s, peak +271 MiB |
 | `funded_addresses` | 12 ms, peak +8 MiB | 0.28 s, peak +130 MiB |
 | One new block on top | 5 ms | 7 ms |
+
+Memory and restart are measured with the funded-address counts the
+wallet index adds ("The wallet index" below): about 34 MiB more per
+million funded addresses than before it (531 and 306 MiB at a million),
+here where every output pays its own address.
 
 * **The UTXO digest streams the set.** It sorts references to the
   entries (16 bytes each) and feeds their 145-byte encodings into the
@@ -1822,7 +1827,7 @@ before. Times are from a run with the counting switched off
   map sized from its row count and hands it to the chain by move. Before,
   it read the rows into a growing list and the chain copied that into a
   map: at a million UTXOs that peaked at +683 MiB to end up holding the
-  same 531 MiB. Inserting while reading is a little slower, 0.91–0.97 s
+  same 531 MiB (both before the funded-address counts). Inserting while reading is a little slower, 0.91–0.97 s
   against 0.77–0.82 s, a cost paid once per restart.
 * **The digest is a diagnostic.** `gettxoutsetinfo` holds the chain lock
   while it computes the digest, about 0.7 s at a million UTXOs, so blocks
@@ -1889,11 +1894,71 @@ with history. What this says about the next storage work:
   in memory is bounded, so an on-disk UTXO table with an in-memory cache
   is the change that removes the growing term; how much pruning saves is
   open until it is measured.
-* **Wallet queries scan the whole set.** `getwalletinfo` and
-  `listpolicycoins` filter every UTXO under the chain lock, about 75 ns
-  each: 75 ms at a million UTXOs, 0.75 s at ten million. A node serving a
-  wallet would want an address index for its wallet's addresses before
-  either of the above.
+* **Wallet queries no longer scan the whole set** (they did when these
+  figures were taken, hence the table's wallet columns): they read the
+  wallet index below.
+
+**The wallet index.** A wallet's queries (`getbalance`,
+`getwalletinfo`, `listunspent`, `listpolicycoins`, coin selection for
+`send` and `sweeppolicy`) used to filter every UTXO under the chain lock.
+The chain now keeps two things beside the set, updated with it on every
+change (block, payment, reorg undo):
+* **The wallet index:** each *watched* address with its unspent outputs.
+  `Chain::utxos_for` reads it when every address asked about is watched,
+  in time following those addresses' outputs. Asked about any address not
+  watched, it passes over the whole set as before (counted by
+  `Chain::full_scans`), so an answer never depends on what was watched,
+  only its speed. Its size follows the watched outputs: about 137 bytes
+  each.
+* **Funded-address counts:** how many outputs pay each address
+  fingerprint (its first 8 bytes). `Chain::may_be_funded` answers from it
+  without a pass: never wrong when an address holds outputs, and wrongly
+  "maybe" only when another funded address shares its first 8 bytes (odds
+  about n/2^64 for n funded addresses). About 34 bytes per funded address,
+  built when the chain opens.
+
+A node keeps its wallet's addresses watched: before each RPC call it
+watches any the wallet has gained (`Wallet::watch_set`: its keys and
+tracked policies), which costs a lookup per address unless one may hold
+outputs, and then one pass for all of them. So a wallet loaded at start
+costs one pass on its first call, and new addresses (no one has paid them
+yet) cost nothing. Discovery (`restorewallet`, `rescanwallet`) asks
+`may_be_funded` for each derived key instead of first copying every
+funded address (1 GiB and 3 s at ten million). The index lives in memory
+only: after a restart the node watches again.
+
+Measured by `tests/scale_wallet.rs` (ignored; release build; its own test
+binary): wide coinbases to distinct addresses, one output in 1,000 to one
+of the wallet's 20 receiving addresses and one in 2,000 to its policy.
+Times are from a run without allocation counting; memory from one with.
+
+| | 100,000 UTXOs | 1,000,000 UTXOs | 10,000,000 UTXOs |
+|---|---:|---:|---:|
+| The wallet's outputs | 150 | 1,500 | 15,000 |
+| Wallet balances, by a pass / by the index | 4–5 ms / 16–53 µs | 73–80 ms / 0.2–0.3 ms | 0.57–0.63 s / 7.4–9.3 ms |
+| Spendable coins, pass / index | 3.5–4.3 ms / 6–7 µs | 73–82 ms / 0.18–0.31 ms | 0.53–0.65 s / 4.8–6.5 ms |
+| Policy coins, pass / index | 2.9–3.5 ms / 18–24 µs | 74–80 ms / 0.22–0.27 ms | 0.51–0.63 s / 3.0–5.1 ms |
+| Watching the wallet's 22 addresses (one pass) | 3 ms | 73–79 ms | 0.52–0.66 s |
+| The index's memory | 0.02 MiB | 0.16 MiB | 1.96 MiB |
+| Watching 20 addresses no one paid | 12 µs | 20 µs | 20–86 µs |
+| Discovery: funded-address snapshot (before) | 8–9 ms, +8 MiB | 0.21–0.24 s, +130 MiB | 3.0–3.4 s, +1,040 MiB |
+| Discovery: 1,000 `may_be_funded` lookups | 70–92 µs | 85–89 µs | 0.10–0.16 ms |
+| Restart (`Chain::open`) | 49–59 ms | 0.76–0.93 s | 10.1–10.4 s |
+
+Ranges are over this PR's runs. At each size the benchmark also connects
+a block paying the wallet 2,000 outputs (6–20 ms) and reorgs it off
+(4–21 ms), and checks that the index gives exactly what a pass gives
+after each, and after a restart.
+
+What it costs. The counts are the price of watching new addresses and
+discovering without a pass: about 34 MiB per million funded addresses
+(here every output has its own address, the most they can cost), and
+restart at ten million UTXOs takes 10.1–10.4 s against 8.2–8.6 s without
+them (the hashing of ten million fingerprints). Tests:
+`tests/wallet_index.rs` checks the index and the counts against a pass
+through payments, an output spent in its own block, a reorg and a
+restart; `tests/rpc.rs` checks that no wallet method over RPC passes over
+the set, including a wallet loaded from its file at start and a rescan.
 
 **One atomic commit per block.** `submit_block` tracks every index entry,
 UTXO, undo record and active-chain height it changes. At the end it writes
@@ -3026,16 +3091,15 @@ path. That is a policy outcome for the snapshot **[decision]**.
    addresses, and protecting outbound slots against stale-tip peers.
 8. **Storage scaling.** The UTXO set and block index are held fully in
    memory and loaded at start-up (§5a): at a million UTXOs the open chain
-   holds about 531 MiB, 306 MiB of it the UTXO set and index, and restarts
-   in about a second (§5a, "At scale"). A mixed history of real payments
+   holds about 565 MiB, 340 MiB of it the UTXO set, its index and the
+   funded-address counts, and restarts in under a second (§5a, "At scale"). A mixed history of real payments
    (§5a, "A mixed history") grows linearly: the UTXO set by about 1 GiB
    of memory a year on top of a bounded database cache, and the disk by
    about 10 GiB a year, 45% of it encoded blocks. Which limit a host
    meets first is not yet measured; an on-disk UTXO table removes the
    memory term that grows, pruning's actual saving needs a
-   prune-and-compact measurement, and a wallet address index (wallet
-   queries scan the set) matters before either for a node serving a
-   wallet. Well beyond that, the UTXO set should
+   prune-and-compact measurement. Wallet queries read a wallet index
+   (§5a, "The wallet index") rather than the set. Well beyond that, the UTXO set should
    move to an on-disk table with an in-memory cache. Block pruning is also
    not yet supported.
 9. **Independent review of the KEM crates,** including constant-time
