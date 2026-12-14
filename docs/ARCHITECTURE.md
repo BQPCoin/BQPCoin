@@ -1932,17 +1932,28 @@ restart the node watches again.
 
 Discovery (`restorewallet`, `rescanwallet`) used to copy every funded
 address first (1 GiB and 3 s at ten million) and decide each gap against
-that one copy. It now derives keys with no chain access, then asks the
-chain once, under one lock, which of all the derived keys' addresses may
-hold outputs (`may_be_funded`), and runs the gap decision on that answer
-(`Wallet::discover_coherent`). If that finds funds nearer the end it
-derives further and asks again, and it stops only when a round derives
-nothing new and the answer hasn't changed. So the gap it stops at holds
-against a single state of the chain even if blocks arrive meanwhile:
-deciding key by key against a changing chain could see a key empty before
+that one copy. It now derives keys with no chain access and asks the
+chain, under one lock per answer, which addresses may hold outputs
+(`may_be_funded`), naming the tip of its last answer
+(`Wallet::discover_coherent`):
+* **While the tip stays put,** the chain answers for just the keys derived
+  since, so on a still chain each key is asked about once: keys 19, 39,
+  ..., 1,999 funded is 100 rounds and 2,020 addresses checked, not about
+  102,000.
+* **When the tip has moved,** it is asked again about every derived key,
+  and the scan starts over on that answer.
+* **Each answer is applied to the whole contiguous run of keys the wallet
+  already has,** not only up to the gap an older answer left, so a funded
+  key derived earlier moves the issuance cursor and the lookahead past it:
+  the next address is never one the chain shows funded.
+
+It stops once an answer changes nothing, so the gap it stops at holds
+against a single state of the chain even if blocks arrive meanwhile.
+Deciding key by key against a changing chain could see a key empty before
 a block and another empty after it, and stop short of a key funded
-throughout. A key taken as used by an older answer only keeps the
-issuance cursor past it.
+throughout. Funds that arrive after it has finished are for a rescan. A
+key taken as used by an older answer only keeps the issuance cursor past
+it.
 
 Measured by `tests/scale_wallet.rs` (ignored; release build; its own test
 binary): wide coinbases to distinct addresses, one output in 1,000 to one
@@ -1976,8 +1987,9 @@ restart at ten million UTXOs takes 10.1–10.7 s against 8.2–8.6 s without
 them (the hashing of ten million fingerprints). Tests:
 `tests/wallet_index.rs` checks the index and the counts against a pass
 through payments, an output spent in its own block, a reorg and a
-restart, and that discovery finds a key funded throughout however the
-chain changes between its views; `tests/rpc.rs` checks that no wallet
+restart; that discovery finds a key funded throughout however the
+chain changes between its answers, never issues a funded key it has
+already derived, and asks about each key once on a still chain; `tests/rpc.rs` checks that no wallet
 method over RPC passes over the set (including a wallet loaded from its
 file at start and a rescan) and that issuing addresses one at a time
 looks each up once; `tests/signing_lock.rs` checks that `getblockcount`

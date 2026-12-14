@@ -1350,19 +1350,26 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
     }
 }
 
-/// Run discovery for `wallet`. Keys derive with no lock held; each round's
-/// gap decision is made against one view of the chain, taken under one lock
-/// for all the derived keys ([`Wallet::discover_coherent`],
+/// Run discovery for `wallet`. Keys derive with no lock held; each answer
+/// comes from one lock, for the new keys while the tip stays where it was
+/// and for all of them when it moves ([`Wallet::discover_coherent`],
 /// [`crate::chain::Chain::may_be_funded`]).
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
     Ok(wallet.discover_coherent(
-        &mut |addrs| {
+        &mut |since, addrs| {
             node.with_state(|s| {
-                addrs
-                    .iter()
-                    .filter(|a| s.chain.may_be_funded(a))
-                    .copied()
-                    .collect()
+                let tip = s.chain.tip();
+                if since.is_some_and(|t| *t != tip) {
+                    return None;
+                }
+                Some(crate::wallet::ChainView {
+                    tip,
+                    funded: addrs
+                        .iter()
+                        .filter(|a| s.chain.may_be_funded(a))
+                        .copied()
+                        .collect(),
+                })
             })
         },
         RESTORE_GAP,

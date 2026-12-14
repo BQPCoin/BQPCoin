@@ -4,6 +4,8 @@
 //! whole set gives, and watched queries never make that pass.
 
 use bqpcoin::block::merkle_root;
+use bqpcoin::hash::tagged_hash;
+use bqpcoin::wallet::ChainView;
 use bqpcoin::*;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -281,78 +283,136 @@ fn key_address(seed: [u8; 64], i: u64) -> Address {
     KeyPair::from_seed(SigScheme::SlhDsaShake128f, &s).address()
 }
 
-/// Discovery decides its gap against one view of the chain at a time. Keys
-/// 19 and 25 are funded; then a block moves key 19's funds to key 10, key
-/// 25 untouched. Whenever that block arrives (before the first view, after
-/// it, after the second, or never), a restore finds key 25: 46 keys, as
-/// from either chain held still. (Deciding key by key against a changing
-/// chain could see 10 empty before the block and 19 empty after it, and
-/// stop at 20 keys.)
+/// A chain for discovery to ask: funded at `old` (tip A) for its first
+/// `switch_after` lock acquisitions, then at `new` (tip B). Like a node, it
+/// answers for the addresses given if the tip it is told is still the tip,
+/// and `None` if not. Counts the addresses it checks.
+struct Scripted {
+    old: HashSet<Address>,
+    new: HashSet<Address>,
+    switch_after: usize,
+    locks: usize,
+    checked: usize,
+}
+
+impl Scripted {
+    fn new(old: &[Address], new: &[Address], switch_after: usize) -> Self {
+        Scripted {
+            old: old.iter().copied().collect(),
+            new: new.iter().copied().collect(),
+            switch_after,
+            locks: 0,
+            checked: 0,
+        }
+    }
+
+    fn view(&mut self, since: Option<&Hash512>, addrs: &[Address]) -> Option<ChainView> {
+        self.locks += 1;
+        let (tip, funded) = if self.locks <= self.switch_after {
+            (tagged_hash("test/tip", &[b"A"]), &self.old)
+        } else {
+            (tagged_hash("test/tip", &[b"B"]), &self.new)
+        };
+        if since.is_some_and(|t| *t != tip) {
+            return None;
+        }
+        self.checked += addrs.len();
+        Some(ChainView {
+            tip,
+            funded: addrs
+                .iter()
+                .filter(|a| funded.contains(a))
+                .copied()
+                .collect(),
+        })
+    }
+
+    fn discover(&mut self, w: &mut Wallet) -> u32 {
+        w.discover_coherent(&mut |t, a| self.view(t, a), 20, 0)
+            .unwrap()
+    }
+}
+
+/// Discovery decides its gap against one view of the chain. Keys 19 and 25
+/// are funded; then a block moves key 19's funds to key 10, key 25
+/// untouched. Whenever that block arrives (before the first answer, after
+/// any of them, or never), a restore finds key 25: 46 keys, as from either
+/// chain held still. (Deciding key by key against a changing chain could
+/// see 10 empty before the block and 19 empty after it, and stop at 20
+/// keys.)
 #[test]
 fn discovery_decides_each_gap_against_one_view() {
     let seed = [5u8; 64];
     let addr: Vec<Address> = (0..60).map(|i| key_address(seed, i)).collect();
-    let old: HashSet<Address> = HashSet::from([addr[19], addr[25]]);
-    let new: HashSet<Address> = HashSet::from([addr[10], addr[25]]);
-    for switch_after in [0, 1, 2, 3, usize::MAX] {
+    for switch_after in [0, 1, 2, 3, 4, usize::MAX] {
         let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
-        let mut views = 0;
-        let n = w
-            .discover_coherent(
-                &mut |addrs: &[Address]| {
-                    views += 1;
-                    let funded = if views <= switch_after { &old } else { &new };
-                    addrs
-                        .iter()
-                        .filter(|a| funded.contains(a))
-                        .copied()
-                        .collect()
-                },
-                20,
-                0,
-            )
-            .unwrap();
+        let n = Scripted::new(&[addr[19], addr[25]], &[addr[10], addr[25]], switch_after)
+            .discover(&mut w);
         assert!(
             w.addresses().contains(&addr[25]),
-            "missed key 25 (block after view {switch_after})"
+            "missed key 25 (block after answer {switch_after})"
         );
-        assert_eq!(n, 46, "block after view {switch_after}");
+        assert_eq!(n, 46, "block after answer {switch_after}");
     }
 }
 
-/// The chain changes just as discovery would stop: under the old view only
-/// key 19 is funded, so keys 0..39 are derived and a round derives nothing
-/// new; the next view shows keys 39 and 55 funded too. Discovery must go on
-/// against that view (to key 75) rather than stop on the old one.
+/// The chain changes just as discovery would stop: at first only key 19 is
+/// funded, so keys 0..39 are derived; then, before its answer for keys
+/// 20..39, keys 39 and 55 are funded too. That answer comes from a new tip,
+/// so every key is asked about again, and discovery goes on (to key 75)
+/// rather than stop on the old tip's answers. (Once discovery has finished
+/// against one tip, funds that arrive later are for a rescan.)
 #[test]
 fn discovery_goes_on_when_the_last_view_differs() {
     let seed = [6u8; 64];
     let addr: Vec<Address> = (0..80).map(|i| key_address(seed, i)).collect();
-    let old: HashSet<Address> = HashSet::from([addr[19]]);
-    let new: HashSet<Address> = HashSet::from([addr[19], addr[39], addr[55]]);
-    for switch_after in [0, 1, 2] {
+    for switch_after in [0, 1] {
         let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
-        let mut views = 0;
-        let n = w
-            .discover_coherent(
-                &mut |addrs: &[Address]| {
-                    views += 1;
-                    let funded = if views <= switch_after { &old } else { &new };
-                    addrs
-                        .iter()
-                        .filter(|a| funded.contains(a))
-                        .copied()
-                        .collect()
-                },
-                20,
-                0,
-            )
-            .unwrap();
+        let n = Scripted::new(&[addr[19]], &[addr[19], addr[39], addr[55]], switch_after)
+            .discover(&mut w);
         assert!(
             w.addresses().contains(&addr[55]),
-            "missed key 55 (funds seen from view {})",
+            "missed key 55 (funds from answer {})",
             switch_after + 1
         );
-        assert_eq!(n, 76, "funds seen from view {}", switch_after + 1);
+        assert_eq!(n, 76, "funds from answer {}", switch_after + 1);
     }
+}
+
+/// A key funded throughout, which the wallet has already derived past the
+/// gap an older answer left: keys 19 and 20 funded, then only 20. Discovery
+/// derives to 39 on the first answer, and the next shows only 20 funded,
+/// beyond the empty first 20 keys. It must still take 20 as used: the
+/// issuance cursor ends at 21, and the next address is key 21's, never key
+/// 20's (funded). (Had the chain shown only 20 from the start, 20 empty
+/// keys would end discovery before key 20, as on any still chain.)
+#[test]
+fn a_funded_key_already_derived_moves_the_cursor() {
+    let seed = [8u8; 64];
+    let addr: Vec<Address> = (0..60).map(|i| key_address(seed, i)).collect();
+    for switch_after in [1, 2, usize::MAX] {
+        let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+        Scripted::new(&[addr[19], addr[20]], &[addr[20]], switch_after).discover(&mut w);
+        assert_eq!(w.public().next_index, 21, "switch after {switch_after}");
+        assert_eq!(
+            w.new_address().unwrap(),
+            addr[21],
+            "switch after {switch_after}"
+        );
+    }
+}
+
+/// On a still chain each derived key is asked about once: keys 19, 39, ...,
+/// 1,999 funded makes 100 rounds of 20 new keys, and 2,020 addresses checked
+/// in all (asking about every key each round would be about 102,000).
+#[test]
+fn discovery_asks_about_each_key_once_on_a_still_chain() {
+    let seed = [9u8; 64];
+    let funded: Vec<Address> = (0..100).map(|k| key_address(seed, 20 * k + 19)).collect();
+    let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+    let mut chain = Scripted::new(&funded, &funded, usize::MAX);
+    let n = chain.discover(&mut w);
+    assert_eq!(n, 2_020);
+    assert_eq!(chain.checked, 2_020, "each key asked about once");
+    assert_eq!(w.public().next_index, 2_000);
 }

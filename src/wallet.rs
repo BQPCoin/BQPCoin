@@ -339,6 +339,28 @@ pub struct WalletPublic {
     pub preimage_hashes: Vec<[u8; 32]>,
 }
 
+/// A chain's answer to [`Wallet::discover_coherent`]: which of the
+/// addresses asked about may hold outputs, at which tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainView {
+    pub tip: crate::hash::Hash512,
+    pub funded: HashSet<Address>,
+}
+
+/// How [`Wallet::discover_coherent`] asks the chain: given the tip of its
+/// last answer (if any) and some addresses, which of them may hold outputs,
+/// or `None` if the tip has moved since.
+pub type ViewFn<'a> =
+    dyn FnMut(Option<&crate::hash::Hash512>, &[Address]) -> Option<ChainView> + 'a;
+
+/// Where a discovery scan has got to: the next index to look at, and the
+/// highest funded index seen.
+#[derive(Debug, Default, Clone, Copy)]
+struct Scan {
+    index: u32,
+    last_used: Option<u32>,
+}
+
 pub struct Wallet {
     scheme: SigScheme,
     id: crate::hash::Hash512,
@@ -1303,54 +1325,100 @@ impl Wallet {
         gap: u32,
         keys: u32,
     ) -> Result<u32, WalletError> {
-        let mut last_used: Option<u32> = None;
-        let mut index = 0u32;
+        let mut scan = Scan::default();
+        self.discover_from(&mut scan, funded, gap, keys, &mut vec![])?;
+        Ok(self.pubs.len() as u32)
+    }
+
+    /// Carry a discovery scan on from `scan`: look at each index in turn,
+    /// deriving keys up to `gap` past the last funded one (and at least
+    /// `keys`), and every key already derived in the contiguous prefix
+    /// beyond that too, so a funded key the wallet already has moves the
+    /// issuance cursor and the lookahead whatever the gap. Keys it derives
+    /// are added to `fresh`.
+    fn discover_from(
+        &mut self,
+        scan: &mut Scan,
+        funded: &dyn Fn(&Address) -> bool,
+        gap: u32,
+        keys: u32,
+        fresh: &mut Vec<u32>,
+    ) -> Result<(), WalletError> {
         loop {
-            let end = match last_used {
+            let end = match scan.last_used {
                 Some(u) => u.saturating_add(gap),
                 None => gap.saturating_sub(1),
             }
             .max(keys.saturating_sub(1));
-            if index > end {
-                break;
+            let have = self.pubs.contains_key(&scan.index);
+            if scan.index > end && !have {
+                return Ok(());
             }
-            self.derive(index)?;
-            if funded(&self.pubs[&index].address()) {
-                last_used = Some(index);
-                self.issued(index);
+            if !have {
+                self.derive(scan.index)?;
+                fresh.push(scan.index);
             }
-            index += 1;
+            if funded(&self.pubs[&scan.index].address()) {
+                scan.last_used = Some(scan.last_used.map_or(scan.index, |u| u.max(scan.index)));
+                self.issued(scan.index);
+            }
+            match scan.index.checked_add(1) {
+                Some(i) => scan.index = i,
+                None => return Ok(()),
+            }
         }
-        Ok(self.pubs.len() as u32)
     }
 
-    /// [`Self::discover`] with every gap decision made against one
-    /// coherent view of the chain. Keys derive with no chain access; then
-    /// `view` is asked, once, which of all the derived keys' addresses hold
-    /// anything (a node answers under one lock). Discovery runs again on
-    /// that answer, deriving further if it finds funds nearer the end, and
-    /// stops once a round derives nothing new and the view hasn't changed:
-    /// the gap it stops at holds against a single state of the chain, even
-    /// if blocks arrive meanwhile. A key taken as used by an older view only
-    /// keeps the issuance cursor past it. Returns how many keys the wallet
-    /// has.
+    /// [`Self::discover`] with every gap decision made against one coherent
+    /// view of the chain. Keys derive with no chain access. `view` answers,
+    /// under one lock, which of the addresses it is given may hold outputs,
+    /// and at which tip: given the tip of its last answer, it answers for
+    /// just the newly derived keys if the chain is still there, and `None`
+    /// if it has moved, when it is asked again for every derived key. So on
+    /// a still chain each address is asked about once, and the answers all
+    /// hold at one tip. Discovery carries on from the lowest key a new
+    /// answer shows funded (from the start, if a new tip changed any), and
+    /// stops once an answer changes nothing: the gap it stops at then holds
+    /// against a single state of the chain, even if blocks arrived
+    /// meanwhile. A key taken as used by an older answer only keeps the
+    /// issuance cursor past it. Returns how many keys the wallet has.
     pub fn discover_coherent(
         &mut self,
-        view: &mut dyn FnMut(&[Address]) -> HashSet<Address>,
+        view: &mut ViewFn<'_>,
         gap: u32,
         keys: u32,
     ) -> Result<u32, WalletError> {
-        let mut seen: Option<HashSet<Address>> = None;
+        let mut seen: HashSet<Address> = HashSet::new();
+        let mut tip: Option<crate::hash::Hash512> = None;
+        let mut scan = Scan::default();
         loop {
-            let before = self.pubs.len();
-            let funded = seen.clone().unwrap_or_default();
-            self.discover(&|a| funded.contains(a), gap, keys)?;
-            let addrs: Vec<Address> = self.pubs.values().map(|k| k.address()).collect();
-            let now = view(&addrs);
-            if self.pubs.len() == before && seen.as_ref() == Some(&now) {
-                return Ok(self.pubs.len() as u32);
+            let mut fresh = vec![];
+            let known = seen.clone();
+            self.discover_from(&mut scan, &|a| known.contains(a), gap, keys, &mut fresh)?;
+            let new: Vec<Address> = fresh.iter().map(|i| self.pubs[i].address()).collect();
+            match tip.as_ref().and_then(|t| view(Some(t), &new)) {
+                // Same tip: only the new keys were asked about.
+                Some(v) => {
+                    tip = Some(v.tip);
+                    let lowest = v.funded.iter().filter_map(|a| self.by_address.get(a)).min();
+                    match lowest {
+                        None => return Ok(self.pubs.len() as u32),
+                        Some(&i) => scan.index = scan.index.min(i),
+                    }
+                    seen.extend(v.funded);
+                }
+                // First answer, or the chain moved: every key, afresh.
+                None => {
+                    let all: Vec<Address> = self.pubs.values().map(|k| k.address()).collect();
+                    let v = view(None, &all).expect("a view without a tip always answers");
+                    tip = Some(v.tip);
+                    if v.funded == seen {
+                        return Ok(self.pubs.len() as u32);
+                    }
+                    seen = v.funded;
+                    scan = Scan::default();
+                }
             }
-            seen = Some(now);
         }
     }
 
