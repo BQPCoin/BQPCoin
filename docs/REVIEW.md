@@ -37,9 +37,9 @@ repository.
 | The hybrid (`0x05`) | **Ours** (`src/crypto.rs`) | — | Opt-in smaller signatures | Construction and context separation reviewed in ARCHITECTURE §2; no external vectors exist |
 | SeqMem-SHAKE PoW | **Ours** (`src/pow.rs`) | — | Proof-of-work | Pinned digests (`tests/vectors.rs`) against an independent Python implementation (`scripts/reference_vectors.py`) |
 | ChaCha20-Poly1305 (RFC 8439) | `chacha20poly1305` (RustCrypto) | 0.11.0 | Transport records; the wallet file | Every Wycheproof case (96-bit nonce) — `tests/known_answers.rs` |
-| Argon2id v0x13 (RFC 9106) | `argon2` (RustCrypto) | 0.5.3 | The wallet file's passphrase key | RFC 9106's vector (secret and associated data) and the reference implementation's eight test.c hashes — `tests/known_answers.rs` |
+| Argon2id v0x13 (RFC 9106) | `argon2` (RustCrypto) | 0.5.3 | The wallet file's passphrase key | The primitive: RFC 9106's vector (secret and associated data) and the reference implementation's eight test.c hashes, none at the wallet's parameters. The wallet's own derivation (`wallet_file::derive_key`, `KdfParams::DEFAULT`: 64 MiB, 3 passes, 1 lane): one fixed input against the reference C implementation — `tests/known_answers.rs` |
 | FrodoKEM-976-SHAKE (salted) | `frodo-kem-rs` | 0.10.0 | Transport key exchange | All 100 cases of the FrodoKEM team's KAT, with NIST's AES-CTR DRBG — `tests/known_answers.rs` |
-| HQC-192 | `hqc-kem` | **0.1.0-rc.0** | Transport key exchange | **Matches no published HQC release** (§3.1) — `tests/known_answers.rs` |
+| HQC-192 | `hqc-kem` | **0.1.0-rc.0** | Transport key exchange | Its own KAT only; **not shown to match a published HQC** (§3.1) — `tests/known_answers.rs` |
 | KEM combiner, handshake, record layer | **Ours** (`src/net/`) | — | Transport | Unit and integration tests (`tests/p2p.rs`); no formal analysis |
 | STARK prover and verifier | Plonky3 (`p3-*`) | 0.9.0-rc.2, pinned exactly | BTC claim proofs (disabled) | Own circuits tested against `sha2`, `ripemd`, `k256` (`tests/stark.rs`, `tests/hash160.rs`, `tests/claim*.rs`); proofs exchanged between serial and parallel builds (`tests/proof_exchange.rs`) |
 | Randomness | `getrandom` | 0.3.4 | Keys, nonces, handshake | OS entropy; not tested beyond use |
@@ -52,34 +52,46 @@ designers' bytes, inputs whole.
 
 ## 3. Findings
 
-### 3.1 HQC-192 matches no published HQC (transport)
+### 3.1 HQC-192 is unverified against any published HQC (transport)
 
-`hqc-kem 0.1.0-rc.0` was checked against the HQC team's reference KATs
-(gitlab.com/pqc-hqc/hqc): release v5.0.0 (commit `f46e542`) and release
-v5.1.0 (`06567cc`). From the same seeds:
+`hqc-kem 0.1.0-rc.0` was run through one KAT harness (`HqcKatRng` in
+`tests/known_answers.rs`: SHAKE256 of the seed and a `0x00` byte, read as
+one stream for key generation and then encapsulation) and compared with
+three KATs:
 
-* **v5.0.0:** no output matches in any of the 100 cases (public keys share
-  only their leading 32-byte seed; secret keys, ciphertexts and shared
-  secrets all differ).
-* **v5.1.0:** changes parameters, sampling and encodings; nothing matches.
-* **The crate's own KAT** (shipped in its package) matches the crate
-  exactly. It says it comes from reference commit `161cd4f` (2026-02-10),
-  which isn't in the published repository.
+* **The crate's own KAT** (shipped in its package, attributed to reference
+  commit `161cd4f`, 2026-02-10, which isn't in the published repository):
+  every output of all 100 cases matches.
+* **The HQC team's release v5.0.0** (gitlab.com/pqc-hqc/hqc, commit
+  `f46e542`), same seeds: every output of every case differs.
+* **Release v5.1.0** (`06567cc`): every output of every case differs.
 
-So the transport's HQC is an intermediate, unpublished HQC. Consequences:
+What this establishes is a byte mismatch under this harness, nothing more:
 
-* **Interoperability:** none outside BQPCoin, where both ends use the same
-  crate.
-* **Security:** unknown. The transport is a hybrid: its session key is
-  secure while either FrodoKEM or HQC is, and FrodoKEM matches its team's
-  KAT. A transport failure costs privacy, never funds.
-* **Recommendation:** before mainnet, move HQC to an implementation that
-  matches a published release (v5.1.0 or the eventual FIPS 207), or drop it
-  and rely on FrodoKEM alone. `tests/known_answers.rs` pins the current
-  state, so a crate update that changes it fails a test and is noticed.
+* **Not that the algorithm differs.** A reference KAT generator that
+  expands or consumes its seed differently would change every output just
+  as well. The per-release randomness mapping hasn't been documented, and
+  the vendored fixtures keep only digests of keys and ciphertexts, so
+  partial agreement (a shared prefix, say) can't be checked from them.
+* **Nothing about interoperability.** No key or ciphertext has been
+  exchanged with a reference implementation. Today both ends of every
+  connection run the same crate, so the network works either way.
+* **Security:** unknown, as for any implementation not shown to match its
+  specification. The transport is a hybrid: its session key is secure
+  while either FrodoKEM or HQC is, and FrodoKEM matches its team's KAT. A
+  transport failure costs privacy, never funds.
+
+**Recommendation:** before mainnet, either establish that the crate is a
+published HQC (document each release's KAT randomness mapping and match
+its KAT, or exchange serialized keys and ciphertexts with the reference
+implementation), or move to an implementation that is shown to match one
+(v5.1.0 or the eventual FIPS 207), or drop HQC and rely on FrodoKEM alone.
+`tests/known_answers.rs` pins the observed state, so a crate update that
+changes it fails a test and is noticed.
 
 ARCHITECTURE §5 previously described the HQC sizes as "from HQC v5 (the
-FIPS 207 draft)": the sizes are v5.0.0's, the algorithm isn't.
+FIPS 207 draft)": the sizes are v5.0.0's; whether the algorithm is, is the
+open question above.
 
 ### 3.2 What the vectors don't cover
 
@@ -136,8 +148,14 @@ advisories, yanked crates) and `cargo deny --locked check` (advisories,
 licenses, duplicate crates, sources) on every push, with a fresh advisory
 database, so a new advisory against a dependency fails CI, and so a
 release (docs/RELEASE.md requires the job). The lockfile pins every
-version; all 140 dependencies come from crates.io (`deny.toml` refuses
-other registries and git sources), and none is a wildcard version.
+version; `deny.toml` refuses registries other than crates.io, git sources
+and wildcard versions. The same job checks that the inventory below still
+matches `Cargo.lock` (`scripts/lockfile_inventory.py --check`):
+
+<!-- lockfile-inventory: generated by scripts/lockfile_inventory.py -->
+* **Packages in `Cargo.lock`:** 135: BQPCoin itself, 134 from crates.io. Every target and feature counts (dev-dependencies, the `parallel` feature, build scripts and proc-macros), not only what the node binary links.
+* **Crates at more than one version (16):** `block-buffer` 0.10.4 / 0.12.1, `cipher` 0.4.4 / 0.5.2, `const-oid` 0.9.6 / 0.10.3, `cpufeatures` 0.2.17 / 0.3.1, `crypto-common` 0.1.7 / 0.2.2, `der` 0.7.10 / 0.8.3, `digest` 0.10.7 / 0.11.3, `embedded-io` 0.4.0 / 0.6.1, `inout` 0.1.4 / 0.2.6, `keccak` 0.1.6 / 0.2.2, `num-bigint` 0.4.8 / 0.5.1, `rand_core` 0.6.4 / 0.10.1, `sha2` 0.10.9 / 0.11.0, `sha3` 0.10.9 / 0.12.0, `signature` 1.6.4 / 3.0.0, `syn` 2.0.119 / 3.0.10.
+<!-- /lockfile-inventory -->
 
 Triage when this check was added:
 
@@ -154,12 +172,12 @@ reason; adding one needs the same justification here.
 * **Licenses:** permissive only (MIT, Apache-2.0, Apache-2.0 WITH
   LLVM-exception, BSD-2/3-Clause, CC0, Unicode-3.0, Unlicense). BQPCoin
   itself has no license chosen yet and is `publish = false`.
-* **Duplicate versions** are reported, not refused: `digest`,
-  `block-buffer`, `crypto-common` and `cpufeatures` (RustCrypto's 0.10 →
-  0.11 generation change: SLH-DSA, SHAKE and the KEMs use 0.11, Argon2's
-  BLAKE2 0.10), `rand_core` 0.6/0.10, `num-bigint` 0.4/0.5 and `syn` 2/3.
-  None puts two implementations of one primitive in a consensus path:
-  consensus hashing is SHAKE256 from `shake` 0.1 only.
+* **Duplicate versions** (listed above) are reported, not refused. Most
+  are RustCrypto's generation change (`digest` 0.10 → 0.11 and the crates
+  around it: SLH-DSA, SHAKE and the KEMs are on the new one, Argon2's
+  BLAKE2, Plonky3 and the test-only `k256`/`sha2` on the old). None puts
+  two implementations of one primitive in a consensus path: consensus
+  hashing is SHAKE256 from `shake` 0.1 only.
 * **Not covered:** whether a crate's published source matches its
   repository, and review of the dependencies' code itself (e.g. with
   cargo-vet or cargo-crev). The cryptographic crates (§2) are the ones to
@@ -168,25 +186,53 @@ reason; adding one needs the same justification here.
 ## 6. Reproducing everything
 
 From a clean checkout, with Rust at least the `rust-version` in Cargo.toml
-(1.93):
+(1.93). Fetch the locked dependencies once; the known-answer tests then run
+offline (the vectors are vendored):
 
 ```bash
-cargo test --release --test known_answers
+cargo fetch --locked
 ```
 
 ```bash
-python3 scripts/extract_kats.py --out /tmp/kat-check && diff -r /tmp/kat-check tests/data/kat
+cargo test --locked --offline --release --test known_answers
+```
+
+The whole suite:
+
+```bash
+cargo test --locked --release
+```
+
+Re-extracting the vectors from their pinned sources and comparing them
+with the vendored ones (downloads about 70 MB from GitHub and GitLab; the
+HQC crate's own KAT is read from the cargo registry, so after `cargo
+fetch`). Every source is checked against its pinned SHA-256, and the output
+is deterministic, so the `diff` is empty unless a vendored file differs from
+what its sources give:
+
+```bash
+python3 scripts/extract_kats.py --cache /tmp/kat-sources --out /tmp/kat-check
 ```
 
 ```bash
-cargo test --release
+diff -r /tmp/kat-check tests/data/kat
 ```
 
-The supply-chain checks need the two tools (CI pins cargo-audit 0.23.0 and
-cargo-deny 0.22.3):
+The extraction's own checks (cache keyed by URL, digests enforced; no
+network):
 
 ```bash
-cargo install --locked cargo-audit cargo-deny
+python3 scripts/extract_kats.py selftest
+```
+
+The supply-chain checks, with the tool versions CI uses:
+
+```bash
+cargo install --locked cargo-audit --version 0.23.0
+```
+
+```bash
+cargo install --locked cargo-deny --version 0.22.3
 ```
 
 ```bash
@@ -198,10 +244,11 @@ cargo deny --locked check
 ```
 
 ```bash
-python3 scripts/reference_vectors.py --check tests/vectors.rs
+python3 scripts/lockfile_inventory.py --check docs/REVIEW.md
 ```
 
-The extraction downloads about 70 MB from GitHub and GitLab and reads the
-HQC crate's own KAT from the local cargo registry (`cargo fetch` first). Its
-output is deterministic, so the `diff` is empty unless a vendored vector
-differs from its source.
+The consensus reference values:
+
+```bash
+python3 scripts/reference_vectors.py --check tests/vectors.rs
+```

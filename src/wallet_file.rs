@@ -101,7 +101,11 @@ impl Drop for WalletFile {
     }
 }
 
-fn derive_key(
+/// The key that seals a wallet file's secrets: Argon2id v0x13, 32 bytes,
+/// no secret or associated data. Public only so tests/known_answers.rs can
+/// check the wallet's own derivation against an independent implementation.
+#[doc(hidden)]
+pub fn derive_key(
     passphrase: &[u8],
     salt: &[u8; 32],
     kdf: KdfParams,

@@ -1,6 +1,7 @@
 {
  "provenance": {
   "file": "hqc-kem-0.1.0-rc.0/kat/hqc-3.rsp (crates.io package)",
+  "license": "MIT OR Apache-2.0 (the package's Cargo.toml; it ships no license text)",
   "sha256": "edbb4725ddc4e882fea460c9d04ca6499266be3d6cacd2909c05c744fc45901b"
  },
  "tests": [

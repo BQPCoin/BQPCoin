@@ -1,5 +1,6 @@
 {
  "provenance": {
+  "license": "Apache-2.0",
   "sha256": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
   "url": "https://raw.githubusercontent.com/C2SP/wycheproof/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1/chacha20_poly1305_test.json"
  },

@@ -1,5 +1,6 @@
 {
  "provenance": {
+  "license": "Public domain",
   "sha256": "ba3f3d1e70fe73c666bede150ca7dbd0f332fc02959fe5178f8de8141b712b14",
   "url": "https://gitlab.com/pqc-hqc/hqc/-/raw/f46e54222ffb76706678a9ec8a43cd2188a12ab1/kats/ref/hqc-3/PQCkemKAT_4602.rsp"
  },

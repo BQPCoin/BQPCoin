@@ -1427,9 +1427,10 @@ Notes on the choices:
   48 B larger than eFrodoKEM, but safe even if a key were accidentally
   reused.
 * **HQC sizes** are HQC v5.0.0's. They replace the round-4 figures this
-  document gave earlier. The algorithm isn't any published HQC: the crate
-  matches neither v5.0.0's nor v5.1.0's reference KATs, only its own (see
-  "Implementation risks" below and docs/REVIEW.md §3.1).
+  document gave earlier. Whether the crate's algorithm is a published HQC
+  is unverified: it passes its own KAT, while v5.0.0's and v5.1.0's KATs
+  differ under our test harness (see "Implementation risks" below and
+  docs/REVIEW.md §3.1).
 * **ChaCha20-Poly1305** is a symmetric primitive with no algebraic trapdoor.
   256-bit keys leave 128-bit security against Grover.
 
@@ -1505,17 +1506,20 @@ signatures. That is acceptable for long-lived peer connections.
 * **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10 and HQC from
   `hqc-kem` **0.1.0-rc.0** (pinned exactly). Both are pure Rust, by the same
   author. **Neither has had an independent audit**, and I have not verified
-  their constant-time behaviour.
-* **Known answers** (`tests/known_answers.rs`, docs/REVIEW.md). FrodoKEM-
-  976-SHAKE matches all 100 cases of the FrodoKEM team's KAT. **HQC-192
-  matches no published HQC:** from the HQC team's own seeds, no output of
-  any of 100 cases matches release v5.0.0 or v5.1.0; only the KAT the crate
-  ships, from an unpublished reference commit. The session key stays
-  secure while either KEM is, and a transport failure costs privacy, not
-  funds; but before mainnet HQC should move to an implementation of a
-  published release (or the transport rely on FrodoKEM alone). **[open]** The Fujisaki–Okamoto
-  implicit-rejection paths in particular need dudect-style testing before
-  mainnet. **[open]**
+  their constant-time behaviour. The Fujisaki–Okamoto implicit-rejection
+  paths in particular need dudect-style testing before mainnet. **[open]**
+* **Known answers** (`tests/known_answers.rs`, docs/REVIEW.md §3.1).
+  FrodoKEM-976-SHAKE matches all 100 cases of the FrodoKEM team's KAT.
+  **HQC-192 is unverified against any published HQC:** it passes the KAT
+  the crate ships (from a reference commit that isn't public), while the
+  HQC team's v5.0.0 and v5.1.0 KATs differ in every output under our
+  harness. That may be a different algorithm or only a different way of
+  turning a KAT seed into randomness; interoperability with another
+  implementation hasn't been tested. The session key stays secure while
+  either KEM is, and a transport failure costs privacy, not funds; but
+  before mainnet HQC should be shown to match a published release (or move
+  to an implementation that does, or the transport rely on FrodoKEM
+  alone). **[open]**
 * **Constant-time behaviour at source level.** Both crates' FO checks are
   written to be constant-time: `hqc-kem` compares the re-encryption with
   `ctutils::CtEq` and selects the implicit-rejection key with `CtSelect`;
@@ -3236,8 +3240,8 @@ path. That is a policy outcome for the snapshot **[decision]**.
    from the address index's random writes).
 9. **Independent review of the cryptography,** prepared in docs/REVIEW.md
    (an inventory, known-answer tests for every primitive, findings, and
-   what hasn't been checked): above all HQC-192, which matches no published
-   HQC (§5), and constant-time testing of the KEMs (§5).
+   what hasn't been checked): above all HQC-192, not yet shown to match a
+   published HQC (§5), and constant-time testing of the KEMs (§5).
 10. **Side-channel hardening of the claim prover** (§6). Its secp256k1
     arithmetic uses variable-time big integers, branches on scalar bits
     and indexes tables by secret windows. It must be constant-time before

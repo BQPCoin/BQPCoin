@@ -221,9 +221,12 @@ fn chacha20_poly1305() {
     assert!(checked >= 300);
 }
 
-/// Argon2id version 0x13: RFC 9106's vector (with a secret and associated
-/// data), and the eight hashes the reference implementation's test.c
-/// checks, the parameters the wallet uses (no secret, no data) among them.
+/// The Argon2id primitive (version 0x13), run directly through the crate:
+/// RFC 9106's vector (m = 32 KiB, t = 3, p = 4, with a secret and associated
+/// data), and the eight hashes the reference implementation's test.c checks
+/// (no secret or data; m = 64 MiB with t = 1, 2 or 4, and smaller m). None
+/// uses the wallet's default parameters: `wallet_key_derivation` below
+/// covers those, through the wallet's own code.
 #[test]
 fn argon2id() {
     use argon2::{Algorithm, Argon2, AssociatedData, ParamsBuilder, Version};
@@ -263,6 +266,31 @@ fn argon2id() {
         .unwrap();
         assert_eq!(out.to_vec(), hex(&t["tag"]), "{t}");
     }
+}
+
+/// The wallet's own key derivation (`wallet_file::derive_key`) with its
+/// default parameters, `KdfParams::DEFAULT` (64 MiB, 3 passes, 1 lane).
+/// The expected key was computed independently, with the P-H-C reference C
+/// implementation (as bundled by argon2-cffi-bindings 26.2.0, through
+/// argon2-cffi 23.1.0's `hash_secret_raw`, type ID, version 19, 32 bytes),
+/// which reproduces test.c's (t = 2, 64 MiB) vector `09316115…` too.
+#[test]
+fn wallet_key_derivation() {
+    use bqpcoin::wallet_file::{KdfParams, derive_key};
+    assert_eq!(
+        (
+            KdfParams::DEFAULT.m_cost,
+            KdfParams::DEFAULT.t_cost,
+            KdfParams::DEFAULT.p_cost
+        ),
+        (65_536, 3, 1)
+    );
+    let salt: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let key = derive_key(b"correct horse battery staple", &salt, KdfParams::DEFAULT).unwrap();
+    assert_eq!(
+        key.to_vec(),
+        from_hex("6ed12d7d594a6ae56c7ad1725982ae0d41317bd2b239dd1e0916d913d4da0757").unwrap()
+    );
 }
 
 /// NIST's deterministic random bit generator for KAT files (AES-256 in CTR
@@ -365,8 +393,11 @@ fn frodokem_976_shake() {
     }
 }
 
-/// The KAT generator HQC's reference implementation uses: SHAKE256 of the
-/// case's seed and a 0x00 domain byte.
+/// The KAT randomness this harness uses: SHAKE256 of the case's seed and a
+/// 0x00 domain byte, read as one stream for key generation and then
+/// encapsulation. It reproduces the KAT the crate ships; whether it is how
+/// the v5.0.0 and v5.1.0 reference KAT generators expand their seeds hasn't
+/// been established (see the test below).
 struct HqcKatRng(shake::Shake256Reader);
 
 impl HqcKatRng {
@@ -415,15 +446,20 @@ fn hqc_case(seed: &[u8]) -> (String, String, String, Vec<u8>) {
     )
 }
 
-/// HQC-192, the transport's code-based KEM, against the HQC team's own
-/// reference KATs, releases v5.0.0 and v5.1.0: from the same seeds, the
-/// crate matches neither in any of the 100 cases, in any output (public key,
-/// secret key, ciphertext or shared secret; v5.0.0's public keys share only
-/// their leading 32-byte seed). It matches only the KAT it ships, which it
-/// says comes from reference commit 161cd4f (2026-02-10), not in the
-/// published repository. So the transport's HQC isn't a published HQC:
-/// docs/REVIEW.md records it. This test pins that state, so a crate update
-/// that changes it (for better or worse) is noticed.
+/// HQC-192, the transport's code-based KEM. What this establishes:
+///
+/// * the crate reproduces, in every output of all 100 cases, the KAT it
+///   ships (which it attributes to reference commit 161cd4f, 2026-02-10,
+///   not in the published repository);
+/// * run through this harness from the same seeds, its outputs differ from
+///   the HQC team's v5.0.0 and v5.1.0 KATs in every output of every case.
+///
+/// What it doesn't establish: that the crate's algorithm differs from those
+/// releases (a KAT generator that expands or consumes its seed differently
+/// would change every output too), or anything about interoperability, which
+/// would need keys and ciphertexts exchanged with a reference
+/// implementation. docs/REVIEW.md §3.1 records this as open. The test pins
+/// the observed state, so a crate update that changes it is noticed.
 #[test]
 fn hqc_192_against_the_reference_kats() {
     let v500 = load("hqc192_v5.0.0.json");
@@ -444,7 +480,7 @@ fn hqc_192_against_the_reference_kats() {
         assert_eq!(sk, field(&k[i], "skSha256"), "crate count {i}: sk");
         assert_eq!(ct, field(&k[i], "ctSha256"), "crate count {i}: ct");
         assert_eq!(ss, hex(&k[i]["ss"]), "crate count {i}: ss");
-        // The published releases: nothing matches.
+        // The published releases, under this harness: nothing matches.
         for (name, r) in [("v5.0.0", &a[i]), ("v5.1.0", &b[i])] {
             let (pk, sk, ct, ss) = hqc_case(&hex(&r["seed"]));
             assert_ne!(pk, field(r, "pkSha256"), "{name} count {i}: pk now matches");

@@ -207,6 +207,7 @@
   }
  ],
  "provenance": {
+  "license": "NIST software notice (US public domain; keep the notice, acknowledge NIST)",
   "sha256": "a9348d17e009cad62a2baa70160353f5bca936a27116f60dd5811f39b91c6991",
   "url": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SHAKE-256-FIPS202/internalProjection.json"
  }

@@ -1,5 +1,6 @@
 {
  "provenance": {
+  "license": "MIT",
   "sha256": "e29858b32dbd88f926e2a45d3d464812642e1df7cd45fcf9c3db4b4c683f45f0",
   "url": "https://raw.githubusercontent.com/microsoft/PQCrypto-LWEKE/c7554115289771c547010c7b27e54b0fd4d6575d/FrodoKEM/KAT/PQCkemKAT_31296_shake.rsp"
  },

@@ -67,10 +67,12 @@
  ],
  "provenance": {
   "kat": {
+   "license": "CC0-1.0 OR Apache-2.0",
    "sha256": "ba05643e504fc5778dda99e2d9f42ebe7d22ebb3923cc719fd591b1b14a8d28d",
    "url": "https://raw.githubusercontent.com/P-H-C/phc-winner-argon2/f57e61e19229e23c4445b85494dbf7c07de721cb/kats/argon2id"
   },
   "test.c": {
+   "license": "CC0-1.0 OR Apache-2.0",
    "sha256": "ec518844e823fb6a1bd38f79f2b5d1bbddf23f490c0a343c450aa8e3f5af5988",
    "url": "https://raw.githubusercontent.com/P-H-C/phc-winner-argon2/f57e61e19229e23c4445b85494dbf7c07de721cb/src/test.c"
   }
