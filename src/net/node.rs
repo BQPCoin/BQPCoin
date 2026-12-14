@@ -2878,6 +2878,12 @@ impl Node {
         f(&self.shared.lock())
     }
 
+    /// Have the chain follow these addresses in its wallet index
+    /// ([`Chain::watch`]); returns how many were new.
+    pub fn watch_addresses(&self, addrs: impl IntoIterator<Item = Address>) -> usize {
+        self.shared.lock().chain.watch(addrs)
+    }
+
     /// Add a transaction to the local mempool and announce it.
     pub fn submit_tx(&self, tx: Transaction) -> Result<Hash512, MempoolError> {
         let txid = {

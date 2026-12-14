@@ -129,9 +129,21 @@ fn lock_wait(n: &Arc<Node>, limit: Duration) -> Option<Duration> {
     rx.recv_timeout(limit).ok()
 }
 
+/// An RPC call on another thread: `Some(result)` if it answered within
+/// `limit`.
+fn rpc_within(r: &Arc<Rpc>, method: &'static str, limit: Duration) -> Option<Value> {
+    let (tx, rx) = channel();
+    let r = r.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(r.ok(method, json!([])));
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 /// While `send` is paused between drafting and signing, the chain lock is
-/// free and a block is mined; the payment then signs and is admitted (its
-/// input is still unspent).
+/// free and a block is mined, and RPC methods that don't use the wallet
+/// answer (they never wait for it); the payment then signs and is admitted
+/// (its input is still unspent).
 #[test]
 fn send_signs_with_the_chain_free() {
     let (n, r, _) = funded("send-free");
@@ -143,9 +155,15 @@ fn send_signs_with_the_chain_free() {
     paused.recv_timeout(Duration::from_secs(30)).unwrap();
     let waited = lock_wait(&n, Duration::from_secs(5));
     let mined = waited.map(|_| n.mine_block(other(b"miner")).unwrap());
+    let count = rpc_within(&r, "getblockcount", Duration::from_secs(5));
     release.send(()).unwrap();
     let txid = send.join().unwrap().unwrap();
     assert!(waited.is_some(), "the chain lock was held while signing");
+    assert_eq!(
+        count,
+        Some(json!(4)),
+        "getblockcount waited for the wallet while it signed"
+    );
     assert!(mined.is_some());
     assert_eq!(n.tip().0, 4, "a block was mined during signing");
     let pool = r.ok("getrawmempool", json!([]));

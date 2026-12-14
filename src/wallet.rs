@@ -339,6 +339,28 @@ pub struct WalletPublic {
     pub preimage_hashes: Vec<[u8; 32]>,
 }
 
+/// A chain's answer to [`Wallet::discover_coherent`]: which of the
+/// addresses asked about may hold outputs, at which tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainView {
+    pub tip: crate::hash::Hash512,
+    pub funded: HashSet<Address>,
+}
+
+/// How [`Wallet::discover_coherent`] asks the chain: given the tip of its
+/// last answer (if any) and some addresses, which of them may hold outputs,
+/// or `None` if the tip has moved since.
+pub type ViewFn<'a> =
+    dyn FnMut(Option<&crate::hash::Hash512>, &[Address]) -> Option<ChainView> + 'a;
+
+/// Where a discovery scan has got to: the next index to look at, and the
+/// highest funded index seen.
+#[derive(Debug, Default, Clone, Copy)]
+struct Scan {
+    index: u32,
+    last_used: Option<u32>,
+}
+
 pub struct Wallet {
     scheme: SigScheme,
     id: crate::hash::Hash512,
@@ -356,6 +378,10 @@ pub struct Wallet {
     by_key: HashMap<PublicKey, u32>,
     /// Tracked policies, by address.
     descriptors: HashMap<Address, Descriptor>,
+    /// Every address the wallet asks the chain about (its keys' and its
+    /// policies'), in the order it gained them: a node watches the ones
+    /// added since it last looked ([`Self::watch_since`]).
+    watch_log: Vec<Address>,
     /// Hashes of the preimages the wallet knows (the preimages themselves
     /// are secrets).
     preimage_hashes: HashSet<[u8; 32]>,
@@ -395,6 +421,7 @@ impl Wallet {
             by_address: HashMap::new(),
             by_key: HashMap::new(),
             descriptors: HashMap::new(),
+            watch_log: vec![],
             preimage_hashes: HashSet::new(),
             secrets: Some(Secrets {
                 seed,
@@ -417,17 +444,17 @@ impl Wallet {
             next_index: p.next_index,
             by_address: HashMap::new(),
             by_key: HashMap::new(),
-            descriptors: p
-                .descriptors
-                .into_iter()
-                .map(|d| (d.address(), d))
-                .collect(),
+            descriptors: HashMap::new(),
+            watch_log: vec![],
             preimage_hashes: p.preimage_hashes.into_iter().collect(),
             secrets: None,
             signing_state: None,
         };
         for (i, pk) in p.keys {
             w.add_public(i, pk);
+        }
+        for d in p.descriptors {
+            w.add_descriptor(d);
         }
         w
     }
@@ -450,7 +477,9 @@ impl Wallet {
     }
 
     fn add_public(&mut self, index: u32, pk: PublicKey) {
-        self.by_address.insert(pk.address(), index);
+        if self.by_address.insert(pk.address(), index).is_none() {
+            self.watch_log.push(pk.address());
+        }
         self.by_key.insert(pk.clone(), index);
         self.pubs.insert(index, pk);
     }
@@ -625,9 +654,15 @@ impl Wallet {
             self.derive(index)?;
             self.issued(index);
         }
+        Ok(self.add_descriptor(d.clone()))
+    }
+
+    fn add_descriptor(&mut self, d: Descriptor) -> Address {
         let addr = d.address();
-        self.descriptors.insert(addr, d.clone());
-        Ok(addr)
+        if self.descriptors.insert(addr, d).is_none() && !self.by_address.contains_key(&addr) {
+            self.watch_log.push(addr);
+        }
+        addr
     }
 
     /// The tracked policy at `addr`.
@@ -642,6 +677,27 @@ impl Wallet {
 
     pub fn policy_addresses(&self) -> HashSet<Address> {
         self.descriptors.keys().copied().collect()
+    }
+
+    /// Every address the wallet asks the chain about: its keys' and its
+    /// tracked policies'. A node keeps these watched
+    /// ([`Chain::watch`]) so the wallet's queries read its index.
+    pub fn watch_set(&self) -> HashSet<Address> {
+        let mut a = self.addresses();
+        a.extend(self.descriptors.keys().copied());
+        a
+    }
+
+    /// How many addresses [`Self::watch_set`] holds. It only grows (keys
+    /// and descriptors are added, never removed).
+    pub fn watch_len(&self) -> usize {
+        self.watch_log.len()
+    }
+
+    /// The addresses gained after the first `n` (in the order gained): what
+    /// a node that watched `n` of them still has to watch.
+    pub fn watch_since(&self, n: usize) -> &[Address] {
+        &self.watch_log[n.min(self.watch_log.len())..]
     }
 
     /// Remember a hashlock preimage; returns its hash.
@@ -1259,34 +1315,110 @@ impl Wallet {
     /// say how many addresses were handed out. At least `keys` keys are
     /// derived regardless. Repeatable: keys the wallet has aren't derived
     /// again, so after more of the chain arrives it continues from where
-    /// funds now appear (a rescan). `funded` is usually a snapshot of the
-    /// chain's funded addresses ([`Chain::funded_addresses`]), so no chain
-    /// lock is held while keys derive. Returns how many keys the wallet has.
+    /// funds now appear (a rescan). `funded` is usually a
+    /// lookup the chain answers without a pass ([`Chain::may_be_funded`]),
+    /// taking its lock for each lookup but never while keys derive. Returns
+    /// how many keys the wallet has.
     pub fn discover(
         &mut self,
         funded: &dyn Fn(&Address) -> bool,
         gap: u32,
         keys: u32,
     ) -> Result<u32, WalletError> {
-        let mut last_used: Option<u32> = None;
-        let mut index = 0u32;
+        let mut scan = Scan::default();
+        self.discover_from(&mut scan, funded, gap, keys, &mut vec![])?;
+        Ok(self.pubs.len() as u32)
+    }
+
+    /// Carry a discovery scan on from `scan`: look at each index in turn,
+    /// deriving keys up to `gap` past the last funded one (and at least
+    /// `keys`), and every key already derived in the contiguous prefix
+    /// beyond that too, so a funded key the wallet already has moves the
+    /// issuance cursor and the lookahead whatever the gap. Keys it derives
+    /// are added to `fresh`.
+    fn discover_from(
+        &mut self,
+        scan: &mut Scan,
+        funded: &dyn Fn(&Address) -> bool,
+        gap: u32,
+        keys: u32,
+        fresh: &mut Vec<u32>,
+    ) -> Result<(), WalletError> {
         loop {
-            let end = match last_used {
+            let end = match scan.last_used {
                 Some(u) => u.saturating_add(gap),
                 None => gap.saturating_sub(1),
             }
             .max(keys.saturating_sub(1));
-            if index > end {
-                break;
+            let have = self.pubs.contains_key(&scan.index);
+            if scan.index > end && !have {
+                return Ok(());
             }
-            self.derive(index)?;
-            if funded(&self.pubs[&index].address()) {
-                last_used = Some(index);
-                self.issued(index);
+            if !have {
+                self.derive(scan.index)?;
+                fresh.push(scan.index);
             }
-            index += 1;
+            if funded(&self.pubs[&scan.index].address()) {
+                scan.last_used = Some(scan.last_used.map_or(scan.index, |u| u.max(scan.index)));
+                self.issued(scan.index);
+            }
+            match scan.index.checked_add(1) {
+                Some(i) => scan.index = i,
+                None => return Ok(()),
+            }
         }
-        Ok(self.pubs.len() as u32)
+    }
+
+    /// [`Self::discover`] with every gap decision made against one coherent
+    /// view of the chain. Keys derive with no chain access. `view` answers,
+    /// under one lock, which of the addresses it is given may hold outputs,
+    /// and at which tip: given the tip of its last answer, it answers for
+    /// just the newly derived keys if the chain is still there, and `None`
+    /// if it has moved, when it is asked again for every derived key. So on
+    /// a still chain each address is asked about once, and the answers all
+    /// hold at one tip. Discovery carries on from the lowest key a new
+    /// answer shows funded (from the start, if a new tip changed any), and
+    /// stops once an answer changes nothing: the gap it stops at then holds
+    /// against a single state of the chain, even if blocks arrived
+    /// meanwhile. A key taken as used by an older answer only keeps the
+    /// issuance cursor past it. Returns how many keys the wallet has.
+    pub fn discover_coherent(
+        &mut self,
+        view: &mut ViewFn<'_>,
+        gap: u32,
+        keys: u32,
+    ) -> Result<u32, WalletError> {
+        let mut seen: HashSet<Address> = HashSet::new();
+        let mut tip: Option<crate::hash::Hash512> = None;
+        let mut scan = Scan::default();
+        loop {
+            let mut fresh = vec![];
+            self.discover_from(&mut scan, &|a| seen.contains(a), gap, keys, &mut fresh)?;
+            let new: Vec<Address> = fresh.iter().map(|i| self.pubs[i].address()).collect();
+            match tip.as_ref().and_then(|t| view(Some(t), &new)) {
+                // Same tip: only the new keys were asked about.
+                Some(v) => {
+                    tip = Some(v.tip);
+                    let lowest = v.funded.iter().filter_map(|a| self.by_address.get(a)).min();
+                    match lowest {
+                        None => return Ok(self.pubs.len() as u32),
+                        Some(&i) => scan.index = scan.index.min(i),
+                    }
+                    seen.extend(v.funded);
+                }
+                // First answer, or the chain moved: every key, afresh.
+                None => {
+                    let all: Vec<Address> = self.pubs.values().map(|k| k.address()).collect();
+                    let v = view(None, &all).expect("a view without a tip always answers");
+                    tip = Some(v.tip);
+                    if v.funded == seen {
+                        return Ok(self.pubs.len() as u32);
+                    }
+                    seen = v.funded;
+                    scan = Scan::default();
+                }
+            }
+        }
     }
 
     pub fn primary_address(&self) -> Address {

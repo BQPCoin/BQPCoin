@@ -242,6 +242,20 @@ pub struct Chain {
     /// Active chain: `active[h]` is the hash of the block at height `h`.
     active: Vec<Hash512>,
     utxos: HashMap<OutPoint, UtxoEntry>,
+    /// The wallet index: each watched address (see [`Self::watch`]) with its
+    /// unspent outputs, kept in step with `utxos`. Its size follows the
+    /// watched addresses' outputs, not the whole set.
+    watched: HashMap<Address, HashSet<OutPoint>>,
+    /// How many unspent outputs pay each address fingerprint (an address's
+    /// first 8 bytes): whether an address may hold anything, without a
+    /// pass. Watching an address no one has paid then needs no pass, and a
+    /// wallet's discovery asks it directly.
+    funded: HashMap<u64, u32>,
+    /// Full passes over the UTXO set made by [`Self::utxos_for`] because an
+    /// address asked about wasn't watched.
+    full_scans: std::sync::atomic::AtomicU64,
+    watch_passes: u64,
+    watch_lookups: u64,
     /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
     /// Their tags differ (`BQPCOIN/snapshot-nullifier/v1`,
     /// `BQPCOIN/lms-leaf/v1`), so the two kinds never collide.
@@ -322,6 +336,11 @@ impl Chain {
             entries: HashMap::new(),
             active: vec![],
             utxos: HashMap::new(),
+            watched: HashMap::new(),
+            funded: HashMap::new(),
+            full_scans: std::sync::atomic::AtomicU64::new(0),
+            watch_passes: 0,
+            watch_lookups: 0,
             nullifiers: HashSet::new(),
             store,
             pending_blocks: HashMap::new(),
@@ -351,6 +370,16 @@ impl Chain {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
                 chain.utxos = snap.utxos;
+                // Sized for one address per output and trimmed after, so
+                // filling it never rehashes.
+                chain.funded = HashMap::with_capacity(chain.utxos.len());
+                for u in chain.utxos.values() {
+                    *chain
+                        .funded
+                        .entry(address_fingerprint(&u.output.address))
+                        .or_insert(0) += 1;
+                }
+                chain.funded.shrink_to_fit();
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
@@ -437,13 +466,36 @@ impl Chain {
     }
 
     fn utxo_insert(&mut self, op: OutPoint, e: UtxoEntry) {
-        self.utxos.insert(op, e);
+        if let Some(ops) = self.watched.get_mut(&e.output.address) {
+            ops.insert(op);
+        }
+        if let Some(old) = self.utxos.insert(op, e) {
+            // Never in practice (outpoints are unique), but the counts must
+            // follow the set exactly.
+            self.unfund(&old.output.address);
+        }
+        let a = self.utxos[&op].output.address;
+        *self.funded.entry(address_fingerprint(&a)).or_insert(0) += 1;
         self.dirty_utxos.insert(op);
     }
 
     fn utxo_remove(&mut self, op: &OutPoint) -> Option<UtxoEntry> {
         self.dirty_utxos.insert(*op);
-        self.utxos.remove(op)
+        let e = self.utxos.remove(op)?;
+        if let Some(ops) = self.watched.get_mut(&e.output.address) {
+            ops.remove(op);
+        }
+        self.unfund(&e.output.address);
+        Some(e)
+    }
+
+    fn unfund(&mut self, a: &Address) {
+        let fp = address_fingerprint(a);
+        let n = self.funded.get_mut(&fp).expect("counted when added");
+        *n -= 1;
+        if *n == 0 {
+            self.funded.remove(&fp);
+        }
     }
 
     fn nullify(&mut self, nullifier: Hash512) {
@@ -714,7 +766,104 @@ impl Chain {
         self.utxos.values().map(|u| u.output.address).collect()
     }
 
+    /// Might `a` hold an unspent output? Never false when it does; true
+    /// when it doesn't only if another funded address shares its first 8
+    /// bytes (odds about n/2^64 for n funded addresses). For a wallet's
+    /// discovery: an address taken as used by such a match only moves its
+    /// issuance cursor on.
+    pub fn may_be_funded(&self, a: &Address) -> bool {
+        self.funded.contains_key(&address_fingerprint(a))
+    }
+
+    /// Follow these addresses in the wallet index, so [`Self::utxos_for`]
+    /// finds their outputs without a pass over the whole set. Addresses
+    /// already watched cost a lookup, and so do new ones no one has paid
+    /// ([`Self::may_be_funded`]); new ones that may hold outputs cost one
+    /// pass over the set between them. Returns how many were new.
+    pub fn watch(&mut self, addrs: impl IntoIterator<Item = Address>) -> usize {
+        let mut examined = 0u64;
+        let new: HashSet<Address> = addrs
+            .into_iter()
+            .inspect(|_| examined += 1)
+            .filter(|a| !self.watched.contains_key(a))
+            .collect();
+        self.watch_lookups += examined;
+        for a in &new {
+            self.watched.insert(*a, HashSet::new());
+        }
+        let paid: HashSet<Address> = new
+            .iter()
+            .filter(|a| self.may_be_funded(a))
+            .copied()
+            .collect();
+        if !paid.is_empty() {
+            self.watch_passes += 1;
+            for (op, u) in &self.utxos {
+                if paid.contains(&u.output.address) {
+                    self.watched.get_mut(&u.output.address).unwrap().insert(*op);
+                }
+            }
+        }
+        new.len()
+    }
+
+    /// How many times [`Self::watch`] passed over the whole set.
+    pub fn watch_passes(&self) -> u64 {
+        self.watch_passes
+    }
+
+    /// How many addresses [`Self::watch`] has been given in all (each a
+    /// lookup), new or already watched.
+    pub fn watch_lookups(&self) -> u64 {
+        self.watch_lookups
+    }
+
+    /// Is this address in the wallet index?
+    pub fn is_watched(&self, addr: &Address) -> bool {
+        self.watched.contains_key(addr)
+    }
+
+    /// How many addresses the wallet index follows.
+    pub fn watched_count(&self) -> usize {
+        self.watched.len()
+    }
+
+    /// How many times [`Self::utxos_for`] had to pass over the whole UTXO
+    /// set because it was asked about an address not watched.
+    pub fn full_scans(&self) -> u64 {
+        self.full_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The unspent outputs paying any of `addrs`, in no particular order.
+    /// When every address is watched this reads the wallet index, in time
+    /// following their outputs; otherwise it passes over the whole set
+    /// (counted by [`Self::full_scans`]), so the answer never depends on
+    /// what was watched, only its speed does.
     pub fn utxos_for<'a>(
+        &'a self,
+        addrs: &'a HashSet<Address>,
+    ) -> Box<dyn Iterator<Item = (&'a OutPoint, &'a UtxoEntry)> + 'a> {
+        if addrs.iter().all(|a| self.watched.contains_key(a)) {
+            Box::new(
+                addrs
+                    .iter()
+                    .flat_map(move |a| self.watched[a].iter().map(move |op| (op, &self.utxos[op]))),
+            )
+        } else {
+            self.full_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::new(
+                self.utxos
+                    .iter()
+                    .filter(|(_, u)| addrs.contains(&u.output.address)),
+            )
+        }
+    }
+
+    /// [`Self::utxos_for`] by a pass over the whole set, ignoring the wallet
+    /// index: what the index must agree with. For tests and measurements.
+    #[doc(hidden)]
+    pub fn utxos_for_by_scan<'a>(
         &'a self,
         addrs: &'a HashSet<Address>,
     ) -> impl Iterator<Item = (&'a OutPoint, &'a UtxoEntry)> + 'a {
@@ -1677,4 +1826,9 @@ pub fn genesis_block(params: &Params) -> Block {
         },
         txs: vec![coinbase],
     }
+}
+
+/// An address's first 8 bytes, as [`Chain::may_be_funded`] keys it.
+pub fn address_fingerprint(a: &Address) -> u64 {
+    u64::from_le_bytes(a.0.as_bytes()[..8].try_into().unwrap())
 }

@@ -142,6 +142,9 @@ struct WalletHandle {
     kdf: KdfParams,
     loaded: Option<(WalletFile, Wallet)>,
     relock_at: Option<Instant>,
+    /// How many of the loaded wallet's addresses the chain was last asked
+    /// to watch ([`Wallet::watch_len`]).
+    watched: usize,
 }
 
 impl WalletHandle {
@@ -151,6 +154,7 @@ impl WalletHandle {
             kdf,
             loaded: None,
             relock_at: None,
+            watched: 0,
         };
         let path = dir.join(WALLET_FILE);
         if path.exists() {
@@ -218,8 +222,22 @@ impl WalletHandle {
             self.kdf,
         )?;
         self.loaded = Some((file, wallet));
+        self.watched = 0;
         self.lock();
         Ok(())
+    }
+
+    /// Keep the chain watching every address of the loaded wallet, so its
+    /// queries read the wallet index rather than the whole UTXO set. Passes
+    /// only the addresses gained since the last call, and takes the chain's
+    /// lock only when there are some.
+    fn keep_watched(&mut self, node: &Node) {
+        if let Some((_, w)) = &self.loaded
+            && w.watch_len() != self.watched
+        {
+            node.watch_addresses(w.watch_since(self.watched).iter().copied());
+            self.watched = w.watch_len();
+        }
     }
 }
 
@@ -682,7 +700,16 @@ pub const METHODS: &[(&str, &str)] = &[
 fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
     let p = Params(p);
     let node = &ctx.node;
-    let wallet = || ctx.wallet.lock().unwrap_or_else(|e| e.into_inner());
+    // Every use of the wallet takes it through here: its addresses are
+    // watched on the same guard the method then reads with, so its queries
+    // read the chain's wallet index. (A method that adds addresses and then
+    // queries them watches them again itself; `rescanwallet` does.) Methods
+    // that don't use the wallet never wait for it.
+    let wallet = || {
+        let mut g = ctx.wallet.lock().unwrap_or_else(|e| e.into_inner());
+        g.keep_watched(node);
+        g
+    };
     match method {
         "help" => Ok(json!(
             METHODS
@@ -942,6 +969,8 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let mut w = wallet();
             let n = discover(node, w.get_mut()?, keys)?;
             w.save()?;
+            // Watch the keys discovery added before the balance reads them.
+            w.keep_watched(node);
             let wallet = w.get()?;
             Ok(json!({
                 "keys": n,
@@ -1321,12 +1350,31 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
     }
 }
 
-/// Run discovery for `wallet` against one snapshot of the chain's funded
-/// addresses: the node's lock is held only to take the snapshot, not while
-/// keys derive.
+/// Run discovery for `wallet`. Keys derive with no lock held; each answer
+/// comes from one lock, for the new keys while the tip stays where it was
+/// and for all of them when it moves ([`Wallet::discover_coherent`],
+/// [`crate::chain::Chain::may_be_funded`]).
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
-    let funded = node.with_state(|s| s.chain.funded_addresses());
-    Ok(wallet.discover(&|a| funded.contains(a), RESTORE_GAP, keys)?)
+    Ok(wallet.discover_coherent(
+        &mut |since, addrs| {
+            node.with_state(|s| {
+                let tip = s.chain.tip();
+                if since.is_some_and(|t| *t != tip) {
+                    return None;
+                }
+                Some(crate::wallet::ChainView {
+                    tip,
+                    funded: addrs
+                        .iter()
+                        .filter(|a| s.chain.may_be_funded(a))
+                        .copied()
+                        .collect(),
+                })
+            })
+        },
+        RESTORE_GAP,
+        keys,
+    )?)
 }
 
 /// The tests' signing hook, if one is set.

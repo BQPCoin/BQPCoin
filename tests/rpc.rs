@@ -84,6 +84,73 @@ fn mine(node: &Node, to: &str, n: usize) {
     }
 }
 
+/// The wallet's queries over RPC read the chain's wallet index: none of
+/// them passed over the whole UTXO set.
+fn no_full_scans(n: &Node) {
+    assert_eq!(
+        n.with_state(|s| s.chain.full_scans()),
+        0,
+        "a wallet query scanned the whole UTXO set"
+    );
+}
+
+/// A wallet loaded from its file when the RPC starts, on a node whose
+/// chain already pays it, is watched before its first query.
+#[test]
+fn a_wallet_loaded_at_start_reads_the_index_from_its_first_query() {
+    let d = dir("index-at-start");
+    let addr = {
+        let n = node("rpc-index-1");
+        let r = Rpc::start(&n, &d);
+        r.ok("createwallet", json!(["pw"]))["address"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let n = node("rpc-index-2");
+    mine(&n, &addr, 3);
+    let r = Rpc::start(&n, &d);
+    let total = 3 * Params::regtest().subsidy(1);
+    assert_eq!(r.ok("getbalance", json!([])), json!(total));
+    no_full_scans(&n);
+}
+
+/// Issuing addresses no one has paid costs the chain no pass: the next
+/// use of the wallet watches each by one lookup.
+#[test]
+fn new_addresses_are_watched_without_a_pass() {
+    let n = node("rpc-index-new");
+    let r = Rpc::start(&n, &dir("index-new"));
+    let addr = r.ok("createwallet", json!(["pw"]))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mine(&n, &addr, 2);
+    r.ok("getbalance", json!([]));
+    let passes = n.with_state(|s| s.chain.watch_passes());
+    let lookups = n.with_state(|s| s.chain.watch_lookups());
+    r.ok("walletpassphrase", json!(["pw", 60]));
+    let fresh: Vec<String> = (0..3)
+        .map(|_| {
+            r.ok("getnewaddress", json!([]))
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    r.ok("getbalance", json!([]));
+    assert_eq!(n.with_state(|s| s.chain.watch_passes()), passes);
+    // Each address is looked up once, when first watched: registering the
+    // wallet's addresses as they come is linear, not a walk over all of
+    // them each time.
+    assert_eq!(n.with_state(|s| s.chain.watch_lookups()), lookups + 3);
+    // Paid afterwards, they count at once.
+    mine(&n, &fresh[2], 1);
+    let total = 3 * Params::regtest().subsidy(1);
+    assert_eq!(r.ok("getbalance", json!([])), json!(total));
+    no_full_scans(&n);
+}
+
 #[test]
 fn requests_need_the_cookie_and_errors_are_json_rpc() {
     let n = node("rpc-auth");
@@ -234,6 +301,8 @@ fn the_wallet_locks_unlocks_relocks_and_survives_a_restart() {
     let _ = second;
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
+    no_full_scans(&n);
+    no_full_scans(&n2);
 }
 
 /// Three nodes, each with a wallet, co-sign a 2-of-3 spend over the RPC:
@@ -344,6 +413,9 @@ fn three_wallets_co_sign_a_policy_spend() {
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
     }
+    for n in &nodes {
+        no_full_scans(n);
+    }
 }
 
 /// The RPC client never sends credentials off loopback.
@@ -425,6 +497,9 @@ fn a_restore_finds_later_addresses_and_spends_from_them() {
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
     }
+    for n in &nodes {
+        no_full_scans(n);
+    }
 }
 
 /// A wallet restored before its node has synced finds, after a rescan,
@@ -488,6 +563,9 @@ fn a_rescan_after_sync_finds_what_an_early_restore_missed() {
     );
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
+    }
+    for n in &nodes {
+        no_full_scans(n);
     }
 }
 
@@ -745,6 +823,7 @@ fn balances_and_reserved_coins_over_rpc() {
         unreserved(&r.ok("listunspent", json!([]))),
         b["spendable"].as_u64().unwrap()
     );
+    no_full_scans(&n);
 }
 
 /// `setmining` pauses and resumes the node's own miner, and resumed for N
@@ -924,6 +1003,7 @@ fn a_pending_sweep_reserves_its_policy_output() {
     );
     pending(&r);
     check_scalar(&r);
+    no_full_scans(&n);
 }
 
 /// `getblockheaders` returns active-chain headers from a height, linked and
