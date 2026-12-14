@@ -68,10 +68,11 @@ the commit builds.
 * **Memory.** Bounded, not growing with the chain: 8 MiB per PoW
   evaluation, the UTXO cache (`--utxo-cache MIB`, default 190 MiB; the
   UTXO set itself is on disk), the database's page cache (1 GiB at most by
-  default), and the block index (about 100 bytes a block). About 1.5 GiB
-  covers a node with ten million UTXOs at the defaults; a smaller
-  `--utxo-cache` trades memory for more reads of the disk. ARCHITECTURE
-  §5a gives measurements at scale.
+  default), the block index (about 100 bytes a block), and the wallet's
+  own outputs (about 300 bytes each, kept in memory for its queries,
+  outside the cache's budget). About 1.5 GiB covers a node with ten
+  million UTXOs at the defaults; a smaller `--utxo-cache` trades memory for
+  more reads of the disk. ARCHITECTURE §5a gives measurements at scale.
 * **Disk.** The chain database grows with the chain; a busy year of mixed
   payments measured about 13 GiB (ARCHITECTURE §5a, "A mixed history"),
   and the database holds free pages after large writes, which later

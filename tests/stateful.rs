@@ -80,6 +80,7 @@ fn coins(chain: &Chain) -> Vec<OutPoint> {
     let next = chain.height() + 1;
     let mut v: Vec<(u32, OutPoint)> = chain
         .utxos_for(&addrs)
+        .unwrap()
         .into_iter()
         .filter(|(_, u)| !u.coinbase || next - u.height >= chain.params().coinbase_maturity)
         .map(|(op, u)| (u.height, op))
@@ -246,7 +247,7 @@ fn pending_transactions_with_one_leaf_conflict() {
     let mut pool = Mempool::new();
     pool.add(second.clone(), &mut chain).unwrap();
     extend(&mut chain, vec![first]);
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert!(!pool.contains(&second.txid()));
 }
 

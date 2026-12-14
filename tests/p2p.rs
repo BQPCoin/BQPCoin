@@ -100,7 +100,7 @@ fn transactions_and_blocks_relay() {
     let blk = b.mine_block(bob.primary_address()).unwrap();
     assert!(same_tip(&a, (4, blk)));
     assert!(a.wait_until(WAIT, |s| s.mempool.is_empty()));
-    let bal = a.with_state(|s| bob.balance(&s.chain));
+    let bal = a.with_state(|s| bob.balance(&s.chain).unwrap());
     assert_eq!(bal, 7 * COIN + 50 * COIN + 1_000);
 }
 

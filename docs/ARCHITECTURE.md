@@ -1802,18 +1802,34 @@ loaded into memory at start-up and kept there: about 340 MiB at a million
 UTXOs, growing about 1 GiB a year at the mixed workload below. Now it
 stays in the store:
 * **Reads** go through the uncommitted changes of the block being
-  processed, then a cache of committed outputs, then the store
-  (`Chain::utxo`). The cache holds the outputs recent blocks created (the
-  likeliest to be spent soon) and those read to validate transactions,
-  within a budget (`CacheCaps::utxos`, default a million outputs, about
-  190 MiB at 201 bytes each, measured; `node --utxo-cache MIB`; 0 for
-  none). It is trimmed to three quarters of its budget, dropping arbitrary
-  entries, after each commit and after each transaction checked for the
-  pool, refused ones included, so checking transactions can't grow it.
-* **Validation reads first.** A transaction's inputs are read into the
-  cache before its checks run (`prefetch`), so a store that fails to read
-  is a storage failure (the chain stops, as on a failed write), never a
-  missing input: that would mark a valid block invalid, for good.
+  processed, then the outputs read to validate it, then a cache of
+  committed outputs, then the store (`Chain::try_utxo`).
+* **The cache** holds outputs recent blocks created (the likeliest to be
+  spent soon), at most its budget of them from any one commit
+  (`CacheCaps::utxos`, default a million outputs, about 190 MiB at 201
+  bytes each, measured; `node --utxo-cache MIB`; 0 for none). After each
+  commit it is trimmed to three quarters of its budget, dropping arbitrary
+  entries, and when its table has grown well past the budget (the budget
+  lowered, say) the table itself is rebuilt smaller: dropping entries alone
+  keeps their memory.
+* **Validation reads first, and apart.** A transaction's inputs are read
+  before its checks run (`prefetch`), into a table of their own that is
+  emptied, and its memory returned, once the block or transaction is
+  checked, passed or refused: checking transactions never grows the cache.
+  A store that fails to read is a storage failure (the chain stops, as on
+  a failed write), never a missing input: that would mark a valid block
+  invalid, for good.
+* **No answer from a failed read.** Every read of the set returns the
+  store's error rather than a partial answer: a wallet's balance and coins
+  (`Chain::utxos_for`), discovery (`Chain::discovery_view`; a restore that
+  can't read installs nothing), and the pool's reconciliation at a new tip
+  (`Mempool::sync_with_chain` judges every transaction before removing
+  any, so a failed read removes nothing; the node tries again at the next
+  tip).
+* **A failed commit stops every read.** When a commit fails, memory may be
+  ahead of the store (block 4's tip and count, block 3's set). From then
+  on, until a restart, every read of the set fails, so nothing can pair
+  one block's tip with another's digest, balance or output.
 * **Writes** are unchanged: each block's changes, with the address each
   output pays, are committed in its one transaction.
 * **The table is in outpoint order:** an outpoint's key is its txid and
@@ -1856,6 +1872,12 @@ switched off (`BQPCOIN_SCALE_NO_COUNT`).
 | 10,000 cold reads (from the store) | 2.1–2.6 µs each | 4.4–4.5 µs | 4.5–4.6 µs |
 | `utxo_digest` (streaming) | 39–55 ms | 0.41 s | 5.4–5.7 s |
 | One new block on top | 4.5–5.7 ms | 6.2–6.9 ms | 7.7 ms |
+
+At a small budget (`--utxo-cache 1`, 5,242 outputs), a block of 100,000
+outputs leaves the cache with 3,930 entries in about 6,900 table slots,
+about 1 MiB; with the budget then set to 0, none and no slots. (The heap
+grew 86–211 MiB over that block: the database's page cache, which redb
+bounds at 1 GiB.)
 
 Before (format 4, at a million UTXOs): 514 MiB of database, 565 MiB held
 right after a 0.85–0.88 s restart, 340 MiB left once the store closed
@@ -1948,7 +1970,8 @@ Now:
   unspent outputs, kept in step with every change (block, payment, reorg
   undo). `Chain::utxos_for` answers watched addresses from it, in time
   following their outputs. Its size follows the watched outputs: about
-  300 bytes each (it holds them by value, since the set is on disk).
+  300 bytes each (it holds them by value, since the set is on disk), on
+  top of the cache's budget.
 * **The store's address index** answers everything else exactly:
   `Chain::is_funded`, `Chain::watch`, and `Chain::utxos_for` for an
   address not watched (counted by `Chain::unwatched_queries`), each a

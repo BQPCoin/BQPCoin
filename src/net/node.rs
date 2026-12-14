@@ -605,7 +605,15 @@ impl State {
     /// transactions that can now enter do. Returns those, to announce.
     fn on_new_tip(&mut self) -> Vec<Hash512> {
         let back = self.chain.take_reorged_out();
-        let removed = self.mempool.sync_with_chain(&self.chain);
+        // A read error leaves the pool as it was, to be reconciled at the
+        // next tip (removing on a failed read would drop valid payments).
+        let removed = match self.mempool.sync_with_chain(&self.chain) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[node] pool not reconciled with the chain: {e}");
+                vec![]
+            }
+        };
         // A pending payment whose parent a reorganisation took off the
         // chain lost its input, but only until the parent confirms again:
         // it waits in the deferred set, retried at each tip, rather than

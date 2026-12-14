@@ -70,7 +70,7 @@ fn setup(n: usize, fee: impl Fn(usize) -> u64) -> (Chain, Vec<Transaction>) {
     for _ in 0..2 {
         extend(&mut chain, vec![], payee());
     }
-    let mut coins = w.spendable(&chain);
+    let mut coins = w.spendable(&chain).unwrap();
     coins.sort_by_key(|(op, _)| *op);
     let txs = (0..n)
         .map(|i| {
@@ -246,7 +246,7 @@ fn the_budget_evicts_the_lowest_fee_rates() {
     );
     // A block confirming a pooled transaction frees its bytes.
     extend(&mut chain, vec![txs[0].clone()], payee());
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert_eq!(pool.bytes(), size);
 }
 
@@ -300,7 +300,7 @@ fn an_evicted_transactions_leaf_is_freed() {
     for _ in 0..2 {
         extend(&mut chain, vec![], payee());
     }
-    let coins = w.spendable(&chain);
+    let coins = w.spendable(&chain).unwrap();
     let pay = |i: usize, fee| {
         w.pay_excluding(&chain, &|op| *op != coins[i].0, payee(), COIN, fee)
             .unwrap()
@@ -317,7 +317,7 @@ fn an_evicted_transactions_leaf_is_freed() {
     assert!(!pool.holds_nullifier(&leaf[0]), "the evicted leaf is freed");
     // Once the other confirms, the evicted one is taken again.
     extend(&mut chain, vec![high], payee());
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert!(pool.is_empty());
     pool.add(low, &mut chain).unwrap();
     let _ = std::fs::remove_dir_all(&d);

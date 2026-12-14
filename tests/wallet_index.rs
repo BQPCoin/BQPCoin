@@ -99,7 +99,7 @@ fn agree(c: &Chain, watched: &[Address], what: &str) {
     let all: HashSet<Address> = watched.iter().copied().collect();
     for a in watched.iter().map(|a| HashSet::from([*a])).chain([all]) {
         assert_eq!(
-            coins(c.utxos_for(&a)),
+            coins(c.utxos_for(&a).unwrap()),
             coins(c.utxos_for_by_scan(&a)),
             "{what}"
         );
@@ -111,7 +111,7 @@ fn agree(c: &Chain, watched: &[Address], what: &str) {
     );
     for a in watched {
         assert_eq!(
-            c.is_funded(a),
+            c.is_funded(a).unwrap(),
             !c.utxos_for_by_scan(&HashSet::from([*a])).is_empty(),
             "{what}: the store's address index"
         );
@@ -140,7 +140,7 @@ fn the_index_follows_payments_reorgs_and_restarts() {
         extend(&mut c, vec![pay.clone()], cl);
         assert_eq!(c.watch([b]).unwrap(), 1);
         agree(&c, &[a, b], "after a payment");
-        assert_eq!(bob.balance(&c), 20 * COIN);
+        assert_eq!(bob.balance(&c).unwrap(), 20 * COIN);
         // Alice pays Bob, and Bob spends that output in the same block: an
         // output added and removed inside one block.
         let mut seed = [2u8; 64].to_vec();
@@ -173,7 +173,7 @@ fn the_index_follows_payments_reorgs_and_restarts() {
         extend(&mut c, vec![tx1, tx2], a);
         assert!(c.utxo(&change).is_none(), "spent in its own block");
         agree(&c, &[a, b], "after a spend inside its block");
-        assert_eq!(bob.balance(&c), 30 * COIN);
+        assert_eq!(bob.balance(&c).unwrap(), 30 * COIN);
         (fork, (c.height(), c.tip()))
     };
 
@@ -182,7 +182,7 @@ fn the_index_follows_payments_reorgs_and_restarts() {
     assert_eq!((c.height(), c.tip()), after);
     assert_eq!(c.watched_count(), 0);
     let unwatched = c.unwatched_queries();
-    assert_eq!(bob.balance(&c), 30 * COIN, "right before watching");
+    assert_eq!(bob.balance(&c).unwrap(), 30 * COIN, "right before watching");
     assert_eq!(
         c.unwatched_queries(),
         unwatched + 1,
@@ -200,8 +200,8 @@ fn the_index_follows_payments_reorgs_and_restarts() {
     }
     assert_eq!(c.tip(), prev, "the fork overtook");
     agree(&c, &[a, b], "after a reorg");
-    assert_eq!(bob.balance(&c), 0);
-    assert_eq!(alice.balance(&c), 3 * Params::regtest().subsidy(1));
+    assert_eq!(bob.balance(&c).unwrap(), 0);
+    assert_eq!(alice.balance(&c).unwrap(), 3 * Params::regtest().subsidy(1));
 
     // Watching Carol after all this finds what a pass finds.
     assert_eq!(c.watch([cl]).unwrap(), 1);
@@ -218,9 +218,9 @@ fn an_unwatched_address_is_answered_from_the_store() {
     extend(&mut c, vec![], b);
     c.watch([a]).unwrap();
     let both = HashSet::from([a, b]);
-    assert_eq!(coins(c.utxos_for(&both)).len(), 3);
+    assert_eq!(coins(c.utxos_for(&both).unwrap()).len(), 3);
     assert_eq!(c.unwatched_queries(), 1, "b isn't watched");
-    assert_eq!(coins(c.utxos_for(&HashSet::from([a]))).len(), 2);
+    assert_eq!(coins(c.utxos_for(&HashSet::from([a])).unwrap()).len(), 2);
     assert_eq!(c.unwatched_queries(), 1, "a is");
 }
 
@@ -229,7 +229,7 @@ fn an_unwatched_address_is_answered_from_the_store() {
 fn funded_agrees(c: &Chain, addrs: &[Address], what: &str) {
     for a in addrs {
         let held = !c.utxos_for_by_scan(&HashSet::from([*a])).is_empty();
-        assert_eq!(c.is_funded(a), held, "{what}");
+        assert_eq!(c.is_funded(a).unwrap(), held, "{what}");
     }
 }
 
@@ -253,7 +253,7 @@ fn is_funded_follows_payments_reorgs_and_restarts() {
         funded_agrees(&c, &[a, b, never], "after a payment");
         let back = bob.pay(&c, a, 20 * COIN, 0).unwrap();
         extend(&mut c, vec![back], a);
-        assert!(!c.is_funded(&b), "Bob spent his only output");
+        assert!(!c.is_funded(&b).unwrap(), "Bob spent his only output");
         funded_agrees(&c, &[a, b, never], "after paying back");
         fork
     };
@@ -268,7 +268,7 @@ fn is_funded_follows_payments_reorgs_and_restarts() {
     }
     assert_eq!(c.tip(), prev);
     funded_agrees(&c, &[a, b, never], "after a reorg");
-    assert!(c.is_funded(&b));
+    assert!(c.is_funded(&b).unwrap());
 }
 
 /// Anyone can pay any address, so an attacker can make one that shares a
@@ -289,15 +289,18 @@ fn an_address_sharing_a_fingerprint_is_told_apart() {
         bqpcoin::chain::address_fingerprint(&alice)
     );
     extend(&mut c, vec![], twin);
-    assert!(c.is_funded(&twin));
-    assert!(!c.is_funded(&alice), "the twin's output isn't Alice's");
+    assert!(c.is_funded(&twin).unwrap());
+    assert!(
+        !c.is_funded(&alice).unwrap(),
+        "the twin's output isn't Alice's"
+    );
     assert_eq!(c.watch([alice, twin]).unwrap(), 2);
     agree(&c, &[alice, twin], "a shared fingerprint");
-    assert!(c.utxos_for(&HashSet::from([alice])).is_empty());
+    assert!(c.utxos_for(&HashSet::from([alice])).unwrap().is_empty());
     // Then Alice is paid too: each sees only its own.
     extend(&mut c, vec![], alice);
     agree(&c, &[alice, twin], "both paid");
-    assert_eq!(c.utxos_for(&HashSet::from([alice])).len(), 1);
+    assert_eq!(c.utxos_for(&HashSet::from([alice])).unwrap().len(), 1);
 }
 
 /// Key `i` of `seed`'s address, as the wallet derives it.
@@ -352,7 +355,7 @@ impl Scripted {
     }
 
     fn discover(&mut self, w: &mut Wallet) -> u32 {
-        w.discover_coherent(&mut |t, a| self.view(t, a), 20, 0)
+        w.discover_coherent(&mut |t, a| Ok(self.view(t, a)), 20, 0)
             .unwrap()
     }
 }

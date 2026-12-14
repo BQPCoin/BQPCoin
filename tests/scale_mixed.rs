@@ -460,8 +460,9 @@ fn mixed_history_at_scale() {
         chain = c;
         let utxos = chain.utxo_count();
         let (_, digest, _) = measure(|| chain.utxo_digest());
-        let ((b, pb), balances, _) = measure(|| wallet.wallet_balances(&chain, &|_| false));
-        let (pc, policy_t, _) = measure(|| wallet.policy_coins(&chain).len());
+        let ((b, pb), balances, _) =
+            measure(|| wallet.wallet_balances(&chain, &|_| false).unwrap());
+        let (pc, policy_t, _) = measure(|| wallet.policy_coins(&chain).unwrap().len());
         let (_, funded, _) = measure(|| chain.funded_addresses().len());
         assert_eq!(pc as u64, pb.spendable, "each policy output is 1 base unit");
         assert!(b.confirmed > 0);

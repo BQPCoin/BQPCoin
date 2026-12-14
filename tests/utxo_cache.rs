@@ -5,7 +5,9 @@
 //! the cache stays within budget as transactions are checked.
 
 use bqpcoin::block::merkle_root;
+use bqpcoin::mempool::Mempool;
 use bqpcoin::store::{Batch, DiskStore, Snapshot, Store, StoreError, Undo};
+use bqpcoin::wallet::WalletError;
 use bqpcoin::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -103,8 +105,8 @@ fn state(c: &Chain, alice: &Wallet, bob: &Wallet) -> State {
         c.tip(),
         c.utxo_digest(),
         c.utxo_count(),
-        alice.balance(c),
-        bob.balance(c),
+        alice.balance(c).unwrap(),
+        bob.balance(c).unwrap(),
     )
 }
 
@@ -167,10 +169,12 @@ fn the_chain_is_the_same_whatever_the_cache() {
     }
 }
 
-/// Reads of unspent outputs fail while `fail` is set.
+/// Point reads of unspent outputs fail while `fail` is set, and reads of
+/// the address index while `fail_index` is.
 struct FailingReads {
     inner: DiskStore,
     fail: Arc<AtomicBool>,
+    fail_index: Arc<AtomicBool>,
 }
 
 impl Store for FailingReads {
@@ -199,6 +203,9 @@ impl Store for FailingReads {
         &self,
         fp: u64,
     ) -> Result<Vec<(OutPoint, bqpcoin::chain::UtxoEntry)>, StoreError> {
+        if self.fail_index.load(Ordering::SeqCst) {
+            return Err(StoreError("injected index read failure".into()));
+        }
         self.inner.utxos_by_fingerprint(fp)
     }
     fn commit(&mut self, b: Batch) -> Result<(), StoreError> {
@@ -220,6 +227,7 @@ fn a_failed_read_is_a_storage_error_not_an_invalid_block() {
         let store: Box<dyn Store> = Box::new(FailingReads {
             inner: DiskStore::open(&db.0).unwrap(),
             fail: fail.clone(),
+            fail_index: Arc::new(AtomicBool::new(false)),
         });
         let mut c = Chain::with_store(Params::regtest(), store).unwrap();
         // Nothing cached: every input is read from the store.
@@ -242,7 +250,7 @@ fn a_failed_read_is_a_storage_error_not_an_invalid_block() {
         matches!(c.submit_block(blk, None), Ok(Accepted::NewTip { .. })),
         "the block was taken for invalid"
     );
-    assert_eq!(bob.balance(&c), 20 * COIN);
+    assert_eq!(bob.balance(&c).unwrap(), 20 * COIN);
 }
 
 /// Checking transactions reads their inputs into the cache, and the cache
@@ -257,7 +265,7 @@ fn checking_transactions_keeps_the_cache_within_budget() {
     for _ in 0..8 {
         extend(&mut c, vec![], a, 2);
     }
-    let coins = alice.spendable(&c);
+    let coins = alice.spendable(&c).unwrap();
     assert!(coins.len() >= 5);
     let pk = alice.public_key(&a).unwrap().clone();
     let mut refused = 0;
@@ -286,5 +294,178 @@ fn checking_transactions_keeps_the_cache_within_budget() {
     assert!(refused >= 5);
     // The set itself is untouched.
     let watched: HashSet<Address> = [a].into_iter().collect();
-    assert_eq!(c.utxos_for(&watched).len(), 8);
+    assert_eq!(c.utxos_for(&watched).unwrap().len(), 8);
+}
+
+/// A chain on a store whose reads fail on demand, with no UTXO cache.
+fn failing_chain(db: &TempDb) -> (Chain, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (fail, fail_index) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let store: Box<dyn Store> = Box::new(FailingReads {
+        inner: DiskStore::open(&db.0).unwrap(),
+        fail: fail.clone(),
+        fail_index: fail_index.clone(),
+    });
+    let mut c = Chain::with_store(Params::regtest(), store).unwrap();
+    c.set_cache_caps(caps(0));
+    (c, fail, fail_index)
+}
+
+/// Key `i` of `seed`'s address, as the wallet derives it.
+fn key_address(seed: [u8; 64], i: u64) -> Address {
+    let mut s = seed.to_vec();
+    s.extend_from_slice(&i.to_le_bytes());
+    KeyPair::from_seed(SigScheme::SlhDsaShake128f, &s).address()
+}
+
+/// Keys 19 and 25 are funded. If the address index can't be read,
+/// discovery fails rather than take the failure for "unfunded" (which
+/// would stop at 20 keys and never reach 25), and so does an unwatched
+/// balance; once reads work, the same restore finds both.
+#[test]
+fn a_failed_index_read_fails_discovery_rather_than_shorten_it() {
+    let db = TempDb::new("failing-index");
+    let (mut c, _, fail_index) = failing_chain(&db);
+    let seed = [11u8; 64];
+    extend(&mut c, vec![], key_address(seed, 19), 0);
+    extend(&mut c, vec![], key_address(seed, 25), 0);
+    fail_index.store(true, Ordering::SeqCst);
+    let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+    let r = w.discover_coherent(&mut |t, a| c.discovery_view(t, a), 20, 0);
+    assert!(matches!(r, Err(WalletError::ChainRead(_))), "{r:?}");
+    assert!(w.balance(&c).is_err(), "a partial balance");
+    fail_index.store(false, Ordering::SeqCst);
+    let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+    let n = w
+        .discover_coherent(&mut |t, a| c.discovery_view(t, a), 20, 0)
+        .unwrap();
+    assert_eq!(n, 46);
+    assert_eq!(w.public().next_index, 26);
+    assert_eq!(w.balance(&c).unwrap(), 2 * Params::regtest().subsidy(1));
+}
+
+/// A pooled payment whose input fails to read while the pool is reconciled
+/// with a new tip stays in the pool (the failure is reported, nothing is
+/// removed), and confirms once reads work.
+#[test]
+fn a_failed_read_while_reconciling_keeps_pooled_payments() {
+    let db = TempDb::new("failing-sync");
+    let (mut c, fail, _) = failing_chain(&db);
+    let (alice, bob) = (wallet(1), wallet(2));
+    let a = alice.primary_address();
+    for _ in 0..4 {
+        extend(&mut c, vec![], a, 0);
+    }
+    let pay = alice
+        .pay(&c, bob.primary_address(), 20 * COIN, 1_000)
+        .unwrap();
+    let mut pool = Mempool::new();
+    let id = pool.add(pay, &mut c).unwrap();
+    extend(&mut c, vec![], a, 0);
+    fail.store(true, Ordering::SeqCst);
+    assert!(pool.sync_with_chain(&c).is_err());
+    assert!(
+        pool.contains(&id),
+        "a valid payment removed on a failed read"
+    );
+    fail.store(false, Ordering::SeqCst);
+    assert!(pool.sync_with_chain(&c).unwrap().is_empty());
+    assert!(pool.contains(&id));
+    let txs = pool.in_arrival_order().into_iter().cloned().collect();
+    extend(&mut c, txs, a, 0);
+    assert_eq!(bob.balance(&c).unwrap(), 20 * COIN);
+}
+
+/// A coinbase paying `n` outputs to `to`.
+fn wide(chain: &Chain, n: u64, to: Address) -> Block {
+    let prev = chain.tip();
+    let height = chain.height() + 1;
+    let each = chain.params().subsidy(height) / n;
+    let cb = Transaction::coinbase(
+        height,
+        (0..n)
+            .map(|_| TxOut {
+                value: each,
+                address: to,
+            })
+            .collect(),
+    );
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: merkle_root(&[cb.wtxid()]),
+            time: T0 + 600 * height as u64,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: vec![cb],
+    };
+    bqpcoin::miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+    b
+}
+
+/// The cache's memory, not just its entries, stays near its budget: after
+/// a lower budget is set over a full cache, and after checking a
+/// transaction with 300 inputs (read for the check, then dropped).
+#[test]
+fn the_caches_memory_follows_its_budget() {
+    let db = TempDb::new("cache-memory");
+    let alice = wallet(1);
+    let a = alice.primary_address();
+    let mut c = open(&db, CacheCaps::DEFAULT.utxos);
+    let blk = wide(&c, 2_000, a);
+    let coins: Vec<OutPoint> = (0..300)
+        .map(|i| OutPoint {
+            txid: blk.txs[0].txid(),
+            index: i,
+        })
+        .collect();
+    assert!(matches!(
+        c.submit_block(blk, None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    assert!(
+        c.utxo_cache_capacity() >= 2_000,
+        "the block's outputs are cached"
+    );
+    c.set_cache_caps(caps(5));
+    assert!(
+        c.utxo_cache_capacity() <= 128,
+        "{} slots kept for a budget of 5",
+        c.utxo_cache_capacity()
+    );
+    for _ in 0..3 {
+        extend(&mut c, vec![], a, 5);
+    }
+    let pk = alice.public_key(&a).unwrap().clone();
+    let tx = Transaction {
+        version: 1,
+        claim: None,
+        inputs: coins
+            .iter()
+            .map(|op| TxIn {
+                prev: *op,
+                witness: Witness::Key {
+                    public_key: pk.clone(),
+                    signature: vec![],
+                },
+            })
+            .collect(),
+        outputs: vec![TxOut {
+            value: 1,
+            address: a,
+        }],
+        lock_time: 0,
+    };
+    assert!(c.check_transaction(&tx).is_err(), "unsigned");
+    assert!(
+        c.utxo_cache_capacity() <= 128,
+        "{} slots kept after checking 300 inputs",
+        c.utxo_cache_capacity()
+    );
+    c.set_cache_caps(caps(0));
+    assert!(c.utxo_cache_capacity() <= 64);
 }

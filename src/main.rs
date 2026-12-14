@@ -1184,7 +1184,8 @@ fn demo(scheme: SigScheme, blocks: u32) {
         let size = b.to_bytes().len();
         let t = Instant::now();
         let r = chain.submit_block(b, None).expect("valid block");
-        pool.sync_with_chain(chain);
+        pool.sync_with_chain(chain)
+            .expect("the demo's chain is in memory");
         println!(
             "  block {:>3} {}… {:>2} tx {:>7} B  pow {:>3} evals  validate {:?}  {:?}",
             chain.height(),
@@ -1203,7 +1204,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
     }
     println!(
         "alice balance {} BQP",
-        alice.balance(&chain) as f64 / COIN as f64
+        alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
 
     let t = Instant::now();
@@ -1232,11 +1233,11 @@ fn demo(scheme: SigScheme, blocks: u32) {
     mine_one(&mut chain, &mut pool, alice.primary_address());
     println!(
         "\nalice balance {} BQP",
-        alice.balance(&chain) as f64 / COIN as f64
+        alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
     println!(
         "bob   balance {} BQP",
-        bob.balance(&chain) as f64 / COIN as f64
+        bob.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
     println!("height {} | utxos {}", chain.height(), chain.utxo_count());
 }

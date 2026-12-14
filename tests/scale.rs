@@ -177,6 +177,23 @@ fn measurements_at_scale() {
         let (funded, fund, fund_peak) = measure(|| chain.funded_addresses().len());
         let b = wide_block(&chain, 1, u64::MAX / 2);
         let (_, block, block_peak) = measure(|| add(&mut chain, b));
+        // A small budget (--utxo-cache 1: 5,242 outputs), then a block of
+        // 100,000 outputs: what the cache keeps (its entries and the
+        // table's slots), then with the budget set to 0.
+        chain.set_cache_caps(CacheCaps {
+            utxos: (1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES,
+            ..CacheCaps::DEFAULT
+        });
+        let b = wide_block(&chain, 100_000, u64::MAX / 4);
+        let (_, wide, wide_peak, wide_kept) = measure_kept(|| add(&mut chain, b));
+        let small = (chain.utxo_cache_len(), chain.utxo_cache_capacity());
+        let (_, _, _, zero_kept) = measure_kept(|| {
+            chain.set_cache_caps(CacheCaps {
+                utxos: 0,
+                ..CacheCaps::DEFAULT
+            })
+        });
+        let zero = (chain.utxo_cache_len(), chain.utxo_cache_capacity());
         let before_close = LIVE.load(Ordering::Relaxed);
         chain.close();
         let after_close = LIVE.load(Ordering::Relaxed);
@@ -227,6 +244,19 @@ fn measurements_at_scale() {
         println!(
             "  one new block on top        {block:>10.2?}  peak +{:>7.1} MiB",
             mib(block_peak)
+        );
+        println!(
+            "  a 100,000-output block at a 1 MiB budget {wide:>8.2?}  peak +{:.1} MiB, kept +{:.2} MiB; cache {} entries / {} slots",
+            mib(wide_peak),
+            mib(wide_kept),
+            small.0,
+            small.1
+        );
+        println!(
+            "  then a budget of 0: kept {:+.2} MiB; cache {} entries / {} slots",
+            zero_kept as isize as f64 / 1048576.0,
+            zero.0,
+            zero.1
         );
         println!(
             "  held by the open chain      {:>7.1} MiB (right after Chain::open)",

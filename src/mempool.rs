@@ -301,17 +301,28 @@ impl Mempool {
     /// Returns the transactions removed, for a caller that can tell which
     /// might become valid again (a child of a parent a reorganisation took
     /// off the chain).
-    pub fn sync_with_chain(&mut self, chain: &Chain) -> Vec<Transaction> {
-        let stale: HashSet<Hash512> = self
-            .txs
-            .iter()
-            .filter(|(_, e)| {
-                e.tx.inputs.iter().any(|i| chain.utxo(&i.prev).is_none())
-                    || e.tx.nullifiers().iter().any(|n| chain.is_nullified(n))
-                    || !chain.inputs_valid_for_next_block(&e.tx)
-            })
-            .map(|(h, _)| *h)
-            .collect();
+    ///
+    /// Every pooled transaction is judged before any is removed, so a read
+    /// error removes nothing: it is returned, and the pool stays as it was
+    /// (to be reconciled at the next tip), rather than losing valid
+    /// payments whose inputs only failed to read.
+    pub fn sync_with_chain(
+        &mut self,
+        chain: &Chain,
+    ) -> Result<Vec<Transaction>, crate::store::StoreError> {
+        let mut stale: HashSet<Hash512> = HashSet::new();
+        for (h, e) in &self.txs {
+            let mut gone = e.tx.nullifiers().iter().any(|n| chain.is_nullified(n));
+            for i in &e.tx.inputs {
+                if gone {
+                    break;
+                }
+                gone = chain.try_utxo(&i.prev)?.is_none();
+            }
+            if gone || !chain.inputs_valid_for_next_block(&e.tx)? {
+                stale.insert(*h);
+            }
+        }
         let mut removed = vec![];
         for h in stale {
             if let Some(e) = self.txs.get(&h) {
@@ -319,7 +330,7 @@ impl Mempool {
             }
             self.remove(&h);
         }
-        removed
+        Ok(removed)
     }
 
     /// Save the pool to `path` for a chain with ID `chain_id`: a magic and
@@ -505,7 +516,8 @@ impl Deferred {
                 gone(self);
                 continue;
             }
-            if !chain.inputs_valid_for_next_block(&tx) {
+            // Not yet valid, or not readable now: try again at the next tip.
+            if !chain.inputs_valid_for_next_block(&tx).unwrap_or(false) {
                 keep.push_back((id, tx, size, expires));
                 continue;
             }

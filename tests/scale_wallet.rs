@@ -90,7 +90,7 @@ fn agree(chain: &Chain, set: &HashSet<Address>, what: &str) -> usize {
     let by = |v: Vec<(OutPoint, bqpcoin::chain::UtxoEntry)>| -> Coins {
         v.into_iter().map(|(op, u)| (op, u.output.value)).collect()
     };
-    let index = by(chain.utxos_for(set));
+    let index = by(chain.utxos_for(set).unwrap());
     let scan = by(chain.utxos_for_by_scan(set));
     assert_eq!(index, scan, "{what}: the index and a pass disagree");
     index.len()
@@ -156,22 +156,22 @@ fn the_wallet_index_at_scale() {
         // Before watching: every query reads the store's address index. Each
         // is run once untimed first.
         let pending = |_: &OutPoint| false;
-        let _ = wallet.wallet_balances(&chain, &pending);
+        let _ = wallet.wallet_balances(&chain, &pending).unwrap();
         let ((b0, pb0), bal_scan, bal_scan_peak) =
-            measure(|| wallet.wallet_balances(&chain, &pending));
-        let (sp0, sp_scan, _) = measure(|| wallet.spendable(&chain).len());
-        let (pc0, pc_scan, _) = measure(|| wallet.policy_coins(&chain).len());
+            measure(|| wallet.wallet_balances(&chain, &pending).unwrap());
+        let (sp0, sp_scan, _) = measure(|| wallet.spendable(&chain).unwrap().len());
+        let (pc0, pc_scan, _) = measure(|| wallet.policy_coins(&chain).unwrap().len());
         assert!(chain.unwatched_queries() >= 4);
         // Watching: one read of the store's address index per address.
         let (new, watch, watch_peak, index) =
             measure_kept(|| chain.watch(set.iter().copied()).unwrap());
         assert_eq!(new, set.len());
         let scans = chain.unwatched_queries();
-        let _ = wallet.wallet_balances(&chain, &pending);
+        let _ = wallet.wallet_balances(&chain, &pending).unwrap();
         let ((b1, pb1), bal_idx, bal_idx_peak) =
-            measure(|| wallet.wallet_balances(&chain, &pending));
-        let (sp1, sp_idx, _) = measure(|| wallet.spendable(&chain).len());
-        let (pc1, pc_idx, _) = measure(|| wallet.policy_coins(&chain).len());
+            measure(|| wallet.wallet_balances(&chain, &pending).unwrap());
+        let (sp1, sp_idx, _) = measure(|| wallet.spendable(&chain).unwrap().len());
+        let (pc1, pc_idx, _) = measure(|| wallet.policy_coins(&chain).unwrap().len());
         assert_eq!(
             chain.unwatched_queries(),
             scans,
@@ -186,9 +186,14 @@ fn the_wallet_index_at_scale() {
         let probes: Vec<Address> = (0..1_000u64)
             .map(|i| Address(tagged_hash("BQPCOIN/scale-probe/v1", &[&i.to_le_bytes()])))
             .collect();
-        let (hits, lookups, _) = measure(|| probes.iter().filter(|a| chain.is_funded(a)).count());
+        let (hits, lookups, _) = measure(|| {
+            probes
+                .iter()
+                .filter(|a| chain.is_funded(a).unwrap())
+                .count()
+        });
         assert_eq!(hits, 0);
-        assert!(set.iter().all(|a| chain.is_funded(a)));
+        assert!(set.iter().all(|a| chain.is_funded(a).unwrap()));
         // Watching addresses no one has paid (a wallet's new keys).
         let (_, fresh, _) = measure(|| chain.watch(probes[..20].iter().copied()).unwrap());
         // A block whose 2,000 outputs all pay the wallet, then a two-block

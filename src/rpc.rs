@@ -984,7 +984,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let wallet = w.get()?;
             Ok(json!({
                 "keys": n,
-                "balance": node.with_state(|s| wallet.balance(&s.chain)),
+                "balance": node.with_state(|s| wallet.balance(&s.chain))?,
             }))
         }
         "claimstatus" => {
@@ -1034,7 +1034,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // One pass over the UTXO set for both breakdowns; the scalar
             // balance is their confirmed total.
             let (b, pb) =
-                node.with_state(|s| wallet.wallet_balances(&s.chain, &|op| s.mempool.spends(op)));
+                node.with_state(|s| wallet.wallet_balances(&s.chain, &|op| s.mempool.spends(op)))?;
             let balance = b.confirmed;
             Ok(json!({
                 "locked": wallet.is_locked(),
@@ -1068,7 +1068,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getbalance" => {
             let w = wallet();
             let wallet = w.get()?;
-            Ok(json!(node.with_state(|s| wallet.balance(&s.chain))))
+            Ok(json!(node.with_state(|s| wallet.balance(&s.chain))?))
         }
         "listunspent" => {
             let w = wallet();
@@ -1076,12 +1076,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // Mature outputs, each marked if a pending transaction already
             // spends it (send won't select those).
             let coins = node.with_state(|s| {
-                wallet
-                    .spendable(&s.chain)
-                    .into_iter()
-                    .map(|(op, o)| (op, o, s.mempool.spends(&op)))
-                    .collect::<Vec<_>>()
-            });
+                wallet.spendable(&s.chain).map(|v| {
+                    v.into_iter()
+                        .map(|(op, o)| (op, o, s.mempool.spends(&op)))
+                        .collect::<Vec<_>>()
+                })
+            })?;
             Ok(json!(
                 coins
                     .iter()
@@ -1163,15 +1163,15 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // A clause's own `ready` doesn't depend on reservation.
             let (coins, (h, t)) = node.with_state(|s| {
                 let coins: Vec<_> = wallet
-                    .policy_coins(&s.chain)
+                    .policy_coins(&s.chain)?
                     .into_iter()
                     .map(|c| {
                         let reserved = s.mempool.spends(&c.outpoint);
                         (c, reserved)
                     })
                     .collect();
-                (coins, Wallet::next_block(&s.chain))
-            });
+                Ok::<_, crate::wallet::WalletError>((coins, Wallet::next_block(&s.chain)))
+            })?;
             Ok(json!(
                 coins
                     .iter()
@@ -1361,27 +1361,13 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
 }
 
 /// Run discovery for `wallet`. Keys derive with no lock held; each answer
-/// comes from one lock, for the new keys while the tip stays where it was
-/// and for all of them when it moves ([`Wallet::discover_coherent`],
-/// [`crate::chain::Chain::is_funded`]).
+/// comes from one lock ([`crate::chain::Chain::discovery_view`]), for the
+/// new keys while the tip stays where it was and for all of them when it
+/// moves ([`Wallet::discover_coherent`]). A read error fails the call (a
+/// restore installs nothing), rather than ending discovery early.
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
     Ok(wallet.discover_coherent(
-        &mut |since, addrs| {
-            node.with_state(|s| {
-                let tip = s.chain.tip();
-                if since.is_some_and(|t| *t != tip) {
-                    return None;
-                }
-                Some(crate::wallet::ChainView {
-                    tip,
-                    funded: addrs
-                        .iter()
-                        .filter(|a| s.chain.is_funded(a))
-                        .copied()
-                        .collect(),
-                })
-            })
-        },
+        &mut |since, addrs| node.with_state(|s| s.chain.discovery_view(since, addrs)),
         RESTORE_GAP,
         keys,
     )?)

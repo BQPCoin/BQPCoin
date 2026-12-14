@@ -109,7 +109,7 @@ fn chain_survives_restart() {
 
     let mut c = open(&db);
     assert_eq!(state(&c), before);
-    assert_eq!(bob.balance(&c), 9 * COIN);
+    assert_eq!(bob.balance(&c).unwrap(), 9 * COIN);
     for (i, b) in blocks.iter().enumerate() {
         assert_eq!(c.block_at(i as u32 + 1).as_ref(), Some(b));
     }
@@ -152,7 +152,7 @@ fn reorg_after_restart_uses_stored_undo() {
         let fork = c.tip();
         let pay = alice.pay(&c, bob.primary_address(), 20 * COIN, 0).unwrap();
         let old = extend(&mut c, vec![pay.clone()], alice.primary_address());
-        assert_eq!(bob.balance(&c), 20 * COIN);
+        assert_eq!(bob.balance(&c).unwrap(), 20 * COIN);
         // The streaming UTXO digest equals the buffered reference with a
         // payment's outputs (not coinbases) in the set.
         assert_eq!(c.utxo_digest(), c.utxo_digest_reference());
@@ -175,7 +175,7 @@ fn reorg_after_restart_uses_stored_undo() {
             reorg_depth: 1
         })
     );
-    assert_eq!(bob.balance(&c), 100 * COIN);
+    assert_eq!(bob.balance(&c).unwrap(), 100 * COIN);
     assert!(
         c.utxo(&pay.inputs[0].prev).is_some(),
         "spent coin restored from undo"
@@ -376,6 +376,21 @@ fn storage_failure_stops_the_chain_and_restart_recovers_last_commit() {
             c.submit_block(b, None),
             Err(ChainError::Storage(_))
         ));
+        // And every read of the UTXO set: the store still has block 3's set
+        // while the chain's tip is block 4, so nothing read could be paired
+        // with the tip reported (a digest, a balance, an output).
+        assert!(c.try_utxo_digest().is_err(), "a digest for the wrong tip");
+        let addrs = [alice.primary_address()].into_iter().collect();
+        assert!(c.utxos_for(&addrs).is_err());
+        assert!(alice.balance(&c).is_err());
+        let first = c.block_at(1).unwrap().txs[0].txid();
+        assert!(
+            c.try_utxo(&OutPoint {
+                txid: first,
+                index: 0
+            })
+            .is_err()
+        );
         committed
     };
     let c = open(&db);

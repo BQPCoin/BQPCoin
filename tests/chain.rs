@@ -72,9 +72,9 @@ fn funded() -> (Chain, Wallet, Wallet) {
 fn mine_and_pay() {
     let (mut chain, alice, bob) = funded();
     assert_eq!(chain.height(), 3);
-    assert_eq!(alice.balance(&chain), 150 * COIN);
+    assert_eq!(alice.balance(&chain).unwrap(), 150 * COIN);
     // Heights 1 and 2 are mature for a block at height 4 (maturity 2).
-    assert_eq!(alice.spendable(&chain).len(), 2);
+    assert_eq!(alice.spendable(&chain).unwrap().len(), 2);
 
     let tx = alice
         .pay(&chain, bob.primary_address(), 70 * COIN, 1000)
@@ -85,12 +85,12 @@ fn mine_and_pay() {
     let mut b = b;
     bqpcoin::miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
     chain.submit_block(b, None).unwrap();
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert!(pool.is_empty());
 
-    assert_eq!(bob.balance(&chain), 70 * COIN);
+    assert_eq!(bob.balance(&chain).unwrap(), 70 * COIN);
     // alice: 150 + 50 (new coinbase) + 1000 fee back to herself - 70 - 1000
-    assert_eq!(alice.balance(&chain), 130 * COIN);
+    assert_eq!(alice.balance(&chain).unwrap(), 130 * COIN);
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn reorg_to_heavier_branch_reverts_spends() {
 
     // Branch A (active): includes the payment.
     extend(&mut chain, vec![pay.clone()], alice.primary_address());
-    assert_eq!(bob.balance(&chain), 20 * COIN);
+    assert_eq!(bob.balance(&chain).unwrap(), 20 * COIN);
 
     // Branch B: two empty blocks from the fork point, mined by bob.
     let b1 = block_on(&chain, fork_point, vec![], bob.primary_address(), 1);
@@ -275,8 +275,8 @@ fn reorg_to_heavier_branch_reverts_spends() {
     );
     assert_eq!(chain.tip(), b2.hash());
     // Payment reverted; bob now holds two coinbases instead.
-    assert_eq!(bob.balance(&chain), 100 * COIN);
-    assert_eq!(alice.balance(&chain), 150 * COIN);
+    assert_eq!(bob.balance(&chain).unwrap(), 100 * COIN);
+    assert_eq!(alice.balance(&chain).unwrap(), 150 * COIN);
     assert!(chain.utxo(&pay.inputs[0].prev).is_some());
 
     // The reverted payment is valid again on the new chain.
@@ -303,7 +303,7 @@ fn invalid_heavier_branch_is_rejected_and_chain_restored() {
         Err(ChainError::CoinbaseOverpays { .. })
     ));
     assert_eq!(chain.tip(), tip);
-    assert_eq!(alice.balance(&chain), 200 * COIN);
+    assert_eq!(alice.balance(&chain).unwrap(), 200 * COIN);
 
     // Descendants of the invalid block are rejected outright.
     let b3 = block_on(&chain, b2.hash(), vec![], bob.primary_address(), 1);

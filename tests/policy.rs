@@ -630,7 +630,7 @@ fn a_reorg_that_undoes_a_timelock_evicts_the_spend() {
     assert!(matches!(r, Accepted::NewTip { .. }), "{r:?}");
     // The output now dates from height 6, and the next block is 8.
     assert_eq!(chain.utxo(&out).unwrap().height, 6);
-    pool.sync_with_chain(&chain);
+    pool.sync_with_chain(&chain).unwrap();
     assert!(!pool.contains(&s.txid()), "the spend is no longer valid");
     assert_eq!(
         chain.check_transaction(&s),

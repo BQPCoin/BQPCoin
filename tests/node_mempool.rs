@@ -166,7 +166,7 @@ fn shutdown_saves_everything_it_accepted_and_accepts_nothing_after() {
     for _ in 0..5 {
         a.mine_block(w.primary_address()).unwrap();
     }
-    let coins = a.with_state(|s| w.spendable(&s.chain));
+    let coins = a.with_state(|s| w.spendable(&s.chain).unwrap());
     let pay = |i: usize| {
         a.with_state(|s| w.pay_excluding(&s.chain, &|op| *op != coins[i].0, payee, COIN, 1_000))
             .unwrap()
