@@ -1393,8 +1393,7 @@ impl Wallet {
         let mut scan = Scan::default();
         loop {
             let mut fresh = vec![];
-            let known = seen.clone();
-            self.discover_from(&mut scan, &|a| known.contains(a), gap, keys, &mut fresh)?;
+            self.discover_from(&mut scan, &|a| seen.contains(a), gap, keys, &mut fresh)?;
             let new: Vec<Address> = fresh.iter().map(|i| self.pubs[i].address()).collect();
             match tip.as_ref().and_then(|t| view(Some(t), &new)) {
                 // Same tip: only the new keys were asked about.

@@ -464,9 +464,13 @@ are clients of it.
   continues from what the chain now shows, deriving only keys the wallet
   lacks. It needs the wallet unlocked only when it must derive a new key
   (`WalletLocked` otherwise); checking keys it already has works locked,
-  and issues none of them. Discovery checks addresses
-  against one snapshot of the chain's funded addresses, so the node's
-  lock is held for one pass over the UTXO set, not while keys derive.
+  and issues none of them. Discovery asks the chain whether each
+  derived address may hold outputs (`Chain::may_be_funded`, a lookup, no
+  pass over the UTXO set), under the node's lock for each answer but
+  never while keys derive, and decides each gap against answers from one
+  tip (§5a, "The wallet index"). Registering the wallet's funded
+  addresses in the wallet index afterwards is separate: it can take one
+  pass over the set.
   The keys discovery derives to *look* are not *issued*: the wallet keeps
   a separate, persisted issuance cursor, moved past keys handed out
   (`getnewaddress`, `newpolicykey`, imported origins) and keys found
