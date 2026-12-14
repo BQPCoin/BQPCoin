@@ -255,6 +255,7 @@ pub struct Chain {
     /// address asked about wasn't watched.
     full_scans: std::sync::atomic::AtomicU64,
     watch_passes: u64,
+    watch_lookups: u64,
     /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
     /// Their tags differ (`BQPCOIN/snapshot-nullifier/v1`,
     /// `BQPCOIN/lms-leaf/v1`), so the two kinds never collide.
@@ -339,6 +340,7 @@ impl Chain {
             funded: HashMap::new(),
             full_scans: std::sync::atomic::AtomicU64::new(0),
             watch_passes: 0,
+            watch_lookups: 0,
             nullifiers: HashSet::new(),
             store,
             pending_blocks: HashMap::new(),
@@ -779,10 +781,13 @@ impl Chain {
     /// ([`Self::may_be_funded`]); new ones that may hold outputs cost one
     /// pass over the set between them. Returns how many were new.
     pub fn watch(&mut self, addrs: impl IntoIterator<Item = Address>) -> usize {
+        let mut examined = 0u64;
         let new: HashSet<Address> = addrs
             .into_iter()
+            .inspect(|_| examined += 1)
             .filter(|a| !self.watched.contains_key(a))
             .collect();
+        self.watch_lookups += examined;
         for a in &new {
             self.watched.insert(*a, HashSet::new());
         }
@@ -805,6 +810,12 @@ impl Chain {
     /// How many times [`Self::watch`] passed over the whole set.
     pub fn watch_passes(&self) -> u64 {
         self.watch_passes
+    }
+
+    /// How many addresses [`Self::watch`] has been given in all (each a
+    /// lookup), new or already watched.
+    pub fn watch_lookups(&self) -> u64 {
+        self.watch_lookups
     }
 
     /// Is this address in the wallet index?

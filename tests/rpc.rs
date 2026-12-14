@@ -116,7 +116,7 @@ fn a_wallet_loaded_at_start_reads_the_index_from_its_first_query() {
 }
 
 /// Issuing addresses no one has paid costs the chain no pass: the next
-/// query watches them by a lookup each.
+/// use of the wallet watches each by one lookup.
 #[test]
 fn new_addresses_are_watched_without_a_pass() {
     let n = node("rpc-index-new");
@@ -128,6 +128,7 @@ fn new_addresses_are_watched_without_a_pass() {
     mine(&n, &addr, 2);
     r.ok("getbalance", json!([]));
     let passes = n.with_state(|s| s.chain.watch_passes());
+    let lookups = n.with_state(|s| s.chain.watch_lookups());
     r.ok("walletpassphrase", json!(["pw", 60]));
     let fresh: Vec<String> = (0..3)
         .map(|_| {
@@ -139,6 +140,10 @@ fn new_addresses_are_watched_without_a_pass() {
         .collect();
     r.ok("getbalance", json!([]));
     assert_eq!(n.with_state(|s| s.chain.watch_passes()), passes);
+    // Each address is looked up once, when first watched: registering the
+    // wallet's addresses as they come is linear, not a walk over all of
+    // them each time.
+    assert_eq!(n.with_state(|s| s.chain.watch_lookups()), lookups + 3);
     // Paid afterwards, they count at once.
     mine(&n, &fresh[2], 1);
     let total = 3 * Params::regtest().subsidy(1);

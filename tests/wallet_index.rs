@@ -273,3 +273,86 @@ fn watching_addresses_no_one_paid_needs_no_pass() {
     assert_eq!(c.watch_passes(), 1, "a was paid: one pass");
     agree(&c, &[a, b, cl], "all watched");
 }
+
+/// Key `i` of `seed`'s address, as the wallet derives it.
+fn key_address(seed: [u8; 64], i: u64) -> Address {
+    let mut s = seed.to_vec();
+    s.extend_from_slice(&i.to_le_bytes());
+    KeyPair::from_seed(SigScheme::SlhDsaShake128f, &s).address()
+}
+
+/// Discovery decides its gap against one view of the chain at a time. Keys
+/// 19 and 25 are funded; then a block moves key 19's funds to key 10, key
+/// 25 untouched. Whenever that block arrives (before the first view, after
+/// it, after the second, or never), a restore finds key 25: 46 keys, as
+/// from either chain held still. (Deciding key by key against a changing
+/// chain could see 10 empty before the block and 19 empty after it, and
+/// stop at 20 keys.)
+#[test]
+fn discovery_decides_each_gap_against_one_view() {
+    let seed = [5u8; 64];
+    let addr: Vec<Address> = (0..60).map(|i| key_address(seed, i)).collect();
+    let old: HashSet<Address> = HashSet::from([addr[19], addr[25]]);
+    let new: HashSet<Address> = HashSet::from([addr[10], addr[25]]);
+    for switch_after in [0, 1, 2, 3, usize::MAX] {
+        let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+        let mut views = 0;
+        let n = w
+            .discover_coherent(
+                &mut |addrs: &[Address]| {
+                    views += 1;
+                    let funded = if views <= switch_after { &old } else { &new };
+                    addrs
+                        .iter()
+                        .filter(|a| funded.contains(a))
+                        .copied()
+                        .collect()
+                },
+                20,
+                0,
+            )
+            .unwrap();
+        assert!(
+            w.addresses().contains(&addr[25]),
+            "missed key 25 (block after view {switch_after})"
+        );
+        assert_eq!(n, 46, "block after view {switch_after}");
+    }
+}
+
+/// The chain changes just as discovery would stop: under the old view only
+/// key 19 is funded, so keys 0..39 are derived and a round derives nothing
+/// new; the next view shows keys 39 and 55 funded too. Discovery must go on
+/// against that view (to key 75) rather than stop on the old one.
+#[test]
+fn discovery_goes_on_when_the_last_view_differs() {
+    let seed = [6u8; 64];
+    let addr: Vec<Address> = (0..80).map(|i| key_address(seed, i)).collect();
+    let old: HashSet<Address> = HashSet::from([addr[19]]);
+    let new: HashSet<Address> = HashSet::from([addr[19], addr[39], addr[55]]);
+    for switch_after in [0, 1, 2] {
+        let mut w = Wallet::from_seed(seed, SigScheme::SlhDsaShake128f);
+        let mut views = 0;
+        let n = w
+            .discover_coherent(
+                &mut |addrs: &[Address]| {
+                    views += 1;
+                    let funded = if views <= switch_after { &old } else { &new };
+                    addrs
+                        .iter()
+                        .filter(|a| funded.contains(a))
+                        .copied()
+                        .collect()
+                },
+                20,
+                0,
+            )
+            .unwrap();
+        assert!(
+            w.addresses().contains(&addr[55]),
+            "missed key 55 (funds seen from view {})",
+            switch_after + 1
+        );
+        assert_eq!(n, 76, "funds seen from view {}", switch_after + 1);
+    }
+}

@@ -356,6 +356,10 @@ pub struct Wallet {
     by_key: HashMap<PublicKey, u32>,
     /// Tracked policies, by address.
     descriptors: HashMap<Address, Descriptor>,
+    /// Every address the wallet asks the chain about (its keys' and its
+    /// policies'), in the order it gained them: a node watches the ones
+    /// added since it last looked ([`Self::watch_since`]).
+    watch_log: Vec<Address>,
     /// Hashes of the preimages the wallet knows (the preimages themselves
     /// are secrets).
     preimage_hashes: HashSet<[u8; 32]>,
@@ -395,6 +399,7 @@ impl Wallet {
             by_address: HashMap::new(),
             by_key: HashMap::new(),
             descriptors: HashMap::new(),
+            watch_log: vec![],
             preimage_hashes: HashSet::new(),
             secrets: Some(Secrets {
                 seed,
@@ -417,17 +422,17 @@ impl Wallet {
             next_index: p.next_index,
             by_address: HashMap::new(),
             by_key: HashMap::new(),
-            descriptors: p
-                .descriptors
-                .into_iter()
-                .map(|d| (d.address(), d))
-                .collect(),
+            descriptors: HashMap::new(),
+            watch_log: vec![],
             preimage_hashes: p.preimage_hashes.into_iter().collect(),
             secrets: None,
             signing_state: None,
         };
         for (i, pk) in p.keys {
             w.add_public(i, pk);
+        }
+        for d in p.descriptors {
+            w.add_descriptor(d);
         }
         w
     }
@@ -450,7 +455,9 @@ impl Wallet {
     }
 
     fn add_public(&mut self, index: u32, pk: PublicKey) {
-        self.by_address.insert(pk.address(), index);
+        if self.by_address.insert(pk.address(), index).is_none() {
+            self.watch_log.push(pk.address());
+        }
         self.by_key.insert(pk.clone(), index);
         self.pubs.insert(index, pk);
     }
@@ -625,9 +632,15 @@ impl Wallet {
             self.derive(index)?;
             self.issued(index);
         }
+        Ok(self.add_descriptor(d.clone()))
+    }
+
+    fn add_descriptor(&mut self, d: Descriptor) -> Address {
         let addr = d.address();
-        self.descriptors.insert(addr, d.clone());
-        Ok(addr)
+        if self.descriptors.insert(addr, d).is_none() && !self.by_address.contains_key(&addr) {
+            self.watch_log.push(addr);
+        }
+        addr
     }
 
     /// The tracked policy at `addr`.
@@ -653,11 +666,16 @@ impl Wallet {
         a
     }
 
-    /// How many addresses [`Self::watch_set`] holds; it only grows (keys
-    /// and descriptors are added, never removed), so a node re-watches
-    /// when this changes.
+    /// How many addresses [`Self::watch_set`] holds. It only grows (keys
+    /// and descriptors are added, never removed).
     pub fn watch_len(&self) -> usize {
-        self.by_address.len() + self.descriptors.len()
+        self.watch_log.len()
+    }
+
+    /// The addresses gained after the first `n` (in the order gained): what
+    /// a node that watched `n` of them still has to watch.
+    pub fn watch_since(&self, n: usize) -> &[Address] {
+        &self.watch_log[n.min(self.watch_log.len())..]
     }
 
     /// Remember a hashlock preimage; returns its hash.
@@ -1304,6 +1322,36 @@ impl Wallet {
             index += 1;
         }
         Ok(self.pubs.len() as u32)
+    }
+
+    /// [`Self::discover`] with every gap decision made against one
+    /// coherent view of the chain. Keys derive with no chain access; then
+    /// `view` is asked, once, which of all the derived keys' addresses hold
+    /// anything (a node answers under one lock). Discovery runs again on
+    /// that answer, deriving further if it finds funds nearer the end, and
+    /// stops once a round derives nothing new and the view hasn't changed:
+    /// the gap it stops at holds against a single state of the chain, even
+    /// if blocks arrive meanwhile. A key taken as used by an older view only
+    /// keeps the issuance cursor past it. Returns how many keys the wallet
+    /// has.
+    pub fn discover_coherent(
+        &mut self,
+        view: &mut dyn FnMut(&[Address]) -> HashSet<Address>,
+        gap: u32,
+        keys: u32,
+    ) -> Result<u32, WalletError> {
+        let mut seen: Option<HashSet<Address>> = None;
+        loop {
+            let before = self.pubs.len();
+            let funded = seen.clone().unwrap_or_default();
+            self.discover(&|a| funded.contains(a), gap, keys)?;
+            let addrs: Vec<Address> = self.pubs.values().map(|k| k.address()).collect();
+            let now = view(&addrs);
+            if self.pubs.len() == before && seen.as_ref() == Some(&now) {
+                return Ok(self.pubs.len() as u32);
+            }
+            seen = Some(now);
+        }
     }
 
     pub fn primary_address(&self) -> Address {

@@ -1917,15 +1917,32 @@ change (block, payment, reorg undo):
   about n/2^64 for n funded addresses). About 34 bytes per funded address,
   built when the chain opens.
 
-A node keeps its wallet's addresses watched: before each RPC call it
-watches any the wallet has gained (`Wallet::watch_set`: its keys and
-tracked policies), which costs a lookup per address unless one may hold
-outputs, and then one pass for all of them. So a wallet loaded at start
-costs one pass on its first call, and new addresses (no one has paid them
-yet) cost nothing. Discovery (`restorewallet`, `rescanwallet`) asks
-`may_be_funded` for each derived key instead of first copying every
-funded address (1 GiB and 3 s at ten million). The index lives in memory
-only: after a restart the node watches again.
+A node keeps its wallet's addresses watched. Each RPC method that uses
+the wallet takes it through one guard that first watches the addresses
+the wallet has gained since the last time (`Wallet::watch_since`: its keys
+and tracked policies, in the order gained), then reads with that same
+guard, so no address can be added between the two. Each new address costs
+one lookup, and one pass covers all of them if any may hold outputs. So a
+wallet loaded at start costs one pass on its first use, and new addresses
+(no one has paid them yet) cost a lookup each; registering addresses as
+they come is linear (`Chain::watch_lookups` counts them). Methods that
+don't use the wallet (`getblockcount`, `setmining`, `stop`, ...) never
+wait for it, even while it signs. The index lives in memory only: after a
+restart the node watches again.
+
+Discovery (`restorewallet`, `rescanwallet`) used to copy every funded
+address first (1 GiB and 3 s at ten million) and decide each gap against
+that one copy. It now derives keys with no chain access, then asks the
+chain once, under one lock, which of all the derived keys' addresses may
+hold outputs (`may_be_funded`), and runs the gap decision on that answer
+(`Wallet::discover_coherent`). If that finds funds nearer the end it
+derives further and asks again, and it stops only when a round derives
+nothing new and the answer hasn't changed. So the gap it stops at holds
+against a single state of the chain even if blocks arrive meanwhile:
+deciding key by key against a changing chain could see a key empty before
+a block and another empty after it, and stop short of a key funded
+throughout. A key taken as used by an older answer only keeps the
+issuance cursor past it.
 
 Measured by `tests/scale_wallet.rs` (ignored; release build; its own test
 binary): wide coinbases to distinct addresses, one output in 1,000 to one
@@ -1935,30 +1952,36 @@ Times are from a run without allocation counting; memory from one with.
 | | 100,000 UTXOs | 1,000,000 UTXOs | 10,000,000 UTXOs |
 |---|---:|---:|---:|
 | The wallet's outputs | 150 | 1,500 | 15,000 |
-| Wallet balances, by a pass / by the index | 4–5 ms / 16–53 µs | 73–80 ms / 0.2–0.3 ms | 0.57–0.63 s / 7.4–9.3 ms |
-| Spendable coins, pass / index | 3.5–4.3 ms / 6–7 µs | 73–82 ms / 0.18–0.31 ms | 0.53–0.65 s / 4.8–6.5 ms |
-| Policy coins, pass / index | 2.9–3.5 ms / 18–24 µs | 74–80 ms / 0.22–0.27 ms | 0.51–0.63 s / 3.0–5.1 ms |
-| Watching the wallet's 22 addresses (one pass) | 3 ms | 73–79 ms | 0.52–0.66 s |
+| Wallet balances, by a pass / by the index | 4–5 ms / 16–53 µs | 68–80 ms / 0.2–0.3 ms | 0.57–0.65 s / 7.4–9.4 ms |
+| Spendable coins, pass / index | 3.5–4.7 ms / 6–7 µs | 71–82 ms / 0.17–0.31 ms | 0.53–0.78 s / 4.8–7.2 ms |
+| Policy coins, pass / index | 2.9–3.8 ms / 18–25 µs | 71–80 ms / 0.20–0.27 ms | 0.51–0.80 s / 3.0–5.2 ms |
+| Watching the wallet's 22 addresses (one pass) | 3–3.5 ms | 70–81 ms | 0.52–0.66 s |
 | The index's memory | 0.02 MiB | 0.16 MiB | 1.96 MiB |
-| Watching 20 addresses no one paid | 12 µs | 20 µs | 20–86 µs |
-| Discovery: funded-address snapshot (before) | 8–9 ms, +8 MiB | 0.21–0.24 s, +130 MiB | 3.0–3.4 s, +1,040 MiB |
-| Discovery: 1,000 `may_be_funded` lookups | 70–92 µs | 85–89 µs | 0.10–0.16 ms |
-| Restart (`Chain::open`) | 49–59 ms | 0.76–0.93 s | 10.1–10.4 s |
+| Watching 20 addresses no one paid | 10–13 µs | 13–22 µs | 20–86 µs |
+| Discovery: funded-address snapshot (before) | 8–9 ms, +8 MiB | 0.20–0.24 s, +130 MiB | 3.0–3.5 s, +1,040 MiB |
+| Discovery: 1,000 `may_be_funded` lookups | 50–92 µs | 79–89 µs | 0.10–0.21 ms |
+| A block of 2,000 outputs, all the wallet's / reorg taking it off | 10–12 ms / 3.5–3.7 ms | 13 ms / 7.0–8.5 ms | 17–29 ms / 20–30 ms |
+| Restart (`Chain::open`) | 49–61 ms | 0.74–0.93 s | 10.1–10.7 s |
 
-Ranges are over this PR's runs. At each size the benchmark also connects
-a block paying the wallet 2,000 outputs (6–20 ms) and reorgs it off
-(4–21 ms), and checks that the index gives exactly what a pass gives
-after each, and after a restart.
+Ranges are over this PR's runs (the dense block's over two: before them
+the benchmark's block paid the wallet only 3 of its 2,000 outputs). The
+block's 2,000 outputs all pay the wallet, which the benchmark asserts
+exactly; it checks that the index gives exactly what a pass gives after
+the block, after the reorg, and after a restart.
 
 What it costs. The counts are the price of watching new addresses and
 discovering without a pass: about 34 MiB per million funded addresses
 (here every output has its own address, the most they can cost), and
-restart at ten million UTXOs takes 10.1–10.4 s against 8.2–8.6 s without
+restart at ten million UTXOs takes 10.1–10.7 s against 8.2–8.6 s without
 them (the hashing of ten million fingerprints). Tests:
 `tests/wallet_index.rs` checks the index and the counts against a pass
 through payments, an output spent in its own block, a reorg and a
-restart; `tests/rpc.rs` checks that no wallet method over RPC passes over
-the set, including a wallet loaded from its file at start and a rescan.
+restart, and that discovery finds a key funded throughout however the
+chain changes between its views; `tests/rpc.rs` checks that no wallet
+method over RPC passes over the set (including a wallet loaded from its
+file at start and a rescan) and that issuing addresses one at a time
+looks each up once; `tests/signing_lock.rs` checks that `getblockcount`
+answers while `send` is signing.
 
 **One atomic commit per block.** `submit_block` tracks every index entry,
 UTXO, undo record and active-chain height it changes. At the end it writes

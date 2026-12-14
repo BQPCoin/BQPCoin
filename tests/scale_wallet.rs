@@ -35,6 +35,16 @@ impl Payees {
             Address(tagged_hash("BQPCOIN/scale-wallet/v1", &[&i.to_le_bytes()]))
         }
     }
+
+    /// Every output to the wallet: its receiving keys in turn, every tenth
+    /// to its policy.
+    fn dense(&self, i: u64) -> Address {
+        if i % 10 == 9 {
+            self.policy
+        } else {
+            self.keys[(i % self.keys.len() as u64) as usize]
+        }
+    }
 }
 
 /// A block on `prev` whose coinbase splits the subsidy into `n` outputs, to
@@ -44,7 +54,7 @@ fn wide_block(
     prev: Hash512,
     n: u64,
     first: u64,
-    payees: &Payees,
+    payee: &dyn Fn(u64) -> Address,
     tag: u64,
 ) -> Block {
     let height = chain.height_of(&prev).unwrap() + 1;
@@ -53,7 +63,7 @@ fn wide_block(
     let mut outputs: Vec<TxOut> = (0..n)
         .map(|i| TxOut {
             value: each,
-            address: payees.of(first + i),
+            address: payee(first + i),
         })
         .collect();
     outputs[0].value += subsidy - each * n;
@@ -133,7 +143,7 @@ fn the_wallet_index_at_scale() {
             let mut made = 0;
             while made < n {
                 let k = per_block.min(n - made);
-                let b = wide_block(&chain, chain.tip(), k, made, &payees, 0);
+                let b = wide_block(&chain, chain.tip(), k, made, &|i| payees.of(i), 0);
                 chain.submit_block(b, None).unwrap();
                 made += k;
             }
@@ -179,16 +189,20 @@ fn the_wallet_index_at_scale() {
         let passes = chain.watch_passes();
         let (_, fresh, _) = measure(|| chain.watch(probes[..20].iter().copied()));
         assert_eq!(chain.watch_passes(), passes);
-        // A block paying the wallet, then a two-block rival that takes it
-        // off: the index follows both ways.
+        // A block whose 2,000 outputs all pay the wallet, then a two-block
+        // rival that takes it off: the index follows both ways.
         let fork = chain.tip();
-        let blk = wide_block(&chain, fork, 2_000, n, &payees, 0);
+        let blk = wide_block(&chain, fork, 2_000, 0, &|i| payees.dense(i), 0);
         let (_, connect, _) = measure(|| chain.submit_block(blk, None).unwrap());
         let more = agree(&chain, &set, "after a block paying the wallet");
-        assert!(more > coins);
-        let r1 = wide_block(&chain, fork, 1, u64::MAX / 2, &payees, 1);
+        assert_eq!(
+            more - coins,
+            2_000,
+            "every output of the block is the wallet's"
+        );
+        let r1 = wide_block(&chain, fork, 1, u64::MAX / 2, &|i| payees.of(i), 1);
         chain.submit_block(r1.clone(), None).unwrap();
-        let r2 = wide_block(&chain, r1.hash(), 1, u64::MAX / 2 + 1, &payees, 1);
+        let r2 = wide_block(&chain, r1.hash(), 1, u64::MAX / 2 + 1, &|i| payees.of(i), 1);
         let (r, reorg, _) = measure(|| chain.submit_block(r2, None));
         assert!(
             matches!(r, Ok(Accepted::NewTip { reorg_depth: 1, .. })),
@@ -229,7 +243,7 @@ fn the_wallet_index_at_scale() {
         );
         println!("  watch 20 addresses no one paid      {fresh:>10.2?} (no pass)");
         println!(
-            "  a block paying the wallet (2,000 outputs) {connect:>8.2?}; reorg taking it off {reorg:>8.2?}"
+            "  a block of 2,000 outputs, all the wallet's {connect:>8.2?}; reorg taking it off {reorg:>8.2?}"
         );
         println!("  restart and watch                  {reopen:>10.2?}");
         drop(chain);
