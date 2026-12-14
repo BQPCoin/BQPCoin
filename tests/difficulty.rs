@@ -9,14 +9,25 @@ use bqpcoin::*;
 /// Mines a regtest chain with one simulated history's timestamps and checks
 /// every target. Returns the history's period targets.
 fn cross_check(p: &Params, phases: &[Phase], seed: u64) -> Vec<u128> {
+    cross_check_rule(p, phases, seed, bqpcoin::difficulty::Rule::Window, 1000.0)
+}
+
+/// The same under any rule, with `eval_ms` per evaluation.
+fn cross_check_rule(
+    p: &Params,
+    phases: &[Phase],
+    seed: u64,
+    rule: bqpcoin::difficulty::Rule,
+    eval_ms: f64,
+) -> Vec<u128> {
     let run = simulate(&SimConfig {
         params: p,
-        eval_ms: 1000.0,
+        eval_ms,
         phases,
         max_seconds: f64::INFINITY,
         max_blocks: 90,
         seed,
-        rule: bqpcoin::difficulty::Rule::Window,
+        rule,
         launch_delay: 0,
         clock_jitter: 0,
     });
@@ -25,12 +36,17 @@ fn cross_check(p: &Params, phases: &[Phase], seed: u64) -> Vec<u128> {
     let addr = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f).primary_address();
     for height in 1..=run.height() {
         let prev = chain.tip();
-        let want = run
-            .periods
-            .iter()
-            .rfind(|q| q.first_height <= height)
-            .unwrap()
-            .target;
+        // The simulated target of this very block (periods only report
+        // each interval's first target, which under ASERT is not all).
+        let want = run.targets[height as usize];
+        if rule == bqpcoin::difficulty::Rule::Window {
+            let period = run
+                .periods
+                .iter()
+                .rfind(|q| q.first_height <= height)
+                .unwrap();
+            assert_eq!(period.target, want, "seed {seed}, height {height}");
+        }
         assert_eq!(
             chain.expected_target(&prev),
             want,
@@ -60,7 +76,12 @@ fn cross_check(p: &Params, phases: &[Phase], seed: u64) -> Vec<u128> {
             "seed {seed}, height {height}"
         );
     }
-    run.periods.iter().map(|q| q.target).collect()
+    // Window: each period's target; ASERT: every block's.
+    if rule == bqpcoin::difficulty::Rule::Window {
+        run.periods.iter().map(|q| q.target).collect()
+    } else {
+        run.targets[1..=run.height() as usize].to_vec()
+    }
 }
 
 #[test]
@@ -146,6 +167,7 @@ fn difficulty_sim_reports_asert_on_its_own_terms() {
         "settled (",
         "runs that settled",
         "by retarget period",
+        "retarget every",
     ] {
         assert!(!text.contains(window_only), "{window_only}: {text}");
     }
@@ -153,9 +175,18 @@ fn difficulty_sim_reports_asert_on_its_own_terms() {
         text.contains("by reporting interval of 2016 blocks"),
         "{text}"
     );
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .contains("ASERT with a 12 h half-life"),
+        "{text}"
+    );
     // The window rule keeps its own summary.
     let out = run(&[
         "difficulty-sim",
+        "--rule",
+        "window",
         "--cores",
         "1.2",
         "--days",
@@ -176,5 +207,57 @@ fn difficulty_sim_reports_asert_on_its_own_terms() {
             err.contains("--days must be a whole number of at least 60"),
             "{days}: {err}"
         );
+    }
+}
+
+/// Under ASERT (the rehearsal network: the testnet's rule, cheap PoW), the
+/// simulator's targets are the chain's at every height, through fast,
+/// slow and steady stretches that move the target both ways.
+#[test]
+fn the_simulators_asert_targets_are_the_chains() {
+    let p = Params::testnet_rehearsal();
+    let rule = bqpcoin::difficulty::Rule::of(&p);
+    assert!(matches!(rule, bqpcoin::difficulty::Rule::Asert { .. }));
+    // Genesis expects 16 evaluations; at 1 s each, 1 core is 16 s a block
+    // (far ahead of schedule), 0.01 cores 1,600 s (behind).
+    let phase = |from_seconds, cores| Phase {
+        from_seconds,
+        cores,
+    };
+    let phases = [phase(0.0, 1.0), phase(400.0, 0.01), phase(60_000.0, 0.027)];
+    let (mut below, mut above) = (false, false);
+    for seed in 0..10 {
+        let targets = cross_check_rule(&p, &phases, seed, rule, 1000.0);
+        below |= targets.iter().any(|&t| t < p.genesis_target);
+        above |= targets.iter().any(|&t| t > p.genesis_target);
+    }
+    assert!(below && above, "the targets moved both ways");
+}
+
+/// A network whose genesis is at time 0 (custom parameters allow it): block
+/// 1's virtual parent then predates time 0, and the anchor arithmetic stays
+/// signed in both consensus and the simulator. Block 2 after a block 1 at
+/// t = 1 is exactly on schedule, so it has the genesis target, and the
+/// simulator agrees with a real chain from genesis.
+#[test]
+fn an_early_genesis_keeps_the_anchor_exact() {
+    let p = Params {
+        genesis_time: 0,
+        ..Params::testnet_rehearsal()
+    };
+    p.validate().unwrap();
+    let Retarget::Asert { half_life_secs } = p.retarget else {
+        panic!()
+    };
+    assert_eq!(p.asert_target(half_life_secs, 1, 1, 1), p.genesis_target);
+    // Simulated histories starting at time 0 (block 1 within the first
+    // seconds), mined as real blocks.
+    let rule = bqpcoin::difficulty::Rule::of(&p);
+    let phases = [Phase {
+        from_seconds: 0.0,
+        cores: 2.0,
+    }];
+    for seed in 0..5 {
+        cross_check_rule(&p, &phases, seed, rule, 1000.0);
     }
 }

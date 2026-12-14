@@ -45,6 +45,6 @@ pub use chain::{Accepted, CacheCaps, Chain, ChainError};
 pub use crypto::{Address, KeyPair, PublicKey, SigScheme};
 pub use hash::Hash512;
 pub use mempool::Mempool;
-pub use params::Params;
+pub use params::{Params, Retarget};
 pub use tx::{Amount, COIN, OutPoint, Transaction, TxIn, TxOut, Witness};
 pub use wallet::Wallet;

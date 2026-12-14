@@ -16,7 +16,7 @@ use crate::block::{Block, BlockHeader, Target, merkle_root, work_for_target};
 use crate::bounded::BoundedSet;
 use crate::crypto::{Address, PublicKey};
 use crate::hash::{Hash512, tagged_hash};
-use crate::params::{Params, ParamsError};
+use crate::params::{Params, ParamsError, Retarget};
 use crate::pow;
 use crate::store::{
     Batch, ClosedStore, DiskStore, FORMAT_VERSION, IndexEntry, META_CHAIN_ID, META_CONSENSUS,
@@ -354,7 +354,12 @@ impl Chain {
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
-                        "database was created under different consensus parameters".into(),
+                        "chain database was created under different consensus rules or parameters \
+                         (for example before a consensus upgrade): move chain.redb aside and \
+                         resync from peers on the same rules; the wallet, its signing state and \
+                         the node identity are separate files and are kept (docs/OPERATING.md, \
+                         \"Consensus upgrades\")"
+                            .into(),
                     )
                     .into());
                 }
@@ -795,21 +800,45 @@ impl Chain {
         self.check_header_basic(first)?;
         self.check_header_context(first, None)?;
         self.count_prechecked(1);
-        self.precheck_extension(first, parent_height + 1, &hs[1..])
+        let block1 = self.branch_block1_time(first);
+        self.precheck_extension(first, parent_height + 1, &hs[1..], block1)
+    }
+
+    /// The timestamp of block 1 on the chain ending at the stored block
+    /// `hash` (ASERT's anchor); `None` for genesis or an unknown block.
+    pub fn block1_time(&self, hash: &Hash512) -> Option<u64> {
+        let e = self.entries.get(hash)?;
+        (e.height >= 1).then(|| self.entries[&self.ancestor(hash, 1)].header.time)
+    }
+
+    /// The timestamp of block 1 on the branch that `first` (a header whose
+    /// parent is stored) starts or continues: `first`'s own if it is block
+    /// 1, else its parent's chain's. `None` if the parent isn't stored.
+    pub fn branch_block1_time(&self, first: &BlockHeader) -> Option<u64> {
+        match self.height_of(&first.prev)? {
+            0 => Some(first.time),
+            _ => self.block1_time(&first.prev),
+        }
     }
 
     /// Pre-check headers `hs` that continue an already pre-checked run
     /// ending in `prev` at height `prev_height`: continuity and target
     /// rules, each header relative to its predecessor. Lets sync check a
     /// buffered branch page by page in linear total work, without
-    /// re-checking what came before.
+    /// re-checking what came before. Under ASERT each target is checked
+    /// exactly, which needs the branch's block-1 timestamp: `block1_time`
+    /// (from [`Chain::branch_block1_time`] when the run began), unless `hs`
+    /// starts at block 1. Without it a later header is `Orphan`: its
+    /// context is unknown.
     pub fn precheck_extension(
         &self,
         prev: &BlockHeader,
         prev_height: u32,
         hs: &[BlockHeader],
+        block1_time: Option<u64>,
     ) -> Result<(), ChainError> {
         let mut prev = prev;
+        let mut block1 = block1_time;
         for (i, h) in hs.iter().enumerate() {
             self.count_prechecked(1);
             self.check_header_basic(h)?;
@@ -817,12 +846,26 @@ impl Chain {
                 return Err(ChainError::DisconnectedHeaders);
             }
             let height = prev_height + 1 + i as u32;
-            let ok = if height.is_multiple_of(self.params.retarget_interval) {
-                // Bounds from the same function full validation uses.
-                let (hardest, easiest) = self.params.retarget_bounds(prev.target, height);
-                (hardest..=easiest).contains(&h.target)
-            } else {
-                h.target == prev.target
+            let ok = match self.params.retarget {
+                Retarget::Window if height.is_multiple_of(self.params.retarget_interval) => {
+                    // Bounds from the same function full validation uses.
+                    let (hardest, easiest) = self.params.retarget_bounds(prev.target, height);
+                    (hardest..=easiest).contains(&h.target)
+                }
+                Retarget::Window => h.target == prev.target,
+                // Exactly the target full validation requires.
+                Retarget::Asert { half_life_secs } => {
+                    if height == 1 {
+                        block1 = Some(h.time);
+                    }
+                    let Some(b1) = block1 else {
+                        return Err(ChainError::Orphan);
+                    };
+                    h.target
+                        == self
+                            .params
+                            .asert_target(half_life_secs, b1, height - 1, prev.time)
+                }
             };
             if !ok {
                 return Err(ChainError::BadTarget);
@@ -996,6 +1039,12 @@ impl Chain {
     /// Target required for a child of `parent`.
     pub fn expected_target(&self, parent: &Hash512) -> Target {
         let p = &self.entries[parent];
+        if let Retarget::Asert { half_life_secs } = self.params.retarget {
+            let block1 = self.block1_time(parent).unwrap_or(0);
+            return self
+                .params
+                .asert_target(half_life_secs, block1, p.height, p.header.time);
+        }
         let height = p.height + 1;
         let interval = self.params.retarget_interval;
         if !height.is_multiple_of(interval) {

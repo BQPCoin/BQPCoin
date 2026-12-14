@@ -1,9 +1,9 @@
 # Running a BQPCoin testnet node
 
 For operators of the public testnet (`--network test`, `bqpcoin-testnet-1`).
-Mainnet is not launched: its retarget rule and launch difficulty are open
-decisions (ARCHITECTURE §4, "Launch calibration and network growth"), and
-BTC claims are disabled on both networks. Testnet coins have no value, and
+Mainnet is not launched: its launch difficulty is an open decision
+(ARCHITECTURE §4), and BTC claims are disabled on both networks. Both use
+ASERT difficulty with a 12-hour half-life (consensus rules version 8). Testnet coins have no value, and
 a testnet reset starts a new chain whose signatures are not valid on the old
 one (ARCHITECTURE §5c).
 
@@ -204,10 +204,54 @@ one-time signing only on fresh keys.
 ## Upgrading
 
 Stop the node (`bqpcoin rpc stop`), replace the binary after verifying it
-as above, and start it with the same options. A release that changes
-consensus rules says so in its notes; a testnet reset (a new network name)
-needs a new data directory and new wallets, since nothing signed on the old
-testnet is valid on the new one.
+as above, and start it with the same options. That is all a release with
+the same consensus rules needs. A release that changes them says so in
+its notes, and is a coordinated switch instead (below).
+
+### Consensus upgrades
+
+A node's chain database is bound to the consensus rules it was created
+under (the consensus digest), so a binary with other rules refuses it at
+start ("chain database was created under different consensus rules"). And
+nodes on different rules don't connect: the handshake binds the network
+ID, which commits to the rules. So an upgrade such as consensus rules
+version 7 to 8 (ASERT difficulty) is a switch every operator makes
+together:
+
+1. Agree a time, and seeds (`--seed NODEID@HOST:PORT`) that will run the
+   new release.
+2. Stop the node and move the old database aside, keeping it for a
+   rollback:
+
+   ```bash
+   mv /var/lib/bqpcoin/chain.redb /var/lib/bqpcoin/chain.redb.v7
+   ```
+
+3. Install the new binary and start it with the same options and the
+   new seeds. It starts a fresh database and syncs the new chain.
+
+Everything else in the data directory stays and still works: the wallet
+(`wallet.dat`), its one-time signing state (`wallet.signing-state` and its
+`.lock`, which must never be replaced by an older copy), the node identity
+(`identity.key`), the address book and anchors. The saved mempool is
+checked again on load, transaction by transaction, so payments spending
+the old chain's outputs drop out.
+
+**Whether the old chain carries over depends on the change.** Version 8
+does not: blocks mined under the window rule don't have ASERT's targets,
+so the new rules start a new chain from the same genesis, and balances on
+the old chain don't exist on the new one (wallet keys do). Because the
+network name and genesis are unchanged, so is the signing domain: a
+payment signed on the old chain could be replayed on the new one where
+the same outputs exist (the same coinbase address at the same height, for
+instance). No network has run version 7 publicly, so version 8 needs no
+more than this; a network that has should pair a chain-restarting
+upgrade with a reset (a new name and genesis, ARCHITECTURE §5c), which
+also changes the signing domain.
+
+**Rollback:** stop the node, move the new `chain.redb` aside, put
+`chain.redb.v7` back as `chain.redb`, and start the old binary (with peers
+still on the old rules).
 
 ## Hosted testnet rehearsal
 

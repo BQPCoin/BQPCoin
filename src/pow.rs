@@ -289,6 +289,16 @@ fn workers() -> &'static Workers {
     })
 }
 
+/// Header PoW evaluations [`verify_headers`] has run in this process.
+static EVALUATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Header PoW evaluations [`verify_headers`] has run in this process (the
+/// header gate's cost, which tests bound).
+#[doc(hidden)]
+pub fn headers_evaluated() -> u64 {
+    EVALUATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// (worker threads, peak simultaneously running verification jobs).
 #[doc(hidden)]
 pub fn worker_stats() -> (usize, usize) {
@@ -360,6 +370,7 @@ pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), Veri
                     panic!("injected verification fault");
                 }
                 let ok = meets_target(&h, &p);
+                EVALUATED.fetch_add(1, Relaxed);
                 let _ = rtx.send((i, ok));
             });
             w.tx.lock()

@@ -1043,18 +1043,19 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     header-only storage.
 * **Launch difficulty** (`MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2` in
   `src/params.rs`). The genesis target expects 2^12 evaluations per block,
-  which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 16×
-  easier, so a network smaller than assumed can still retarget down.
+  which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 256×
+  easier (16 evaluations a block, since consensus rules version 8; 16×
+  before), so a network far smaller than assumed can still retarget down.
   Earlier drafts used 2^32 evaluations for both, about 24 core-years per
-  block, with no way to get easier. The assumption is deliberately low
-  because the risks are asymmetric:
-  * Too low: the first retarget periods are fast. 1,000 cores mine the
-    first 2,016 blocks in about 24 minutes (simulated; see "Launch
-    calibration and network growth" below).
-  * Too high: the chain stalls until the first retarget, which with a 4×
-    clamp per period can take years.
+  block, with no way to get easier. Under ASERT (below, "ASERT") a wrong
+  assumption costs days: 1,000 cores are on schedule after about a day,
+  0.1 cores after about 2.6 days. Under the window rule it cost periods:
+  1,000 cores mined the first 2,016 blocks in about 24 minutes, and an
+  overestimate stalled the chain until the first retarget, which with a
+  4× clamp per period could take years.
 
-  **Retarget rules** (consensus rules version 2, committed in
+  **The window rule** (consensus rules version 2; mainnet's and the
+  testnet's until version 8, regtest's still; committed in
   `Params::consensus_digest`):
   * Arithmetic is exact: `floor(old · actual / expected)` with a 192-bit
     intermediate. The previous overflow fallback divided first and could
@@ -1080,7 +1081,14 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
 
-### Launch calibration and network growth **[modelled]**
+### Launch calibration and network growth **[modelled; the window rule, before rules version 8]**
+
+This section measures the window rule that mainnet and the testnet used
+up to consensus rules version 7 (`bqpcoin difficulty-sim --rule window`
+reproduces it); its findings led to ASERT, below, which they use now.
+Regtest still uses a window. The figures here are historical: under
+version 8's floor of 16 evaluations some of them would differ (a network
+of 0.01 cores, for one, gets ten-minute blocks).
 
 `bqpcoin difficulty-sim` (`src/difficulty.rs`, not consensus) runs seeded
 histories of the retarget rule against a schedule of CPU cores
@@ -1170,16 +1178,17 @@ measured hosted-testnet hash rate, erring low. Departures and strategic
 miners (timestamp manipulation, hash rate hopping when difficulty lags)
 are what the replacement rule should be judged on.
 
-### ASERT **[modelled; not consensus]**
+### ASERT **[built: consensus rules version 8]**
 
-The replacement candidate is ASERT (aserti3-2d), the rule Bitcoin Cash
-has used since November 2020: every block's target is computed from one
-fixed anchor block and the tip, doubling for each half-life the chain
-falls behind its ideal schedule (one block per 600 s since the anchor)
-and halving for each half-life it gets ahead. There is no window and no
-clamp; a hash-rate change is answered within hours. Consensus still uses
-the window rule; this section is the arithmetic and a comparison, so the
-choice can be made before PR #38 wires it in.
+Mainnet and the testnet (and its rehearsal network) set every block's
+target by ASERT (aserti3-2d), the rule Bitcoin Cash has used since
+November 2020: the target is computed from one fixed anchor block and the
+tip, doubling for each half-life the chain falls behind its ideal
+schedule (one block per 600 s since the anchor) and halving for each
+half-life it gets ahead. There is no window and no clamp; a hash-rate
+change is answered within days. Regtest keeps the window rule, for fast
+local tests of retargeting. The choice, its arithmetic and the comparison
+behind it follow; "In consensus" below says how it is wired in.
 
 **Arithmetic** (`src/asert.rs`): all integers. The exponent, in 1/65536ths
 of a half-life, is `((tip time − anchor's parent time) − 600 · (tip height
@@ -1204,7 +1213,7 @@ with the anchor's target is taken in 256 bits, floored, and clamped to
 taken as one spacing before block 1's own: the schedule starts when mining
 does. Anchored at genesis instead, a launch after the genesis timestamp
 counts as the chain being behind: 30 days late, the first day mines about
-2,290 blocks at the floor (table below).
+4,428 blocks at the floor (table below).
 
 **Simulation.** `bqpcoin difficulty-sim --rule asert --half-life H
 [--anchor first|genesis]`, with the window rules kept as baselines. The
@@ -1230,9 +1239,9 @@ the drop)._
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 2,016-block window | 78.8 days (81.1) | 11.2 h (2.0 days) | never | never | — | — | 43 | never |
 | 144-block window | 8.5 days (11.0) | 11.4 h (46.4 h) | 92.7 days | 92.7 days (118.8) | 151 of 1,000 | 0.00% (0.59%) | 43 | never |
-| ASERT, 6 h | 32.3 h (10.7 days) | 11.6 h (2.1 days) | 47.6 h | 2.2 days (11.5) | 1,000 of 1,000 | 0.35% (0.62%) | 4,081 | 7.8 days (25.8) |
-| ASERT, 12 h | 2.4 days (2.8) | 11.4 h (2.3 days) | 4.0 days | 4.1 days (4.6) | 168 of 1,000 | 0.00% (0.03%) | 3,841 | 6.5 days (25.3) |
-| ASERT, 24 h | 4.8 days (5.3) | 11.3 h (2.1 days) | 8.1 days | 8.2 days (8.8) | 0 of 1,000 | 0 | 3,363 | 11.6 days (24.2) |
+| ASERT, 6 h | 32.3 h (10.7 days) | 11.6 h (2.1 days) | 47.6 h | 2.2 days (11.5) | 1,000 of 1,000 | 0.35% (0.62%) | 4,081 | 7.6 days (24.6) |
+| ASERT, 12 h | 2.4 days (2.8) | 11.4 h (2.3 days) | 4.0 days | 4.1 days (4.6) | 168 of 1,000 | 0.00% (0.03%) | 3,841 | 6.5 days (24.2) |
+| ASERT, 24 h | 4.8 days (5.3) | 11.3 h (2.1 days) | 8.1 days | 8.2 days (8.8) | 0 of 1,000 | 0 | 3,363 | 11.6 days (23.6) |
 | ASERT, 48 h | 9.5 days (10.3) | 12.3 h (2.0 days) | 16.4 days | 16.4 days (17.2) | 0 of 1,000 | 0 | 2,408 | 23.0 days (24.2) |
 
 After a 99% drop, the excursions after the stretch began went furthest to
@@ -1240,13 +1249,15 @@ a median 13.4 min at 12 h (5th–95th percentile 7.2–13.9 min, against the
 band's 7.5–13.3), 7.1 min at 6 h (6.5–15.5), and 13.5 min for the 144-block
 window (7.4–14.5).
 
-_Launching at the wrong size (genesis assumes 1.2 cores)._
+_Launching at the wrong size (genesis assumes 1.2 cores; at mainnet's
+floor of 16, a launch at 0.01 cores also recovers under ASERT: 4.9 days
+at 12 h, against never under either window)._
 
 | Rule | 1,000 cores: stretch starts | blocks until then | blocks in the first 30 days (ideal 4,320) | 0.1 cores: stretch starts | blocks in the first 30 days |
 |---|---:|---:|---:|---:|---:|
 | 2,016-block window | 5.7 days | 10,079 | 13,575 | 210 days | 359 |
 | 144-block window | 9.8 h | 719 | 4,951 | 14.9 days | 2,446 |
-| ASERT, 6 h | 15.0 h (8.5 days) | 426 | 4,669 | 34.3 h (6.9 days) | 4,182 |
+| ASERT, 6 h | 15.0 h (8.5 days) | 426 | 4,669 | 36.0 h (9.5 days) | 4,182 |
 | ASERT, 12 h | 24.4 h (33.0 h) | 817 | 5,019 | 2.6 days (3.1) | 4,052 |
 | ASERT, 24 h | 2.0 days | 1,630 | 5,717 | 5.2 days | 3,793 |
 | ASERT, 48 h | 4.0 days | 3,255 | 7,114 | 10.2 days | 3,277 |
@@ -1281,7 +1292,7 @@ _Launch delay (ASERT, 12 h, a steady 1.2 cores)._
 |---|---|---:|---:|
 | block 1 | 0, 1 or 30 days | 144 | 4,319 |
 | genesis | 1 day | 266 | 4,463 |
-| genesis | 30 days | 2,290 | 8,639 |
+| genesis | 30 days | 4,428 | 8,639 |
 
 What this says:
 * **ASERT answers in days what the window rule answers in months or
@@ -1322,15 +1333,63 @@ What this says:
 * **Anchor at block 1.** A genesis anchor turns any launch delay into a
   burst of floor-difficulty blocks.
 
-**[decision]** for PR #38 (consensus): ASERT with a 12-hour half-life
-(or 24 hours, if marginal excursions after recovery are unacceptable),
-anchored at block 1, and mainnet's floor lowered from 256 to 16
-evaluations a block, as one consensus-rules version. To settle there: a
-lower floor makes low-work header chains cheaper, so the header gate's
-anti-spam bound must be rechecked; the anchor and its parent time must be
-specified exactly for the chain's own headers; and strategic miners
-(timestamps at the edge of the median-time-past and two-hour rules,
-hash-rate hopping) are not modelled here.
+**In consensus** (rules version 8; `Params::retarget`, committed in the
+consensus digest): mainnet and the testnet use ASERT with a 12-hour
+half-life (`MAINNET_ASERT_HALF_LIFE_SECS`), and mainnet's floor is 16
+evaluations a block (`MAINNET_POW_LIMIT_HEADROOM_LOG2` = 8); the testnet
+now has mainnet's rule and floor, and regtest keeps the window.
+* **The rule, exactly.** Block 1 has the genesis target. Block h ≥ 2, on
+  a chain whose block 1 has timestamp t1, has
+  `asert::next_target(genesis_target, pow_limit, 1, t1 − 600, h − 1,
+  time(h − 1), 600, 43200)` (`Params::asert_target`): the anchor is block
+  1, its parent's time taken as one spacing before t1. Every branch is
+  measured from its own block 1, so two chains that fork at genesis have
+  different anchors.
+* **Full validation** (`Chain::expected_target`) looks block 1 up on the
+  parent's own branch (`Chain::block1_time`).
+* **Header pre-checks** demand each target exactly (the window rule only
+  bounded retarget heights), which needs the branch's block 1 before its
+  bodies arrive. Header sync carries it with each run: from the stored
+  ancestry when a run starts at a stored block (or the run's own first
+  header, if that is block 1; `Chain::branch_block1_time`), then with the
+  pending run and with each scheduled header, for the pages that extend
+  them. Without it a page is treated as an orphan (resolved with a
+  locator), never as a bad target.
+* **The header gate.** A branch whose timestamps barely advance is far
+  ahead of ASERT's schedule, so its targets harden exponentially (2× every
+  72 headers at one second apart): a few hundred headers can *claim* more
+  work than any real chain, with no PoW behind them. The window rule
+  limited that to 4× per period. The pre-check still demands every target
+  exactly, and the gate then verifies PoW in batches (one per PoW worker
+  thread), stopping at the first that fails: such a peer costs one batch
+  of evaluations and a ban, however many headers it sends
+  (`tests/header_gate.rs`: 2,000 such headers on the rehearsal network).
+  The lower floor makes *valid* low-work branches cheaper to mine, but
+  those never claim more work than our chain, so they are buffered and
+  dropped at `max_pending_headers`, as before, without PoW evaluations.
+* **Tests and independent checks.** The 14,000 Bitcoin Cash vectors and
+  70 128-bit vectors (above). On the rehearsal network: every block's
+  target recomputed with `src/asert.rs` through fast, slow and steady
+  stretches; block 144 at 1 s and 900 s spacing pinned to the values
+  `scripts/evidence.py` computes from its own copy of the rule
+  (`04165b…`, `1fb19f…`); the simulator's targets equal the chain's at
+  every height; branches forking at genesis (different block 1s) synced
+  across pending and overtaking header pages without a ban (and refused
+  pre-check anchors fail that test); a 900-header mainnet page from
+  genesis passing the pre-check exactly, with any target off by one or a
+  moved timestamp refused, and a continuation needing the branch's block
+  1. `scripts/evidence.py` verifies every block's target in a hosted
+  run's evidence, and `scripts/testnet_rehearsal.sh` checks the next
+  target at tip 143, and every node's at 145, against it. The consensus
+  digests and network IDs in `tests/vectors.rs` change, and
+  `scripts/reference_vectors.py` computes the new ones independently.
+* **Open.** Strategic miners (timestamps at the edges of the
+  median-time-past and two-hour rules, hash-rate hopping) aren't modelled;
+  12 hours leaves marginal excursions after recovery in 17% of simulated
+  runs (24 hours none, at twice the recovery time). Local tests never
+  reach the header-sync path where a page extends a header whose body is
+  still downloading (bodies arrive first), so its anchor is covered by
+  review and the shared code, not by a failing mutation.
 
 ## 5. P2P transport **[built]**
 
@@ -2081,8 +2140,9 @@ snapshot (BTC claims disabled, as on mainnet). Under its own identity:
 * name `bqpcoin-testnet-1`, genesis 2026-12-01, P2P port 19333 (RPC
   19334), so its chain ID, network ID and ports differ from mainnet's and
   regtest's;
-* for a small, changing set of miners, it retargets every 144 blocks
-  (about a day) and its PoW floor sits 2^8 below launch difficulty;
+* mainnet's retarget rule and floor since consensus rules version 8
+  (ASERT with a 12-hour half-life, 16 evaluations a block), which suit a
+  small, changing set of miners; before, it retargeted every 144 blocks;
 * a public network's peer rules: no loopback or private peers, one
   outbound peer per network group. `--local-peers` relaxes both, to run
   several nodes on one machine;
@@ -2118,7 +2178,7 @@ tip it belongs to. CI runs it.
 **Under the testnet's rules.** `scripts/testnet_rehearsal.sh` runs the
 hosted runbook below on one machine, on `Params::testnet_rehearsal()`
 (`--network test-rehearsal`): the testnet's rules (100-block maturity,
-retargets every 144 blocks, its schemes, identities and peer rules, hence
+ASERT with a 12-hour half-life, its schemes, identities and peer rules, hence
 `--local-peers`) with regtest's cheap PoW and an easy genesis target, under
 its own name, chain ID, network ID and port, so nothing crosses to the
 testnet. Its nodes mine with `--mine-to`, as hosted miners do, and are
@@ -2127,9 +2187,10 @@ paused at every checkpoint. CI runs it. It checks:
   tip 99, and its wallet stays locked until then (the address comes from
   `wallet create`; a locked wallet hands out no new address);
 * a late joiner syncing 100 blocks (time reported);
-* the first retarget on every node: blocks 1 to 143 come far faster than
-  600 s apart, so block 144's target is exactly a quarter of the genesis
-  target (`next_target` at tip 143, and each node's tip after it);
+* ASERT on every node: blocks come seconds apart, far ahead of schedule,
+  so the target hardens; `next_target` at tip 143, and every node's target
+  at tip 145, equal what `scripts/evidence.py` computes from its own copy
+  of the rule and the recorded headers;
 * losing the seed, a partition into two mining sides, and rejoining onto
   the heavier side's tip and UTXO digest, the losing side's payment
   returned to the pool and mined again, the payee holding both payments.
@@ -2164,11 +2225,14 @@ before each payment.
    blocks; record its sync time.
 5. **Payment 1.** `wallet unlock` on A, pay C, and mine one block
    (`setmining true 1`); checkpoint, and check C's confirmed balance.
-6. **The retarget.** Mine to tip 143 exactly (`setmining true N`),
-   checkpoint, and record `next_target`. Then mine two blocks, checkpoint,
-   and check every node's `target` equals it. On the real testnet the
-   first period's span sets it, between a quarter and four times the
-   genesis target.
+6. **ASERT targets.** Mine to tip 143 exactly (`setmining true N`),
+   checkpoint, and record `next_target`: the target block **144** will
+   need. Then mine two blocks and checkpoint. Check header 144's target
+   (`rpc getblockheaders 144 1`) equals the recorded value, and that every
+   node's tip target (block 145's) is what `evidence.py`'s ASERT gives
+   from header 144's time and block 1's (the shell rehearsal's
+   `asert_next`). Under ASERT every block has its own target, so 144's
+   and 145's differ; the final report recomputes them all anyway.
 7. **Seed loss.** Collect S's evidence (step 3 of the evidence below,
    `--name S --out S.json`) and check it against the others at this
    checkpoint (`evidence.py report S.json A.json B.json C.json D.json`),
@@ -2186,7 +2250,7 @@ before each payment.
    and check C's confirmed balance holds both payments.
 
 The numbers to record for sign-off: the build commit, D's sync time, the
-height and tip at each checkpoint, the targets around block 144, each
+height and tip at each checkpoint, the targets of blocks 144 and 145, each
 node's peak memory and verification caches, and the final tip and UTXO
 digest.
 
@@ -2219,13 +2283,14 @@ and checks these:
    tabulates memory, caches and propagation, and exits non-zero if any
    check fails.
 
-The first retarget, at block 144, spans the 142 intervals between blocks
-1 and 143, expected to take 85,200 s. Mined fast, the local rehearsal
-only exercises the clamp at a quarter (`fastest (x1/4)` in the report).
-A hosted run at the real PoW should show the proportional calculation,
-`floor(old × span / 85,200)`, which `evidence.py selftest` and
-`tests/testnet.rs` pin on a synthetic schedule: blocks 900 s apart give
-1.5 times the genesis target (`17ff…fffe` on the rehearsal network).
+Every block's target follows ASERT from block 1 (consensus rules version
+8). Mined fast, the local rehearsal runs far ahead of schedule, so its
+targets harden (block 144 near a quarter of genesis's). A hosted run at
+the real PoW should sit near the schedule, where the target tracks the
+hash rate. `evidence.py selftest` and `tests/testnet.rs` pin block 144's
+target on synthetic schedules from their separate copies of the rule:
+blocks 1 s apart give `04165b…` and blocks 900 s apart `1fb19f…` (about
+1.981 times the genesis target) on the rehearsal network.
 `scripts/testnet_rehearsal.sh` runs all four steps in CI: it watches and
 finally collects A to D, and checks S's evidence against the others just
 before stopping it. It also checks the report refuses a changed UTXO digest, a block-144
@@ -2927,6 +2992,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
+| Difficulty | ASERT (aserti3-2d), 12-hour half-life, anchored at block 1; floor 16 evaluations a block (mainnet and testnet; regtest: 10-block window) | — | — | — | built (consensus rules version 8) |
 | BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~660 KB (compressed-key P2PKH / P2WPKH), ~850 KB (P2SH-P2WPKH), ~763 KB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); proof system v2 roughly halves proof sizes |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
@@ -2979,13 +3045,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
     and indexes tables by secret windows. It must be constant-time before
     real wallet keys are used.
 11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
-    and network growth" and "ASERT"). Simulated: with 2,016-block windows
-    and a 4× clamp, a 99% drop in hash rate after launch takes mainnet
-    about 3.9 years to return to the target cadence, with blocks about
-    4.6 hours apart meanwhile (the testnet's 144-block window: 81 days).
-    ASERT with a 12-hour half-life, anchored at block 1, recovers in 4
-    days (with marginal later excursions in 17% of runs; none at 24 h),
-    and mainnet's floor must come down to 16 evaluations for very small
-    networks; implemented and checked against Bitcoin Cash's
-    vectors, not yet consensus. Open: wiring it in (PR #38), the header
-    gate under a lower floor, and strategic miners.
+    and network growth" and "ASERT"). Resolved in consensus rules version
+    8: ASERT with a 12-hour half-life, anchored at block 1, and a floor of
+    16 evaluations on mainnet and the testnet, after a 99% drop in
+    simulation back on schedule in about 4 days where the 2,016-block
+    window took about 3.9 years. Open: strategic miners (timestamps at the
+    edges of the rules, hash-rate hopping), and the marginal excursions a
+    12-hour half-life leaves in 17% of simulated runs.

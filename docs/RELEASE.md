@@ -92,9 +92,8 @@ the draft:
   (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse
   and are pinned). With none, the release notes must tell operators to pass
   `--seed`.
-* **Scope.** A testnet release: mainnet's retarget rule and genesis target
-  are open (ARCHITECTURE §4, "Launch calibration and network growth"; §8),
-  and BTC claims stay disabled.
+* **Scope.** A testnet release: mainnet's genesis target (launch
+  difficulty) is open (ARCHITECTURE §4; §8), and BTC claims stay disabled.
 * **Open problems** (ARCHITECTURE §8) reviewed for anything the release
   changes.
 

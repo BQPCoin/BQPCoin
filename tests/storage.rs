@@ -235,6 +235,34 @@ fn database_is_bound_to_its_network() {
     assert!(err.to_string().contains("different network"), "{err}");
 }
 
+/// A database from older consensus rules on the same network (same name
+/// and genesis, so the same chain ID: a consensus upgrade) is refused with
+/// what to do about it.
+#[test]
+fn database_from_other_consensus_rules_is_refused_with_advice() {
+    let db = TempDb::new("rules");
+    // Regtest's parameters under another retarget rule: same name and
+    // genesis, another consensus digest.
+    let other_rules = Params {
+        retarget: Retarget::Asert {
+            half_life_secs: 43_200,
+        },
+        ..Params::regtest()
+    };
+    assert_eq!(other_rules.chain_id(), Params::regtest().chain_id());
+    let mut c = Chain::open(Params::regtest(), &db.0).unwrap();
+    assert_eq!(c.height(), 0);
+    drop(c);
+    let err = Chain::open(other_rules, &db.0).err().expect("must refuse");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("different consensus rules") && msg.contains("move chain.redb aside"),
+        "{msg}"
+    );
+    c = Chain::open(Params::regtest(), &db.0).unwrap();
+    assert_eq!(c.height(), 0, "the original rules still open it");
+}
+
 #[test]
 fn database_cannot_be_opened_twice() {
     let db = TempDb::new("twice");
@@ -337,7 +365,10 @@ fn changed_consensus_parameters_are_refused() {
     let mut changed = Params::regtest();
     changed.coinbase_maturity += 1;
     let err = Chain::open(changed, &db.0).err().expect("must refuse");
-    assert!(err.to_string().contains("consensus parameters"), "{err}");
+    assert!(
+        err.to_string().contains("consensus rules or parameters"),
+        "{err}"
+    );
     // P2P-only settings are not consensus rules.
     let mut p2p_only = Params::regtest();
     p2p_only.default_port += 1;

@@ -1,4 +1,5 @@
-//! ASERT difficulty arithmetic (aserti3-2d), not yet consensus.
+//! ASERT difficulty arithmetic (aserti3-2d): mainnet's and the testnet's
+//! retarget rule since consensus rules version 8.
 //!
 //! Absolutely Scheduled Exponentially Rising Targets, as Bitcoin Cash has
 //! used since November 2020: each block's target is computed from one fixed
@@ -16,9 +17,11 @@
 //! is checked against Bitcoin Cash's published test vectors (14,000 rows,
 //! `tests/asert.rs`); [`next_target`] is the same on BQPCoin's 128-bit
 //! targets, pinned against an independent Python implementation
-//! (`scripts/asert_reference.py`). `bqpcoin difficulty-sim --rule asert`
-//! simulates it (docs: ARCHITECTURE §4, "ASERT"). Consensus still uses the
-//! window rule in `Params::next_target`.
+//! (`scripts/asert_reference.py`). Consensus calls it through
+//! `Params::asert_target` (anchored at block 1, `Retarget::Asert`);
+//! regtest keeps the window rule (`Params::next_target`).
+//! `bqpcoin difficulty-sim` simulates both (docs: ARCHITECTURE §4,
+//! "ASERT").
 
 use crate::block::Target;
 use std::cmp::Ordering;
@@ -187,7 +190,7 @@ pub fn next_target_wide(
         // Anything shifted past 320 bits is far above any limit.
         match u32::try_from(shifts)
             .ok()
-            .filter(|&n| bits_of(&wide) + n <= 320)
+            .filter(|&n| n <= 320 - bits_of(&wide))
         {
             Some(n) => shift_left(wide, n),
             None => return pow_limit,
@@ -290,6 +293,14 @@ mod tests {
             1
         );
         assert_eq!(next_target(0, u128::MAX, 1, 0, 1, 600, 600, HL), 1);
+        // A shift of exactly u32::MAX after the 16-bit adjustment: the
+        // bound is checked without an addition that could overflow.
+        let time = 600 + (u64::from(u32::MAX) + 16) * HL;
+        assert_eq!(next_target(G, floor, 1, 0, 1, time, 600, HL), floor);
+        assert_eq!(
+            next_target(G, u128::MAX, 1, 0, 1, time - HL, 600, HL),
+            u128::MAX
+        );
         assert_eq!(
             next_target(u128::MAX, u128::MAX, 1, 0, u32::MAX, 0, 600, 1),
             1

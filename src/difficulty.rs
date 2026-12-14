@@ -74,6 +74,20 @@ pub enum Rule {
     Asert { half_life: u64, anchor: Anchor },
 }
 
+impl Rule {
+    /// The network's own rule (`Params::retarget`): ASERT anchored at block
+    /// 1, as consensus has it, or the window.
+    pub fn of(p: &Params) -> Rule {
+        match p.retarget {
+            crate::params::Retarget::Window => Rule::Window,
+            crate::params::Retarget::Asert { half_life_secs } => Rule::Asert {
+                half_life: half_life_secs,
+                anchor: Anchor::FirstBlock,
+            },
+        }
+    }
+}
+
 /// The block ASERT's schedule is measured from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor {
@@ -541,22 +555,26 @@ pub fn simulate(cfg: &SimConfig) -> Run {
 fn asert_target(p: &Params, stamps: &[u64], height: u32, half_life: u64, anchor: Anchor) -> Target {
     let tip = height - 1;
     let spacing = p.target_spacing_secs;
+    // Signed times: the virtual parent can predate time 0 on a network
+    // whose genesis is that early.
     let (anchor_height, parent_time) = match anchor {
-        Anchor::Genesis => (0, p.genesis_time - spacing),
+        Anchor::Genesis => (0, p.genesis_time as i128 - spacing as i128),
         // Block 1 is mined at the genesis target; the schedule starts there.
         Anchor::FirstBlock if height <= 1 => return p.genesis_target,
-        Anchor::FirstBlock => (1, stamps[1] - spacing),
+        Anchor::FirstBlock => (1, stamps[1] as i128 - spacing as i128),
     };
-    crate::asert::next_target(
-        p.genesis_target,
-        p.pow_limit,
+    crate::asert::next_target_wide(
+        crate::asert::U256::from_u128(p.genesis_target),
+        crate::asert::U256::from_u128(p.pow_limit),
         anchor_height,
         parent_time,
-        tip,
-        stamps[tip as usize],
-        spacing,
-        half_life,
+        tip as i128,
+        stamps[tip as usize] as i128,
+        spacing as i128,
+        half_life as i128,
     )
+    .to_u128()
+    .expect("at most pow_limit")
 }
 
 /// Median of the last `span` timestamps (fewer near genesis), as

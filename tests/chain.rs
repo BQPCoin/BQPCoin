@@ -572,7 +572,12 @@ fn block_with_time(chain: &Chain, prev: Hash512, time: u64, reward: Address) -> 
 /// Pre-checks don't evaluate PoW, so the page can be built without mining.
 #[test]
 fn mainnet_retarget_inside_header_page_passes_precheck() {
-    let p = Params::mainnet();
+    // Mainnet's sizes under the window rule (regtest's rule; mainnet uses
+    // ASERT since consensus rules version 8, tested below).
+    let p = Params {
+        retarget: Retarget::Window,
+        ..Params::mainnet()
+    };
     let chain = Chain::new(p.clone());
     let g = p.genesis_target;
     let interval = p.retarget_interval;
@@ -612,6 +617,105 @@ fn mainnet_retarget_inside_header_page_passes_precheck() {
             Err(ChainError::BadTarget)
         );
     }
+}
+
+/// Under ASERT (mainnet's rule) every header's target is exact: a page from
+/// genesis with uneven timestamps passes the pre-check with the values full
+/// validation computes, and a target off by one, or a timestamp changed
+/// under later headers, is refused. Pre-checks don't evaluate PoW.
+#[test]
+fn mainnet_asert_page_passes_precheck_exactly() {
+    let p = Params::mainnet();
+    let Retarget::Asert { half_life_secs } = p.retarget else {
+        panic!("mainnet uses ASERT")
+    };
+    let chain = Chain::new(p.clone());
+    // Fast for 300 blocks, slow for 300, then on schedule.
+    let time = |h: u64| {
+        p.genesis_time
+            + 5
+            + 20 * h.min(300)
+            + 3000 * h.saturating_sub(300).min(300)
+            + 600 * h.saturating_sub(600)
+    };
+    let page = |times: &dyn Fn(u64) -> u64| -> Vec<BlockHeader> {
+        let mut out: Vec<BlockHeader> = vec![];
+        let mut prev = chain.tip();
+        for h in 1..=900u64 {
+            let target = if h == 1 {
+                p.genesis_target
+            } else {
+                p.asert_target(
+                    half_life_secs,
+                    out[0].time,
+                    h as u32 - 1,
+                    out[h as usize - 2].time,
+                )
+            };
+            let hdr = BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: Hash512::ZERO,
+                time: times(h),
+                target,
+                nonce: 0,
+            };
+            prev = hdr.hash();
+            out.push(hdr);
+        }
+        out
+    };
+    let good = page(&time);
+    assert_eq!(chain.precheck_headers(&good), Ok(()));
+    let targets: Vec<_> = good.iter().map(|h| h.target).collect();
+    assert!(
+        targets.iter().any(|&t| t < p.genesis_target)
+            && targets.iter().any(|&t| t > p.genesis_target)
+    );
+    // One target off by one, anywhere (block 1 included), is refused.
+    for i in [0usize, 1, 299, 450, 899] {
+        for delta in [-1i128, 1] {
+            let mut bad = good.clone();
+            bad[i].target = (bad[i].target as i128 + delta) as u128;
+            // Relink the page after the tampered header.
+            for k in i + 1..bad.len() {
+                bad[k].prev = bad[k - 1].hash();
+            }
+            assert_eq!(
+                chain.precheck_headers(&bad),
+                Err(ChainError::BadTarget),
+                "{i} {delta}"
+            );
+        }
+    }
+    // A timestamp changed with its own target kept: the next header's
+    // target no longer follows. (In the fast stretch: in the slow one the
+    // targets sit at the floor, where a second makes no difference.)
+    assert!(good[201].target < p.genesis_target);
+    let mut moved = good.clone();
+    moved[200].time += 1;
+    for k in 201..moved.len() {
+        moved[k].prev = moved[k - 1].hash();
+    }
+    assert_eq!(chain.precheck_headers(&moved), Err(ChainError::BadTarget));
+    // Continuing the page needs the branch's block 1: with it, the rest
+    // passes; without it, the context is unknown.
+    let (head, tail) = good.split_at(400);
+    assert_eq!(chain.precheck_headers(head), Ok(()));
+    let last = head.last().unwrap();
+    assert_eq!(
+        chain.precheck_extension(last, 400, tail, Some(good[0].time)),
+        Ok(())
+    );
+    assert_eq!(
+        chain.precheck_extension(last, 400, tail, None),
+        Err(ChainError::Orphan)
+    );
+    assert_eq!(
+        chain.precheck_extension(last, 400, tail, Some(good[0].time + 1)),
+        Err(ChainError::BadTarget),
+        "another branch's block 1"
+    );
 }
 
 /// The same real blocks, crossing a retarget at the fastest adjustment,

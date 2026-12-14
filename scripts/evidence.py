@@ -28,16 +28,24 @@ talks to the node through `bqpcoin rpc` (the RPC listens on loopback only).
       Only the retarget verification, for one node's headers.
 
   evidence.py selftest
-      The retarget rule on synthetic schedules (proportional, fastest,
-      slowest, a wrong target), with pinned values Rust's own tests share.
+      Both retarget rules on synthetic schedules (on, behind and ahead of
+      schedule; proportional, fastest, slowest; wrong targets), with pinned
+      values Rust's own tests share.
 
-The retarget rule is written out here from docs/ARCHITECTURE.md, not taken
-from the Rust code: at a height h divisible by the network's interval, the
-window runs from block max(h - interval, 1) to block h - 1; its span is the
-difference of their timestamps, clamped to [expected / 4, expected * 4],
-with expected = spacing * (number of intervals in the window); the new
-target is floor(old * span / expected), clamped to [1, pow_limit]. Every
-other block keeps its parent's target.
+The retarget rules are written out here from docs/ARCHITECTURE.md, not
+taken from the Rust code. Mainnet and the testnet (and its rehearsal) use
+ASERT (consensus rules version 8): block 1 has the genesis target; for
+h >= 2, with t1 block 1's timestamp, the exponent is
+((time(h-1) - (t1 - spacing)) - spacing * (h - 1)) * 65536 / half_life,
+truncated toward zero; its whole part s (floor) and fraction f give
+factor = 65536 + ((195766423245049 f + 971821376 f^2 + 5127 f^3 + 2^47) >> 48)
+and target(h) = floor(genesis * factor * 2^s / 65536), clamped to
+[1, pow_limit]. Regtest keeps the window rule: at a height h divisible by
+its interval, the window runs from block max(h - interval, 1) to block
+h - 1; its span is the difference of their timestamps, clamped to
+[expected / 4, expected * 4], with expected = spacing * (number of
+intervals in the window); the new target is floor(old * span / expected),
+clamped to [1, pow_limit]. Every other block keeps its parent's target.
 """
 import argparse
 import json
@@ -50,14 +58,35 @@ import time
 MAX = 2**128 - 1
 
 # Per network, from the consensus parameters (docs/ARCHITECTURE.md, §4 and
-# §5c): retarget interval, target spacing, PoW floor and genesis target.
-# tests/testnet.rs checks src/params.rs still has these values.
+# §5c): the retarget rule (ASERT with its half-life, or the window with its
+# interval), target spacing, PoW floor and genesis target. tests/testnet.rs
+# checks src/params.rs still has these values.
 NETWORKS = {
-    'bqpcoin-main': dict(interval=2016, spacing=600, limit=MAX >> 8, genesis=MAX >> 12),
-    'bqpcoin-testnet-1': dict(interval=144, spacing=600, limit=MAX >> 4, genesis=MAX >> 12),
-    'bqpcoin-testnet-rehearsal': dict(interval=144, spacing=600, limit=MAX >> 1, genesis=MAX >> 4),
-    'bqpcoin-regtest': dict(interval=10, spacing=600, limit=MAX >> 1, genesis=MAX >> 4),
+    'bqpcoin-main': dict(half_life=43200, interval=2016, spacing=600, limit=MAX >> 4, genesis=MAX >> 12),
+    'bqpcoin-testnet-1': dict(half_life=43200, interval=2016, spacing=600, limit=MAX >> 4, genesis=MAX >> 12),
+    'bqpcoin-testnet-rehearsal': dict(half_life=43200, interval=2016, spacing=600, limit=MAX >> 1, genesis=MAX >> 4),
+    'bqpcoin-regtest': dict(half_life=None, interval=10, spacing=600, limit=MAX >> 1, genesis=MAX >> 4),
 }
+
+
+def trunc_div(a, b):
+    """Integer division rounding toward zero."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+
+def asert_target(net, block1_time, parent_height, parent_time):
+    """ASERT's target for the block after `parent_height` (see the module
+    docstring); block 1 has the genesis target."""
+    if parent_height == 0:
+        return net['genesis']
+    behind = (parent_time - (block1_time - net['spacing'])) - net['spacing'] * parent_height
+    exponent = trunc_div(behind * 65536, net['half_life'])
+    shifts, frac = exponent >> 16, exponent - (exponent >> 16) * 65536
+    factor = 65536 + ((195766423245049 * frac + 971821376 * frac ** 2 + 5127 * frac ** 3 + (1 << 47)) >> 48)
+    product = net['genesis'] * factor
+    target = product << (shifts - 16) if shifts >= 16 else product >> (16 - shifts)
+    return min(max(target, 1), net['limit'])
 
 
 # ---------------------------------------------------------------------------
@@ -151,16 +180,20 @@ def check_headers(headers, txout=None):
 
 
 def verify_retargets(network, headers, txout=None):
-    """Check every header's target against the rule, once the headers are
-    a complete sequence ([`check_headers`]). Returns (problems, rows): one
-    row per retarget, with its window, span and the computed and recorded
-    targets."""
+    """Check every header's target against the network's rule, once the
+    headers are a complete sequence ([`check_headers`]). Returns
+    (problems, rows). Under the window rule, one row per retarget, with its
+    window, span and the computed and recorded targets; under ASERT, one
+    row per block, with how far behind (positive) or ahead of schedule its
+    parent was."""
     net = NETWORKS.get(network)
     if net is None:
         return [f'unknown network {network!r}'], []
     bad = check_headers(headers, txout)
     if bad:
         return bad, []
+    if net['half_life'] is not None:
+        return verify_asert(net, headers)
     problems, rows = [], []
     by_height = {h['height']: h for h in headers}
     target = lambda h: int(by_height[h]['target'], 16)
@@ -199,6 +232,34 @@ def verify_retargets(network, headers, txout=None):
     return problems, rows
 
 
+def verify_asert(net, headers):
+    """ASERT: every block's target, from block 1's timestamp and its
+    parent's height and time."""
+    problems, rows = [], []
+    target = lambda h: int(headers[h]['target'], 16)
+    if target(0) != net['genesis']:
+        problems.append(f'genesis target {target(0):032x} is not the network\'s')
+    for h in range(1, len(headers)):
+        block1 = headers[1]['time']
+        parent = headers[h - 1]
+        want = asert_target(net, block1, h - 1, parent['time'])
+        behind = (parent['time'] - (block1 - net['spacing'])) - net['spacing'] * (h - 1) if h >= 2 else 0
+        ok = want == target(h)
+        rows.append(dict(height=h, behind=behind, computed=f'{want:032x}', recorded=f'{target(h):032x}', ok=ok))
+        if not ok:
+            problems.append(f'block {h}: target {target(h):032x}, ASERT gives {want:032x}')
+    return problems, rows
+
+
+def asert_table(rows):
+    """Block 1, every 144th block, every mismatch and the last."""
+    keep = [r for r in rows if r['height'] in (1, rows[-1]['height']) or r['height'] % 144 == 0 or not r['ok']]
+    out = ['| Height | Parent behind schedule | Target | Match |', '|---:|---:|---|---|']
+    for r in keep:
+        out.append(f'| {r["height"]} | {r["behind"]} s | `{r["recorded"]}` | {"yes" if r["ok"] else "**no**"} |')
+    return out
+
+
 def retarget_table(rows):
     out = ['| Height | Window | Intervals | Span | Expected | Ratio | Adjustment | Old target | New target | Match |',
            '|---:|---|---:|---:|---:|---:|---|---|---|---|']
@@ -216,8 +277,10 @@ def retarget(a):
     if not ev.get('txout'):
         print('FAIL no recorded tip (txout) in the evidence: header coverage unverified')
         sys.exit(1)
-    problems, rows = verify_retargets(ev['info']['network'], ev['headers'], ev['txout'])
-    print('\n'.join(retarget_table(rows)) if rows else 'no retarget yet')
+    network = ev['info']['network']
+    problems, rows = verify_retargets(network, ev['headers'], ev['txout'])
+    table = asert_table if NETWORKS.get(network, {}).get('half_life') is not None else retarget_table
+    print('\n'.join(table(rows)) if rows else 'no retarget yet')
     for p in problems:
         print('FAIL ' + p)
     sys.exit(1 if problems else 0)
@@ -289,18 +352,22 @@ def build_report(evs, tips, expect):
     same = all(e['headers'][:common] == evs[0]['headers'][:common] for e in evs)
     check(same, f'headers 0..{common - 1} identical on every node')
 
-    lines.append('\n## Retargets (recomputed from header timestamps)\n')
+    lines.append('\n## Targets (recomputed from header timestamps)\n')
     network = evs[0]['info']['network']
     problems, rows = verify_retargets(network, evs[0]['headers'], evs[0]['txout'])
     for p in problems:
         check(False, p)
-    if rows:
+    asert = NETWORKS.get(network, {}).get('half_life') is not None
+    if asert and rows:
+        lines.extend(asert_table(rows))
+        check(all(r['ok'] for r in rows), f'every block\'s target matches ASERT ({len(rows)} blocks)')
+    elif rows:
         lines.extend(retarget_table(rows))
         check(all(r['ok'] for r in rows), f'every retarget matches the rule ({len(rows)})')
-    else:
+        if not problems:
+            check(True, 'every other block keeps its parent\'s target; headers link')
+    elif not asert:
         lines.append(f'No retarget yet (the first is at block {NETWORKS.get(network, {}).get("interval", "?")}).')
-    if not problems:
-        check(True, 'every other block keeps its parent\'s target; headers link')
 
     lines.append('\n## Wallets\n')
     for e in evs:
@@ -364,11 +431,13 @@ def build_report(evs, tips, expect):
 
 def synthetic(network, times, targets=None):
     """Headers with the given timestamps (height 0 first), each target the
-    rule's unless overridden in `targets` (height -> target)."""
+    network's rule's unless overridden in `targets` (height -> target)."""
     net = NETWORKS[network]
     headers, target = [], net['genesis']
     for h, t in enumerate(times):
-        if h > 0 and h % net['interval'] == 0:
+        if net['half_life'] is not None:
+            target = asert_target(net, times[1] if h >= 1 else 0, h - 1, times[h - 1]) if h else net['genesis']
+        elif h > 0 and h % net['interval'] == 0:
             start = max(h - net['interval'], 1)
             expected = net['spacing'] * ((h - 1) - start)
             used = min(max(times[h - 1] - times[start], expected // 4), expected * 4)
@@ -380,38 +449,67 @@ def synthetic(network, times, targets=None):
     return headers
 
 
-# The rehearsal network's block-144 target for blocks 900 s apart: 1.5 times
-# the genesis target (the span is 142 x 900 s against 142 x 600 s). Rust's
+# Regtest's block-10 target for blocks 900 s apart: 1.5 times the genesis
+# target (the window's span is 8 x 900 s against 8 x 600 s). Rust's
 # tests/testnet.rs pins the same value from the node's own rule.
-PROPORTIONAL_144 = '17fffffffffffffffffffffffffffffe'
+PROPORTIONAL_10 = '17fffffffffffffffffffffffffffffe'
+# The rehearsal network's (ASERT, 12 h) block-144 target for blocks 900 s
+# apart: block 143 is 42,600 s behind schedule, so the target is genesis x
+# 2^(42600/43200), through the integer approximation. Rust's
+# tests/testnet.rs pins the same value from the node's own rule.
+ASERT_144_PIN = '1fb19ffffffffffffffffffffffffffe'
+# The same for blocks 1 s apart: block 143 is 85,658 s ahead, so the
+# exponent is negative and its truncation toward zero matters.
+ASERT_144_AHEAD_PIN = '04165bffffffffffffffffffffffffff'
 
 
 def selftest(_):
-    net = 'bqpcoin-testnet-rehearsal'
-    g = NETWORKS[net]['genesis']
     t0 = 1796083200
+    # The window rule (regtest): one retarget at block 10, over 8 intervals.
+    rg = 'bqpcoin-regtest'
+    g = NETWORKS[rg]['genesis']
     cases = [
-        ('proportional', [t0 + 900 * h for h in range(146)], 'proportional', g * 3 // 2),
-        ('fastest', [t0 + h for h in range(146)], 'fastest (x1/4)', g // 4),
-        ('slowest', [t0 + 6000 * h for h in range(146)], 'slowest (x4)', min(g * 4, NETWORKS[net]['limit'])),
+        ('proportional', [t0 + 900 * h for h in range(12)], 'proportional', g * 3 // 2),
+        ('fastest', [t0 + h for h in range(12)], 'fastest (x1/4)', g // 4),
+        ('slowest', [t0 + 6000 * h for h in range(12)], 'slowest (x4)', min(g * 4, NETWORKS[rg]['limit'])),
     ]
     for name, times, kind, want in cases:
-        problems, rows = verify_retargets(net, synthetic(net, times))
+        problems, rows = verify_retargets(rg, synthetic(rg, times))
         assert not problems, (name, problems)
-        assert len(rows) == 1 and rows[0]['height'] == 144 and rows[0]['intervals'] == 142, rows
+        assert len(rows) == 1 and rows[0]['height'] == 10 and rows[0]['intervals'] == 8, rows
         assert rows[0]['kind'].startswith(kind), (name, rows[0]['kind'])
         assert int(rows[0]['recorded'], 16) == want, name
-    assert f'{g * 3 // 2:032x}' == PROPORTIONAL_144, f'{g * 3 // 2:032x}'
-    # The testnet's own first retarget at its expected 85,200 s span: unchanged.
-    tn = 'bqpcoin-testnet-1'
-    rows = verify_retargets(tn, synthetic(tn, [t0 + 600 * h for h in range(146)]))[1]
-    assert rows[0]['span'] == rows[0]['expected'] == 85200 and rows[0]['ratio'] == 1.0
-    assert rows[0]['recorded'] == rows[0]['old']
-    # A wrong target, a target changed off a retarget, a broken link: caught.
-    bad = synthetic(net, [t0 + 900 * h for h in range(146)], {144: g})
-    assert any('block 144' in p for p in verify_retargets(net, bad)[0])
-    off = synthetic(net, [t0 + 900 * h for h in range(146)], {50: g - 1})
-    assert any('outside a retarget' in p for p in verify_retargets(net, off)[0])
+    assert f'{g * 3 // 2:032x}' == PROPORTIONAL_10, f'{g * 3 // 2:032x}'
+    bad = synthetic(rg, [t0 + 900 * h for h in range(12)], {10: g})
+    assert any('block 10' in p for p in verify_retargets(rg, bad)[0])
+    off = synthetic(rg, [t0 + 900 * h for h in range(12)], {5: g - 1})
+    assert any('outside a retarget' in p for p in verify_retargets(rg, off)[0])
+
+    # ASERT (the rehearsal network): on schedule the target stays; behind,
+    # it eases; ahead, it hardens; every block is checked.
+    net = 'bqpcoin-testnet-rehearsal'
+    n = NETWORKS[net]
+    g = n['genesis']
+    on = synthetic(net, [t0 + 600 * h for h in range(150)])
+    problems, rows = verify_retargets(net, on)
+    assert not problems and len(rows) == 149 and all(int(r['recorded'], 16) == g for r in rows), problems
+    behind = synthetic(net, [t0 + 900 * h for h in range(150)])
+    problems, rows = verify_retargets(net, behind)
+    assert not problems, problems
+    assert rows[143]['height'] == 144 and rows[143]['behind'] == 42600, rows[143]
+    assert rows[143]['recorded'] == ASERT_144_PIN, rows[143]['recorded']
+    assert g < int(rows[143]['recorded'], 16) < 2 * g
+    ahead = synthetic(net, [t0 + h for h in range(150)])
+    assert not verify_retargets(net, ahead)[0]
+    assert ahead[144]['target'] == ASERT_144_AHEAD_PIN, ahead[144]['target']
+    # A whole half-life behind doubles the target exactly.
+    assert asert_target(n, 600, 1, 600 + 43200) == 2 * g
+    # The floor holds.
+    assert asert_target(n, 600, 1, 600 + 50 * 43200) == n['limit']
+    # A wrong target anywhere is caught, block 1 included.
+    for h in (1, 2, 77, 149):
+        wrong = synthetic(net, [t0 + 900 * k for k in range(150)], {h: int(behind[h]['target'], 16) - 1})
+        assert any(f'block {h}:' in p for p in verify_retargets(net, wrong)[0]), h
     broken = synthetic(net, [t0 + 900 * h for h in range(10)])
     broken[5]['prev'] = 'elsewhere'
     assert any('does not link' in p for p in verify_retargets(net, broken)[0])
