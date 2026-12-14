@@ -1,0 +1,290 @@
+//! The UTXO set lives in the store, read through a bounded cache: whatever
+//! the cache's budget, the chain ends in the same state through payments, a
+//! reorg and a restart; a restart loads no outputs; a store that fails to
+//! read during a block makes a storage error, never an invalid block; and
+//! the cache stays within budget as transactions are checked.
+
+use bqpcoin::block::merkle_root;
+use bqpcoin::store::{Batch, DiskStore, Snapshot, Store, StoreError, Undo};
+use bqpcoin::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const T0: u64 = 1_764_892_800;
+
+struct TempDb(PathBuf);
+
+impl TempDb {
+    fn new(name: &str) -> Self {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "bqpcoin-{name}-{}-{}",
+            std::process::id(),
+            u64::from_le_bytes(rnd)
+        ));
+        TempDb(dir.join("chain.redb"))
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+fn caps(utxos: usize) -> CacheCaps {
+    CacheCaps {
+        utxos,
+        ..CacheCaps::DEFAULT
+    }
+}
+
+fn open(db: &TempDb, cap: usize) -> Chain {
+    let mut c = Chain::open(Params::regtest(), &db.0).unwrap();
+    c.set_cache_caps(caps(cap));
+    c
+}
+
+fn block_on(
+    chain: &Chain,
+    prev: Hash512,
+    txs: Vec<Transaction>,
+    reward: Address,
+    tag: u64,
+) -> Block {
+    let height = chain.height_of(&prev).unwrap() + 1;
+    let mut all = vec![Transaction::coinbase(
+        height,
+        vec![TxOut {
+            value: chain.params().subsidy(height),
+            address: reward,
+        }],
+    )];
+    all.extend(txs);
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: merkle_root(&all.iter().map(|t| t.wtxid()).collect::<Vec<_>>()),
+            time: T0 + 600 * height as u64 + tag,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: all,
+    };
+    bqpcoin::miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+    b
+}
+
+/// Submit a block on the tip; the cache is within budget afterwards.
+fn extend(chain: &mut Chain, txs: Vec<Transaction>, reward: Address, cap: usize) -> Block {
+    let b = block_on(chain, chain.tip(), txs, reward, 0);
+    assert!(matches!(
+        chain.submit_block(b.clone(), None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    assert!(chain.utxo_cache_len() <= cap, "the cache is over budget");
+    b
+}
+
+fn wallet(tag: u8) -> Wallet {
+    Wallet::from_seed([tag; 64], SigScheme::SlhDsaShake128f)
+}
+
+/// What must not depend on the cache.
+type State = (u32, Hash512, Hash512, usize, u64, u64);
+
+fn state(c: &Chain, alice: &Wallet, bob: &Wallet) -> State {
+    (
+        c.height(),
+        c.tip(),
+        c.utxo_digest(),
+        c.utxo_count(),
+        alice.balance(c),
+        bob.balance(c),
+    )
+}
+
+/// Payments, a reorg that undoes them, a restart and a payment after it,
+/// with the cache's budget at `cap`: the states at each step.
+fn run(cap: usize) -> (Vec<State>, u64) {
+    let db = TempDb::new("utxo-cache");
+    let (alice, bob) = (wallet(1), wallet(2));
+    let (a, b) = (alice.primary_address(), bob.primary_address());
+    let mut states = vec![];
+    let mut reads = 0;
+    let fork = {
+        let mut c = open(&db, cap);
+        for _ in 0..4 {
+            extend(&mut c, vec![], a, cap);
+        }
+        let fork = c.tip();
+        let pay = alice.pay(&c, b, 20 * COIN, 1_000).unwrap();
+        // Read once (and cached, where the budget allows) before it's spent.
+        assert!(c.utxo(&pay.inputs[0].prev).is_some());
+        extend(&mut c, vec![pay.clone()], a, cap);
+        assert!(
+            c.utxo(&pay.inputs[0].prev).is_none(),
+            "a spent output is gone, cached or not"
+        );
+        let back = bob.pay(&c, a, 5 * COIN, 1_000).unwrap();
+        let more = alice.pay(&c, b, 3 * COIN, 1_000).unwrap();
+        extend(&mut c, vec![back, more], a, cap);
+        states.push(state(&c, &alice, &bob));
+        reads += c.utxo_reads();
+        fork
+    };
+    let mut c = open(&db, cap);
+    assert_eq!(c.utxo_cache_len(), 0, "a restart loads no outputs");
+    states.push(state(&c, &alice, &bob));
+    // A rival branch from the fork, one longer, takes both payments off.
+    let mut prev = fork;
+    for tag in 0..3 {
+        let blk = block_on(&c, prev, vec![], b, 9 + tag);
+        prev = blk.hash();
+        let _ = c.submit_block(blk, None).unwrap();
+        assert!(c.utxo_cache_len() <= cap);
+    }
+    assert_eq!(c.tip(), prev, "the rival overtook");
+    states.push(state(&c, &alice, &bob));
+    let pay = alice.pay(&c, b, 7 * COIN, 1_000).unwrap();
+    extend(&mut c, vec![pay], a, cap);
+    states.push(state(&c, &alice, &bob));
+    reads += c.utxo_reads();
+    (states, reads)
+}
+
+#[test]
+fn the_chain_is_the_same_whatever_the_cache() {
+    let (reference, _) = run(CacheCaps::DEFAULT.utxos);
+    for cap in [0, 3] {
+        let (states, reads) = run(cap);
+        assert_eq!(states, reference, "cache budget {cap}");
+        assert!(reads > 0, "budget {cap}: outputs were read from the store");
+    }
+}
+
+/// Reads of unspent outputs fail while `fail` is set.
+struct FailingReads {
+    inner: DiskStore,
+    fail: Arc<AtomicBool>,
+}
+
+impl Store for FailingReads {
+    fn load(&mut self, id: &Hash512) -> Result<Option<Snapshot>, StoreError> {
+        self.inner.load(id)
+    }
+    fn block(&self, h: &Hash512) -> Result<Option<Block>, StoreError> {
+        self.inner.block(h)
+    }
+    fn undo(&self, h: &Hash512) -> Result<Option<Undo>, StoreError> {
+        self.inner.undo(h)
+    }
+    fn utxo(&self, op: &OutPoint) -> Result<Option<bqpcoin::chain::UtxoEntry>, StoreError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(StoreError("injected read failure".into()));
+        }
+        self.inner.utxo(op)
+    }
+    fn for_each_utxo(
+        &self,
+        f: &mut dyn FnMut(&OutPoint, &bqpcoin::chain::UtxoEntry),
+    ) -> Result<(), StoreError> {
+        self.inner.for_each_utxo(f)
+    }
+    fn utxos_by_fingerprint(
+        &self,
+        fp: u64,
+    ) -> Result<Vec<(OutPoint, bqpcoin::chain::UtxoEntry)>, StoreError> {
+        self.inner.utxos_by_fingerprint(fp)
+    }
+    fn commit(&mut self, b: Batch) -> Result<(), StoreError> {
+        self.inner.commit(b)
+    }
+}
+
+/// A block spending outputs the store fails to read is a storage error:
+/// the chain stops, and the block isn't marked invalid (taking the failed
+/// read for a missing input would, for good). After a restart on a working
+/// store, the same block is accepted.
+#[test]
+fn a_failed_read_is_a_storage_error_not_an_invalid_block() {
+    let db = TempDb::new("failing-reads");
+    let (alice, bob) = (wallet(1), wallet(2));
+    let a = alice.primary_address();
+    let fail = Arc::new(AtomicBool::new(false));
+    let blk = {
+        let store: Box<dyn Store> = Box::new(FailingReads {
+            inner: DiskStore::open(&db.0).unwrap(),
+            fail: fail.clone(),
+        });
+        let mut c = Chain::with_store(Params::regtest(), store).unwrap();
+        // Nothing cached: every input is read from the store.
+        c.set_cache_caps(caps(0));
+        for _ in 0..4 {
+            extend(&mut c, vec![], a, 0);
+        }
+        let pay = alice
+            .pay(&c, bob.primary_address(), 20 * COIN, 1_000)
+            .unwrap();
+        let blk = block_on(&c, c.tip(), vec![pay], a, 0);
+        fail.store(true, Ordering::SeqCst);
+        let r = c.submit_block(blk.clone(), None);
+        assert!(matches!(r, Err(ChainError::Storage(_))), "{r:?}");
+        blk
+    };
+    let mut c = open(&db, 0);
+    assert_eq!(c.height(), 4);
+    assert!(
+        matches!(c.submit_block(blk, None), Ok(Accepted::NewTip { .. })),
+        "the block was taken for invalid"
+    );
+    assert_eq!(bob.balance(&c), 20 * COIN);
+}
+
+/// Checking transactions reads their inputs into the cache, and the cache
+/// stays within its budget, refused transactions included: each of these
+/// spends an output of Alice's but pays out more than it holds.
+#[test]
+fn checking_transactions_keeps_the_cache_within_budget() {
+    let db = TempDb::new("cache-budget");
+    let alice = wallet(1);
+    let a = alice.primary_address();
+    let mut c = open(&db, 2);
+    for _ in 0..8 {
+        extend(&mut c, vec![], a, 2);
+    }
+    let coins = alice.spendable(&c);
+    assert!(coins.len() >= 5);
+    let pk = alice.public_key(&a).unwrap().clone();
+    let mut refused = 0;
+    for (op, out) in coins {
+        let tx = Transaction {
+            version: 1,
+            claim: None,
+            inputs: vec![TxIn {
+                prev: op,
+                witness: Witness::Key {
+                    public_key: pk.clone(),
+                    signature: vec![],
+                },
+            }],
+            outputs: vec![TxOut {
+                value: out.value + 1,
+                address: a,
+            }],
+            lock_time: 0,
+        };
+        if c.check_transaction(&tx).is_err() {
+            refused += 1;
+        }
+        assert!(c.utxo_cache_len() <= 2, "the cache is over budget");
+    }
+    assert!(refused >= 5);
+    // The set itself is untouched.
+    let watched: HashSet<Address> = [a].into_iter().collect();
+    assert_eq!(c.utxos_for(&watched).len(), 8);
+}

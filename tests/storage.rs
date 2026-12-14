@@ -263,6 +263,35 @@ fn database_from_other_consensus_rules_is_refused_with_advice() {
     assert_eq!(c.height(), 0, "the original rules still open it");
 }
 
+/// A database written by an earlier format (version 4: the UTXO set
+/// loaded whole, outpoint keys little-endian, no address index) is refused
+/// with what to do, not misread.
+#[test]
+fn database_in_an_older_format_is_refused_with_advice() {
+    let db = TempDb::new("format");
+    drop(Chain::open(Params::regtest(), &db.0).unwrap());
+    {
+        let rdb = redb::Database::open(&db.0).unwrap();
+        let tx = rdb.begin_write().unwrap();
+        {
+            let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+            let mut t = tx.open_table(meta).unwrap();
+            t.insert(bqpcoin::store::META_FORMAT, &4u32.to_le_bytes()[..])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let msg = Chain::open(Params::regtest(), &db.0)
+        .err()
+        .expect("must refuse")
+        .to_string();
+    assert!(
+        msg.contains("unsupported database format Some(4)")
+            && msg.contains("move chain.redb aside"),
+        "{msg}"
+    );
+}
+
 #[test]
 fn database_cannot_be_opened_twice() {
     let db = TempDb::new("twice");
@@ -292,6 +321,24 @@ impl bqpcoin::store::Store for Flaky {
         h: &Hash512,
     ) -> Result<Option<bqpcoin::store::Undo>, bqpcoin::store::StoreError> {
         self.inner.undo(h)
+    }
+    fn utxo(
+        &self,
+        op: &OutPoint,
+    ) -> Result<Option<bqpcoin::chain::UtxoEntry>, bqpcoin::store::StoreError> {
+        self.inner.utxo(op)
+    }
+    fn for_each_utxo(
+        &self,
+        f: &mut dyn FnMut(&OutPoint, &bqpcoin::chain::UtxoEntry),
+    ) -> Result<(), bqpcoin::store::StoreError> {
+        self.inner.for_each_utxo(f)
+    }
+    fn utxos_by_fingerprint(
+        &self,
+        fp: u64,
+    ) -> Result<Vec<(OutPoint, bqpcoin::chain::UtxoEntry)>, bqpcoin::store::StoreError> {
+        self.inner.utxos_by_fingerprint(fp)
     }
     fn commit(&mut self, b: bqpcoin::store::Batch) -> Result<(), bqpcoin::store::StoreError> {
         if self.ok_commits == 0 {

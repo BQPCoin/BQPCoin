@@ -85,12 +85,12 @@ fn mine(node: &Node, to: &str, n: usize) {
 }
 
 /// The wallet's queries over RPC read the chain's wallet index: none of
-/// them passed over the whole UTXO set.
+/// them asked about an address the node wasn't watching.
 fn no_full_scans(n: &Node) {
     assert_eq!(
-        n.with_state(|s| s.chain.full_scans()),
+        n.with_state(|s| s.chain.unwatched_queries()),
         0,
-        "a wallet query scanned the whole UTXO set"
+        "a wallet query missed the wallet index"
     );
 }
 
@@ -115,10 +115,10 @@ fn a_wallet_loaded_at_start_reads_the_index_from_its_first_query() {
     no_full_scans(&n);
 }
 
-/// Issuing addresses no one has paid costs the chain no pass: the next
-/// use of the wallet watches each by one lookup.
+/// Issuing addresses: the next use of the wallet watches each by one
+/// lookup (and one read of the store's address index).
 #[test]
-fn new_addresses_are_watched_without_a_pass() {
+fn new_addresses_are_watched_by_one_lookup_each() {
     let n = node("rpc-index-new");
     let r = Rpc::start(&n, &dir("index-new"));
     let addr = r.ok("createwallet", json!(["pw"]))["address"]
@@ -127,7 +127,6 @@ fn new_addresses_are_watched_without_a_pass() {
         .to_string();
     mine(&n, &addr, 2);
     r.ok("getbalance", json!([]));
-    let passes = n.with_state(|s| s.chain.watch_passes());
     let lookups = n.with_state(|s| s.chain.watch_lookups());
     r.ok("walletpassphrase", json!(["pw", 60]));
     let fresh: Vec<String> = (0..3)
@@ -139,7 +138,6 @@ fn new_addresses_are_watched_without_a_pass() {
         })
         .collect();
     r.ok("getbalance", json!([]));
-    assert_eq!(n.with_state(|s| s.chain.watch_passes()), passes);
     // Each address is looked up once, when first watched: registering the
     // wallet's addresses as they come is linear, not a walk over all of
     // them each time.

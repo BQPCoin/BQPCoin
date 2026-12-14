@@ -235,8 +235,14 @@ impl WalletHandle {
         if let Some((_, w)) = &self.loaded
             && w.watch_len() != self.watched
         {
-            node.watch_addresses(w.watch_since(self.watched).iter().copied());
-            self.watched = w.watch_len();
+            // On a read error the rest stay unwatched, answered from the
+            // store's address index, and are tried again next time.
+            if node
+                .watch_addresses(w.watch_since(self.watched).iter().copied())
+                .is_ok()
+            {
+                self.watched = w.watch_len();
+            }
         }
     }
 }
@@ -750,14 +756,18 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         }
         // A diagnostic, not part of getinfo: it sorts and hashes the whole
         // UTXO set. The digest is taken with the tip it belongs to.
-        "gettxoutsetinfo" => Ok(node.with_state(|s| {
-            json!({
+        "gettxoutsetinfo" => node.with_state(|s| {
+            let digest = s
+                .chain
+                .try_utxo_digest()
+                .map_err(|e| err(codes::MISC, e.to_string()))?;
+            Ok(json!({
                 "height": s.chain.height(),
                 "tip": s.chain.tip().to_hex(),
                 "utxos": s.chain.utxo_count(),
-                "utxo_digest": s.chain.utxo_digest().to_hex(),
-            })
-        })),
+                "utxo_digest": digest.to_hex(),
+            }))
+        }),
         "getinfo" => {
             // Height, tip and targets from one hold of the chain, so they
             // belong together across a retarget.
@@ -1353,7 +1363,7 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
 /// Run discovery for `wallet`. Keys derive with no lock held; each answer
 /// comes from one lock, for the new keys while the tip stays where it was
 /// and for all of them when it moves ([`Wallet::discover_coherent`],
-/// [`crate::chain::Chain::may_be_funded`]).
+/// [`crate::chain::Chain::is_funded`]).
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
     Ok(wallet.discover_coherent(
         &mut |since, addrs| {
@@ -1366,7 +1376,7 @@ fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError
                     tip,
                     funded: addrs
                         .iter()
-                        .filter(|a| s.chain.may_be_funded(a))
+                        .filter(|a| s.chain.is_funded(a))
                         .copied()
                         .collect(),
                 })

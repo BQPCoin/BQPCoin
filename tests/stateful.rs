@@ -80,8 +80,9 @@ fn coins(chain: &Chain) -> Vec<OutPoint> {
     let next = chain.height() + 1;
     let mut v: Vec<(u32, OutPoint)> = chain
         .utxos_for(&addrs)
+        .into_iter()
         .filter(|(_, u)| !u.coinbase || next - u.height >= chain.params().coinbase_maturity)
-        .map(|(op, u)| (u.height, *op))
+        .map(|(op, u)| (u.height, op))
         .collect();
     v.sort();
     v.into_iter().map(|(_, op)| op).collect()

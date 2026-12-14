@@ -2880,7 +2880,10 @@ impl Node {
 
     /// Have the chain follow these addresses in its wallet index
     /// ([`Chain::watch`]); returns how many were new.
-    pub fn watch_addresses(&self, addrs: impl IntoIterator<Item = Address>) -> usize {
+    pub fn watch_addresses(
+        &self,
+        addrs: impl IntoIterator<Item = Address>,
+    ) -> Result<usize, crate::store::StoreError> {
         self.shared.lock().chain.watch(addrs)
     }
 

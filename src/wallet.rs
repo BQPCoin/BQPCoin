@@ -722,6 +722,7 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let mut v: Vec<PolicyCoin> = chain
             .utxos_for(&addrs)
+            .iter()
             .map(|(op, u)| self.policy_coin(op, u, maturity))
             .collect();
         v.sort_by_key(|c| c.outpoint);
@@ -819,7 +820,7 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let (h, t) = Self::next_block(chain);
         let (mut b, mut pb) = (Balances::default(), PolicyBalance::default());
-        for (op, u) in chain.utxos_for(&addrs) {
+        for (op, u) in &chain.utxos_for(&addrs) {
             if self.descriptors.contains_key(&u.output.address) {
                 pb.add(&self.policy_coin(op, u, maturity), h, t, pending(op));
                 continue;
@@ -896,7 +897,7 @@ impl Wallet {
         }
         for (i, p) in ptx.inputs().iter().enumerate() {
             let prev = ptx.tx().inputs[i].prev;
-            if chain.utxo(&prev).map(|u| &u.output) != Some(&p.spent) {
+            if chain.utxo(&prev).map(|u| u.output).as_ref() != Some(&p.spent) {
                 return Err(WalletError::SpentMismatch(prev));
             }
         }
@@ -1316,7 +1317,7 @@ impl Wallet {
     /// derived regardless. Repeatable: keys the wallet has aren't derived
     /// again, so after more of the chain arrives it continues from where
     /// funds now appear (a rescan). `funded` is usually a
-    /// lookup the chain answers without a pass ([`Chain::may_be_funded`]),
+    /// lookup the chain answers without a pass ([`Chain::is_funded`]),
     /// taking its lock for each lookup but never while keys derive. Returns
     /// how many keys the wallet has.
     pub fn discover(
@@ -1441,6 +1442,7 @@ impl Wallet {
         let maturity = chain.params().coinbase_maturity;
         let mut v: Vec<_> = chain
             .utxos_for(&addrs)
+            .iter()
             .filter(|(_, u)| !u.coinbase || next - u.height >= maturity)
             .map(|(op, u)| (*op, u.output.clone()))
             .collect();
@@ -1450,7 +1452,11 @@ impl Wallet {
 
     pub fn balance(&self, chain: &Chain) -> Amount {
         let addrs = self.addresses();
-        chain.utxos_for(&addrs).map(|(_, u)| u.output.value).sum()
+        chain
+            .utxos_for(&addrs)
+            .iter()
+            .map(|(_, u)| u.output.value)
+            .sum()
     }
 
     /// The confirmed balance split by what can be spent in the next block:
@@ -1463,7 +1469,7 @@ impl Wallet {
         let next = chain.height() + 1;
         let maturity = chain.params().coinbase_maturity;
         let mut b = Balances::default();
-        for (op, u) in chain.utxos_for(&addrs) {
+        for (op, u) in &chain.utxos_for(&addrs) {
             b.add(u, next, maturity, pending(op));
         }
         b
