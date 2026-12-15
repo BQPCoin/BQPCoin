@@ -277,14 +277,24 @@ therefore imports the chain before the others resync:
    bqpcoin import-chain --network test --from /var/lib/bqpcoin/chain.redb.v8 --datadir /var/lib/bqpcoin
    ```
 
-   It submits every block of the old active chain to a new
-   `chain.redb`, fully validated under version 9's rules, and stops at
-   the first block they refuse (the partial `chain.redb` must then be
-   deleted). At the end it checks that the new tip, height, UTXO set
-   (digest and count) and nullifier set equal the old database's, and
-   prints the tip and UTXO digest. It reads the old database only. Expect
-   about the PoW check's time per block (some 0.2 s each on mainnet's and
-   the testnet's parameters), plus signatures.
+   It submits every block of the old active chain, fully validated under
+   version 9's rules, and stops at the first block they refuse. At the end
+   it checks that the new tip, height, UTXO set (digest and count) and
+   nullifier set equal the old database's, and prints the tip and UTXO
+   digest.
+   * The old database is only read: the import copies it into the data
+     directory and opens only the copy, so a read-only file (or a backup)
+     works, and its bytes don't change. The data directory needs room for
+     the copy and the new database.
+   * `chain.redb` appears only when everything succeeded: the new
+     database is built in a hidden file and published at the end, never
+     over an existing one. A refused block, a mismatch or an interruption
+     leaves no `chain.redb`, so a node can't start on a partial chain,
+     and the import can simply be run again. (A crash can leave hidden
+     `.chain.redb.import-*` files; nothing reads them, and they can be
+     deleted.)
+   * Expect about the PoW check's time per block (some 0.2 s each on
+     mainnet's and the testnet's parameters), plus signatures.
 3. Compare the printed tip and UTXO digest with `bqpcoin rpc
    gettxoutsetinfo` from before the upgrade (or another importer's), then
    start the node with its usual options: it is the first version 9 seed.

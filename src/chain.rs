@@ -353,10 +353,12 @@ impl Chain {
     }
 
     /// Open a chain database written under *other* consensus rules (an
-    /// earlier release's), for reading only: the source of
-    /// [`import_chain`]. Network, genesis and storage format must still
-    /// match. Nothing is validated or written; never submit blocks to it.
-    pub fn open_for_import(params: Params, path: &Path) -> Result<Self, OpenError> {
+    /// earlier release's): [`import_chain`]'s source, which it only reads.
+    /// Network, genesis and storage format must still match; the rules
+    /// aren't checked, so this stays private. Opening a store can write to
+    /// it (missing tables are created), so `import_chain` only ever opens a
+    /// working copy of the source.
+    fn open_for_import(params: Params, path: &Path) -> Result<Self, OpenError> {
         params.validate()?;
         let store = DiskStore::open(path)?;
         Self::with_store_rules(params, Box::new(store), false)
@@ -2058,17 +2060,26 @@ pub struct ImportReport {
 /// the old chain (docs/OPERATING.md, "Consensus upgrades").
 ///
 /// Every block of the source's active chain is submitted to the new
-/// database in order and fully validated under the current rules: a block
-/// they refuse stops the import with its height and the error, and the
-/// partial result must be discarded. At the end the new tip, height, UTXO
-/// digest and count, and nullifier set must equal the source's. The
-/// source is only read. `to` must not exist. `progress` is called after
-/// each block with (height, source height).
+/// database in order and fully validated under the current rules; a block
+/// they refuse stops the import with its height and the error. At the end
+/// the new tip, height, UTXO digest and count, and nullifier set must equal
+/// the source's.
+///
+/// * **The source is only read.** It is copied to a working file next to
+///   `to`, and only the copy is opened (opening a store can write to it).
+/// * **`to` appears only on success.** The new database is built in a
+///   hidden sibling file, closed, and published with a hard link, which
+///   refuses to replace anything: on a refused block, a mismatch, an error
+///   or an interruption there is no `to` (a crash can leave hidden
+///   `.NAME.import-*` files, which nothing reads), and a retry starts over.
+///   `to` must not exist beforehand.
+///
+/// `progress` is called after each block with (height, source height).
 pub fn import_chain(
     params: Params,
     from: &Path,
     to: &Path,
-    mut progress: impl FnMut(u32, u32),
+    progress: impl FnMut(u32, u32),
 ) -> Result<ImportReport, String> {
     if !from.is_file() {
         return Err(format!("{}: no such database", from.display()));
@@ -2079,9 +2090,60 @@ pub fn import_chain(
             to.display()
         ));
     }
-    let old = Chain::open_for_import(params.clone(), from)
+    let dir = match to.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = to
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file path", to.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| format!("randomness: {e}"))?;
+    let tag = format!("{}-{:016x}", std::process::id(), u64::from_le_bytes(rnd));
+    /// Removes the working files however the import ends.
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let source = dir.join(format!(".{name}.import-{tag}.source"));
+    let building = dir.join(format!(".{name}.import-{tag}.new"));
+    let _cleanup = Cleanup(vec![source.clone(), building.clone()]);
+    std::fs::copy(from, &source)
+        .map_err(|e| format!("copying {} to {}: {e}", from.display(), source.display()))?;
+    // Both stores are closed when this returns.
+    let report = replay(params, from, &source, &building, progress)?;
+    // Publish: a hard link never replaces an existing file.
+    std::fs::hard_link(&building, to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("{} appeared during the import: not replaced", to.display())
+        }
+        _ => format!("publishing {}: {e}", to.display()),
+    })?;
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(report)
+}
+
+/// [`import_chain`]'s replay, from the working copy `source` of `from`
+/// into `building`.
+fn replay(
+    params: Params,
+    from: &Path,
+    source: &Path,
+    building: &Path,
+    mut progress: impl FnMut(u32, u32),
+) -> Result<ImportReport, String> {
+    let old = Chain::open_for_import(params.clone(), source)
         .map_err(|e| format!("opening {}: {e}", from.display()))?;
-    let mut new = Chain::open(params, to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+    let mut new =
+        Chain::open(params, building).map_err(|e| format!("creating the new database: {e}"))?;
     let top = old.height();
     for h in 1..=top {
         let block = old
@@ -2091,31 +2153,32 @@ pub fn import_chain(
             Ok(Accepted::NewTip { .. }) => {}
             Ok(other) => return Err(format!("block {h}: not a new tip ({other:?})")),
             Err(e) => {
-                return Err(format!(
-                    "block {h} is invalid under the current rules: {e}; discard {}",
-                    to.display()
-                ));
+                return Err(format!("block {h} is invalid under the current rules: {e}"));
             }
         }
         progress(h, top);
     }
+    let digest = |c: &Chain| {
+        c.try_utxo_digest()
+            .map_err(|e| format!("reading the UTXO set: {e}"))
+    };
     let report = ImportReport {
         height: new.height(),
         tip: new.tip(),
-        utxo_digest: new.utxo_digest(),
+        utxo_digest: digest(&new)?,
         utxos: new.utxo_count(),
         nullifiers: new.nullifiers.len(),
     };
-    let source = ImportReport {
+    let expected = ImportReport {
         height: top,
         tip: old.tip(),
-        utxo_digest: old.utxo_digest(),
+        utxo_digest: digest(&old)?,
         utxos: old.utxo_count(),
         nullifiers: old.nullifiers.len(),
     };
-    if report != source || new.nullifiers != old.nullifiers {
+    if report != expected || new.nullifiers != old.nullifiers {
         return Err(format!(
-            "the rebuilt chain differs from the source: rebuilt {report:?}, source {source:?}"
+            "the rebuilt chain differs from the source: rebuilt {report:?}, source {expected:?}"
         ));
     }
     Ok(report)

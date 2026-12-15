@@ -137,8 +137,8 @@ fn exceptional_keys_still_have_public_keys() {
 // Timing
 // ---------------------------------------------------------------------------
 
-/// Welch's t between two samples (0 when both have no variance and equal
-/// means).
+/// Welch's t between two samples. With no variance in either, the classes
+/// are either identical (0) or perfectly separated (a signed infinity).
 fn welch(a: &[f64], b: &[f64]) -> f64 {
     let stats = |v: &[f64]| {
         let m = v.iter().sum::<f64>() / v.len() as f64;
@@ -147,7 +147,15 @@ fn welch(a: &[f64], b: &[f64]) -> f64 {
     };
     let ((ma, va, na), (mb, vb, nb)) = (stats(a), stats(b));
     let se = (va / na + vb / nb).sqrt();
-    if se == 0.0 { 0.0 } else { (ma - mb) / se }
+    if se == 0.0 {
+        if ma == mb {
+            0.0
+        } else {
+            (ma - mb).signum() * f64::INFINITY
+        }
+    } else {
+        (ma - mb) / se
+    }
 }
 
 /// The value below which `keep` of `pooled` falls.
@@ -198,6 +206,20 @@ fn a_slowdown_in_one_class_is_not_cropped_away() {
         "pooled cropping still differs: {}",
         s.cropped
     );
+}
+
+/// Constant classes: equal ones give 0, different ones a signed infinity
+/// (never 0), raw and cropped.
+#[test]
+fn constant_classes_are_identical_or_separated() {
+    let (a, b) = (vec![100.0; 1000], vec![101.0; 1000]);
+    assert_eq!(welch(&a, &a), 0.0);
+    assert_eq!(welch(&a, &b), f64::NEG_INFINITY);
+    assert_eq!(welch(&b, &a), f64::INFINITY);
+    let s = welch_stats(&a, &b);
+    assert_eq!((s.raw, s.cropped), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+    let s = welch_stats(&a, &a);
+    assert_eq!((s.raw, s.cropped), (0.0, 0.0));
 }
 
 /// Time `f` on a fixed key (class 0) and on random keys (class 1),

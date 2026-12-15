@@ -89,6 +89,23 @@ fn extend(chain: &mut Chain, txs: Vec<Transaction>, reward: Address) {
     assert!(matches!(r, Accepted::NewTip { .. }), "{r:?}");
 }
 
+/// The files in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Make `path` read-only (or writable again).
+fn set_read_only(path: &Path, ro: bool) {
+    let mut p = std::fs::metadata(path).unwrap().permissions();
+    p.set_readonly(ro);
+    std::fs::set_permissions(path, p).unwrap();
+}
+
 fn wallet(tag: u8) -> Wallet {
     Wallet::from_seed([tag; 64], SigScheme::SlhDsaShake128f)
 }
@@ -135,7 +152,10 @@ fn an_old_rules_database_is_imported_and_a_fresh_node_syncs_from_it() {
         "{err}"
     );
 
-    // Import with the command operators run.
+    // Import with the command operators run, from a read-only source: it
+    // is only read (byte for byte), and nothing but chain.redb is left.
+    let bytes = std::fs::read(&old).unwrap();
+    set_read_only(&old, true);
     let datadir = tmp.0.join("seed");
     let out = std::process::Command::new(BIN)
         .args(["import-chain", "--network", "regtest", "--from"])
@@ -158,6 +178,13 @@ fn an_old_rules_database_is_imported_and_a_fresh_node_syncs_from_it() {
         stdout.contains(&format!("utxo digest {}", before.2.to_hex())),
         "{stdout}"
     );
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        bytes,
+        "the source was written"
+    );
+    set_read_only(&old, false);
+    assert_eq!(listing(&datadir), ["chain.redb"]);
 
     // The imported database opens under the current rules, with the same
     // chain, and the old one is untouched (kept for a rollback).
@@ -222,12 +249,27 @@ fn an_import_stops_at_the_first_block_the_current_rules_refuse() {
         extend(&mut c, vec![tx], alice.primary_address());
         extend(&mut c, vec![], alice.primary_address());
     }
-    let to = tmp.0.join("new.redb");
-    let err = import_chain(Params::regtest(), &old, &to, |_, _| {}).unwrap_err();
-    assert!(
-        err.contains("block 2 is invalid under the current rules"),
-        "{err}"
-    );
+    let bytes = std::fs::read(&old).unwrap();
+    let out = tmp.0.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = out.join("chain.redb");
+    // A refusal leaves no database (a node there would load a partial
+    // chain), no working files, and the source as it was; a retry starts
+    // over rather than finding a leftover.
+    for _ in 0..2 {
+        let err = import_chain(Params::regtest(), &old, &to, |_, _| {}).unwrap_err();
+        assert!(
+            err.contains("block 2 is invalid under the current rules"),
+            "{err}"
+        );
+        assert!(!to.exists(), "a partial database was published");
+        assert!(listing(&out).is_empty(), "{:?}", listing(&out));
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            bytes,
+            "the source was written"
+        );
+    }
 }
 
 #[test]
@@ -243,8 +285,12 @@ fn an_import_needs_a_source_and_a_new_destination() {
     let err = import_chain(Params::regtest(), &old, &to, |_, _| {}).unwrap_err();
     assert!(err.contains("already exists"), "{err}");
     assert_eq!(std::fs::read(&to).unwrap(), b"something", "not overwritten");
-    // Another network's database isn't another rule set: refused.
+    // Another network's database isn't another rule set: refused, without
+    // touching the source or publishing anything.
     std::fs::remove_file(&to).unwrap();
+    let bytes = std::fs::read(&old).unwrap();
     let err = import_chain(Params::testnet(), &old, &to, |_, _| {}).unwrap_err();
     assert!(err.contains("opening"), "{err}");
+    assert_eq!(std::fs::read(&old).unwrap(), bytes);
+    assert_eq!(listing(&tmp.0), ["old.redb"]);
 }
