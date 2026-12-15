@@ -2114,12 +2114,8 @@ pub fn import_chain(
     let source = dir.join(format!(".{name}.import-{tag}.source"));
     let building = dir.join(format!(".{name}.import-{tag}.new"));
     let _cleanup = Cleanup(vec![source.clone(), building.clone()]);
-    std::fs::copy(from, &source)
+    copy_to_private(from, &source)
         .map_err(|e| format!("copying {} to {}: {e}", from.display(), source.display()))?;
-    // The copy keeps the source's permissions; a read-only source would
-    // give a read-only copy, which the store can't open.
-    make_owner_writable(&source)
-        .map_err(|e| format!("making {} writable: {e}", source.display()))?;
     // Both stores are closed when this returns.
     let report = replay(params, from, &source, &building, progress)?;
     // Publish: a hard link never replaces an existing file.
@@ -2135,21 +2131,22 @@ pub fn import_chain(
     Ok(report)
 }
 
-/// Owner read and write, nothing for anyone else (the copy holds the
-/// chain, not secrets, but there's no reason to share it).
-fn make_owner_writable(path: &Path) -> std::io::Result<()> {
+/// Copy `from`'s bytes into a new file `to`, created owner read-write
+/// (0600 on Unix) whatever `from`'s permissions are (`fs::copy` would copy
+/// a read-only bit along, and the store can't open a read-only file), and
+/// never over an existing file. Both handles are closed on return.
+fn copy_to_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        let mut p = std::fs::metadata(path)?.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        p.set_readonly(false);
-        std::fs::set_permissions(path, p)
-    }
+    let mut dst = opts.open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
 }
 
 /// [`import_chain`]'s replay, from the working copy `source` of `from`
@@ -2161,8 +2158,13 @@ fn replay(
     building: &Path,
     mut progress: impl FnMut(u32, u32),
 ) -> Result<ImportReport, String> {
-    let old = Chain::open_for_import(params.clone(), source)
-        .map_err(|e| format!("opening {}: {e}", from.display()))?;
+    let old = Chain::open_for_import(params.clone(), source).map_err(|e| {
+        format!(
+            "opening {} (through its working copy {}): {e}",
+            from.display(),
+            source.display()
+        )
+    })?;
     let mut new =
         Chain::open(params, building).map_err(|e| format!("creating the new database: {e}"))?;
     let top = old.height();
