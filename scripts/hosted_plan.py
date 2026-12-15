@@ -14,9 +14,17 @@ runs, in order, with the evidence each step records (scripts/evidence.py).
 Values not known yet print as placeholders (<S_NODE_ID>, <ADDR_A>): run
 step 1, put the node IDs (each node's `node id` log line) and A's and C's
 wallet addresses into the roster, and generate the plan again. The plan
-refuses a roster that would break the run: a host missing, two hosts on one
-address or in one IPv4 /16 (the testnet allows one outbound peer per
-network group), a malformed commit, node ID or address.
+refuses a roster that would break the run or prove the wrong thing: a
+network other than the public testnet (`test`: the gate is the testnet's
+real PoW; the cheap `test-rehearsal` network is CI's, in
+scripts/testnet_rehearsal.sh), a host missing, two hosts on one address or
+in one IPv4 /16 (the testnet allows one outbound peer per network group),
+a malformed commit, network ID, node ID or address.
+
+The reports it writes are the gate's strict ones (`evidence.py report
+--hosted`, and the seed-loss check with the network, commit and all five
+nodes required). With `network_id` in the roster (C's testnet network ID:
+`getinfo` on any host), both reports require it too.
 """
 import argparse
 import ipaddress
@@ -89,6 +97,12 @@ def problems(roster):
     for h, w in (roster.get('wallets') or {}).items():
         if h not in ('A', 'C') or not NODE_ID.match(str(w)):
             out.append(f'wallets.{h}: a bqp1… address printed by `wallet create` (A and C only)')
+    if roster.get('network', 'test') != 'test':
+        out.append('network: the hosted rehearsal runs on the public testnet, `test` '
+                   '(the cheap `test-rehearsal` network is for scripts/testnet_rehearsal.sh)')
+    nid = roster.get('network_id')
+    if nid is not None and not re.fullmatch(r'[0-9a-f]{128}', str(nid)):
+        out.append('network_id: the testnet\'s 128-hex network ID (`getinfo` on a host)')
     if not isinstance(roster.get('port', 19333), int):
         out.append('port: a number')
     return out
@@ -104,6 +118,7 @@ def plan(roster):
     pin = lambda h: f'{nid(h)}@{addr[h]}:{port}'
     w = lambda h: wallets.get(h, f'<ADDR_{h}>')
     common = f'--datadir {data} --network {net}'
+    nid_flag = f' --expect-network-id {r["network_id"]}' if r.get('network_id') else ''
     out = []
     say = out.append
 
@@ -206,7 +221,8 @@ def plan(roster):
         'there):')
     say(f'\n```bash\npython3 {evs} collect --bin {bin_} {common} --name $NODE --out {ev}/$NODE.seed-loss.json '
         f'--pid "$(cat {ev}/$NODE.pid)"\n```\n\n```bash\npython3 evidence.py report S.seed-loss.json '
-        f'A.seed-loss.json B.seed-loss.json C.seed-loss.json D.seed-loss.json --expect-commit {r["commit"]}\n```')
+        f'A.seed-loss.json B.seed-loss.json C.seed-loss.json D.seed-loss.json --expect-commit {r["commit"]} '
+        f'--expect-network bqpcoin-testnet-1 --expect-names S,A,B,C,D{nid_flag}\n```')
     host('S', 'NODE=S; ' + stop)
     host('A', rpc('setmining', 'true', 1))
     checkpoint('seed-loss', ['A', 'B', 'C', 'D'])
@@ -241,7 +257,7 @@ def plan(roster):
         'machine, then:')
     say(f'\n```bash\npython3 evidence.py report A.json B.json C.json D.json --tips *.tips.jsonl '
         f'--checkpoints *.checkpoints.jsonl --expect C={5 * COIN} --expect-commit {r["commit"]} '
-        f'--expect-same partition-cd=rejoin --late-joiner D --out report.md\n```')
+        f'--expect-same partition-cd=rejoin --late-joiner D --hosted{nid_flag} --out report.md\n```')
     say('\nIt must pass. Attach report.md to the release\'s qualification sign-off (docs/LAUNCH.md).')
     return '\n'.join(out) + '\n'
 
@@ -255,12 +271,19 @@ def selftest():
     assert not problems(full), problems(full)
     text = plan(full)
     assert '<' not in text.replace('<this host', '').replace('<a passphrase', ''), 'no placeholder left'
-    assert '--expect-same partition-cd=rejoin --late-joiner D' in text
+    assert '--expect-same partition-cd=rejoin --late-joiner D --hosted --out' in text
+    assert '--expect-network bqpcoin-testnet-1 --expect-names S,A,B,C,D' in text
+    nid = 'ab' * 64
+    with_id = plan(dict(full, network_id=nid))
+    assert with_id.count(f'--expect-network-id {nid}') == 2, 'both reports pin the network ID'
     for label in ('maturity', 'late-joiner', 'payment-1', 'tip-143', 'tip-145', 'seed-loss',
                   'partition-ab', 'partition-cd', 'rejoin', 'final'):
         assert f'--label {label} ' in text, label
     bad = lambda **kw: problems(dict(EXAMPLE, **kw))
     assert bad(commit='abc')
+    assert bad(network='test-rehearsal'), 'the cheap rehearsal network is not the gate'
+    assert bad(network='main') and bad(network='regtest')
+    assert bad(network_id='abc')
     assert bad(hosts={h: {'address': '1.2.3.4'} for h in HOSTS}), 'one address for all'
     same16 = {h: {'address': f'8.8.{i}.1'} for i, h in enumerate(HOSTS)}
     assert any('/16' in p for p in bad(hosts=same16)), 'one /16'

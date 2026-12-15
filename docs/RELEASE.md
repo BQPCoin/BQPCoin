@@ -43,8 +43,8 @@ automatically:
 * a mainnet release (version 1.0.0 or later, candidates included) has
   mainnet's genesis final (`bqpcoin params`; docs/MAINNET.md, "Genesis"):
   0.x releases are testnet releases and don't need it;
-* CI's jobs `test`, `msrv`, `parallel`, `arm64`, `reproducible` and
-  `supply-chain` each ran on the commit and succeeded, and so did every
+* CI's jobs `test`, `msrv`, `parallel`, `arm64`, `reproducible`,
+  `supply-chain` and `launch` each ran on the commit and succeeded, and so did every
   other check run except the release job itself (anything unfinished
   counts as not green). Every page of check runs is fetched, each run counted once by
   its ID; a fetch whose pages overlap or whose total changes (CI starting
@@ -89,9 +89,15 @@ the draft:
 
 * **Hosted testnet rehearsal.** Five independently hosted nodes ran the
   runbook (ARCHITECTURE §5c) on this build, and `scripts/evidence.py
-  report` passes on the evidence they collected, with `--expect-commit`
-  naming the commit they ran. Link the report. For the mainnet launch
-  release, that is the candidate commit the launch commit builds on
+  report --hosted` passes on the evidence they collected, with
+  `--expect-commit` naming the commit they ran. Link the report. The
+  hosts run the **draft's** binaries: the draft is visible only to
+  maintainers, who hand its files over, and each host checks them
+  (`sha256sum -c SHA256SUMS`, `gh attestation verify`) before running
+  them; the draft is published after this sign-off, not before. For the
+  mainnet launch release the hosts ran the candidate commit the launch
+  builds on, not this build: the report asks for the candidate's report
+  and `scripts/launch_commit.py check-diff CANDIDATE COMMIT` passing
   (docs/LAUNCH.md).
 * **Independent rebuild.** Someone other than CI ran
   `scripts/reproducible_build.sh --check` at the release commit with the

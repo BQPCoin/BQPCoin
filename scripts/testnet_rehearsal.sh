@@ -14,7 +14,12 @@
 # confirmed payment lost. It reports sync time, the targets, peak memory and
 # verification-cache sizes:
 #
-#   cargo build --release && scripts/testnet_rehearsal.sh
+#   BQPCOIN_BUILD_COMMIT=$(git rev-parse HEAD) cargo build --release && scripts/testnet_rehearsal.sh
+#
+# The build commit is needed for the hosted gate's strict report (`evidence.py
+# report --hosted`), which this run also passes, under an explicit override
+# for its own network: the gate itself requires the public testnet, and
+# refuses this run's evidence without the override.
 set -euo pipefail
 
 BIN=${BQPCOIN:-target/release/bqpcoin}
@@ -325,5 +330,33 @@ refuses "$WORK"/{A,B,C,D}.json --checkpoints "$WORK"/{A,C,D,S}.checkpoints.jsonl
 refuses "$WORK"/{A,B,C,D}.json "${CHECKS[@]}" --expect-commit "$(printf '0%.0s' {1..40})"
 echo "and refuses a changed digest, a wrong block-144 target, a wrong balance, a disagreeing"
 echo "checkpoint and another build commit"
+
+# The hosted gate's strict report, on this run's evidence: it passes under
+# the explicit override for the rehearsal network, and is refused without
+# it (the gate is the public testnet), or with a host, a label or a phase
+# missing.
+COMMIT=$(info A build_commit)
+[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "build commit '$COMMIT': build with BQPCOIN_BUILD_COMMIT=\$(git rev-parse HEAD)"
+STRICT=("$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl --checkpoints "$WORK/all.checkpoints.jsonl" --expect C=$((5 * COIN))
+        --expect-commit "$COMMIT" --expect-same partition-cd=rejoin --late-joiner D --hosted)
+cat "$WORK"/{S,A,B,C,D}.checkpoints.jsonl > "$WORK/all.checkpoints.jsonl"
+"${EVIDENCE[@]}" report "${STRICT[@]}" --hosted-network bqpcoin-testnet-rehearsal --out "$WORK/strict.md" >/dev/null \
+    || { cat "$WORK/strict.md"; fail "the strict hosted report refused this run's evidence"; }
+grep -E '^- ok: (final captures|tip-143 at|partition-ab: a branch|rejoin equal|the final checkpoint)' "$WORK/strict.md"
+refuses "${STRICT[@]}"
+keep() {  # The checkpoint records a Python condition on c keeps.
+    python3 -I -c "import json,sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+open(sys.argv[2], 'w').write(''.join(json.dumps(c) + '\n' for c in recs if eval(sys.argv[3])))" \
+        "$WORK/all.checkpoints.jsonl" "$WORK/some.checkpoints.jsonl" "$1"
+    STRICT_SOME=("$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl --checkpoints "$WORK/some.checkpoints.jsonl" --expect C=$((5 * COIN))
+                 --expect-commit "$COMMIT" --expect-same partition-cd=rejoin --late-joiner D --hosted
+                 --hosted-network bqpcoin-testnet-rehearsal)
+}
+keep "not (c['label'] == 'rejoin' and c['name'] == 'B')"; refuses "${STRICT_SOME[@]}"
+keep "c['label'] != 'tip-143'"; refuses "${STRICT_SOME[@]}"
+keep "c['name'] == 'D' and c['label'] in ('partition-cd', 'rejoin')"; refuses "${STRICT_SOME[@]}"
+echo "strict: passes under the rehearsal-network override; refused on the testnet's terms, without a"
+echo "rejoin host, without tip-143, and with only D's partition-cd and rejoin records"
 
 say "testnet rehearsal OK"

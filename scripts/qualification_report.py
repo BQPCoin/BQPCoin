@@ -46,7 +46,7 @@ import tomllib
 ARCHES = ("x86_64", "aarch64")
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
-REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain")
+REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain", "launch")
 BINARY = re.compile(r"^bqpcoin-(?P<version>[0-9A-Za-z.+-]+?)-(?P<arch>x86_64|aarch64)-linux$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -492,10 +492,21 @@ def build_report(
             + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if n == 0 else ".")
         )
 
-    lines.append(
-        "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c): five independently hosted nodes on this build; "
-        "`scripts/evidence.py report` passes on the collected evidence. Link the report here."
-    )
+    if launch:
+        # The launch release is a candidate commit plus the launch edits
+        # (docs/LAUNCH.md): the hosts ran the candidate, not this build.
+        lines.append(
+            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c) on the **candidate commit** this launch builds "
+            "on: name it and link its strict report (`scripts/evidence.py report --hosted --expect-commit "
+            "CANDIDATE` passing). Then `scripts/launch_commit.py check-diff CANDIDATE "
+            f"{commit or 'COMMIT'}` must pass: this commit is the candidate plus exactly the launch edits "
+            "(docs/LAUNCH.md). Link the reviewed diff."
+        )
+    else:
+        lines.append(
+            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c): five independently hosted nodes on this build; "
+            "`scripts/evidence.py report` passes on the collected evidence. Link the report here."
+        )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
     if launch:
         lines.append(seed_line("Mainnet", main_seeds))
@@ -608,8 +619,14 @@ def selftest():
                 assert "**Testnet seeds**" not in md_m and "Hosted testnet rehearsal" in md_m, md_m
                 assert ("the mainnet launch release" in md_m) == launch_release, md_m
                 assert ("a mainnet release after launch" in md_m) == (not launch_release), md_m
+                # The launch release's hosts ran the candidate, not this
+                # build: it asks for the candidate and the checked diff.
+                assert ("on the **candidate commit**" in md_m) == launch_release, md_m
+                assert (f"check-diff CANDIDATE {commit}" in md_m) == launch_release, md_m
+                assert ("nodes on this build" in md_m) == (not launch_release), md_m
         # A testnet release keeps the testnet sign-off.
         assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
+        assert "nodes on this build" in md and "candidate commit" not in md, md
         assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 

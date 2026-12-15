@@ -192,11 +192,16 @@ Mainnet's genesis time (`MAINNET_GENESIS_TIME`) and message
 * release qualification refuses a release of version 1.0.0 or later.
 
 At launch, in one change (the *launch commit*). `scripts/launch_commit.py
---time T --message M --seed …` makes steps 1–5's edits, refusing a time
-that isn't in the future, a message that isn't printable ASCII, a
-malformed seed or a genesis already final; it changes the working tree and
-never commits. `scripts/launch_dry_run.sh` rehearses the whole procedure in
-a scratch worktree, and CI runs it on every commit. The order of work
+--time T --message M --seed …` makes steps 1–5's edits and sets the
+version to 1.0.0 (Cargo.toml and Cargo.lock: the `v1.0.0` tag must match
+it), refusing a time that isn't in the future, a message that isn't
+printable ASCII, a malformed seed, any other version or a genesis already
+final; it changes the working tree and never commits.
+`scripts/launch_commit.py check-diff C L` checks the launch commit is the
+candidate plus exactly those edits. `scripts/launch_dry_run.sh --full`
+rehearses the whole procedure in a scratch worktree, including the tag
+check, a locked build and the release suite on the launch commit; CI's
+`launch` job runs it on every commit. The order of work
 around it is docs/LAUNCH.md.
 1. Set `MAINNET_GENESIS_TIME` to the announced start. Release
    qualification refuses a final genesis time that isn't after the release
@@ -287,11 +292,14 @@ as the launch release, which needs the final genesis):
 * Independent review of the cryptography (docs/REVIEW.md), including
   constant-time testing of the KEM, and of consensus.
 * The hosted testnet rehearsal (ARCHITECTURE §5c) on the candidate's
-  binaries, its commands from `scripts/hosted_plan.py`, with
-  `scripts/evidence.py report … --expect-commit CANDIDATE` passing.
+  draft binaries, on the public testnet, its commands from
+  `scripts/hosted_plan.py`, with the strict `scripts/evidence.py report
+  --hosted … --expect-commit CANDIDATE` passing; then the candidate's own
+  sign-offs and publication.
 * The launch commit: the candidate plus `scripts/launch_commit.py`'s
-  edits, nothing else; pushed and announced, which starts the public
-  disclosure interval.
+  edits (genesis, seeds, the values computed from them, and the version
+  1.0.0), nothing else: `scripts/launch_commit.py check-diff` passing.
+  Pushed and announced, which starts the public disclosure interval.
 
 **After the tag push, before publishing the draft:**
 * The draft's qualification report passes. That covers both binaries,
