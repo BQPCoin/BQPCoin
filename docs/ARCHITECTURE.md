@@ -678,8 +678,10 @@ signatures (one per key spend, plus each one a policy spend's clause
 carries), counted from the witnesses before anything is read. SLH-DSA
 spends never reach it. The projected worst case, for signature checks in
 any mix of spends, is now 4–6.4 s on one core (`tests/block_capacity.rs`,
-docs/MAINNET.md "Block capacity"); an end-to-end run on launch hardware
-is still to come. The mempool, the template and the wallet respect it,
+docs/MAINNET.md "Block capacity"). End to end (`bqpcoin qualify-block`:
+real distinct inputs, a cold database, decode to committed tip), the worst
+mix took 4.54 s on one core of the build container; the same run on the
+launch reference hardware is a launch gate (docs/LAUNCH.md). The mempool, the template and the wallet respect it,
 and so do policy spends (`tests/signature_budget.rs`,
 `tests/wallet_policy.rs`).
 
@@ -2410,7 +2412,14 @@ paused at every checkpoint. CI runs it. It checks:
 A, the payer and first miner; B; C, the payee; D, the late joiner), the
 same sequence as the script, at the testnet's real PoW: about 12
 core-minutes per block at launch difficulty, so the first 100 blocks are
-about 20 core-hours and the run takes a day or two.
+about 20 core-hours and the run takes a day or two. Before a launch it
+runs on the candidate commit's binaries (docs/LAUNCH.md).
+`scripts/hosted_plan.py ROSTER.json` writes every host's exact commands
+for the steps below, from a roster of the hosts' addresses, the
+candidate's commit and paths (and, once step 1 has run, the node IDs and
+wallet addresses). It refuses a roster with a host missing, two hosts on
+one address or IPv4 /16 (one outbound peer per network group), or a
+malformed commit, node ID or address.
 Every node runs with a reachable P2P address and a persistent data
 directory (`--listen 0.0.0.0:19333 --datadir DIR`: the defaults are
 loopback and, without `--datadir`, in memory). The CLI unlocks a wallet for
@@ -2428,10 +2437,13 @@ before each payment.
    first payment (at tip 100, a block-1 coinbase).
 3. **Checkpoints.** Before each check, pause every miner. A pause that has
    returned is final: the miner submits nothing found before it, so the
-   height stays put. Then compare `gettxoutsetinfo` (tip and UTXO digest
-   together) on every node, and record `getinfo`'s height, `target` and
-   `next_target` (read together with the height), `verification_caches`,
-   and the process's peak memory.
+   height stays put. Then record the checkpoint on every node with the
+   same label (`evidence.py checkpoint --label L`, below): height, tip and
+   UTXO digest together, `target` and `next_target`, `verification_caches`
+   and the process's memory. The heights, tips and digests it prints must
+   agree; the final report checks every label again. The plan's labels:
+   maturity, late-joiner, payment-1, tip-143, tip-145, seed-loss,
+   partition-ab, partition-cd, rejoin, final.
 4. **Late joiner.** Start D with `--seed` S once the chain has 100
    blocks; record its sync time.
 5. **Payment 1.** `wallet unlock` on A, pay C, and mine one block
@@ -2473,20 +2485,34 @@ and checks these:
    with `version` and the `network_id`.
 2. **Watch** each node's tip for the whole run: `evidence.py watch
    --datadir DIR --network test --name A --out A.tips.jsonl`. It appends
-   each new tip with the host's clock and rides out restarts. With the
-   hosts' clocks synchronised (NTP), the report turns these into
-   propagation latency, when each node first saw each block.
+   each new tip with the host's clock and rides out restarts (D's starts
+   before D does, so its sync time can be read from it). With the hosts'
+   clocks synchronised (NTP), the report turns these into propagation
+   latency, when each node first saw each block.
+2a. **Checkpoint** at each step that says so: `evidence.py checkpoint
+   --datadir DIR --network test --name A --label L --out
+   A.checkpoints.jsonl --pid PID`. It reads `getinfo`, then
+   `gettxoutsetinfo`, then `getinfo` again, and retries until all three
+   name one tip, so a block arriving mid-read can't mix two states.
 3. **Collect** each node's evidence at the end: `evidence.py collect
    --datadir DIR --network test --name A --out A.json --pid PID`. That is
    `getinfo`, `gettxoutsetinfo` (height, tip and UTXO digest together),
    every active-chain header (`getblockheaders`), the wallet's balances,
    and the process's peak and current memory.
 4. **Report** from all of them on one machine: `evidence.py report
-   A.json B.json C.json D.json --tips *.tips.jsonl --expect C=500000000
-   --out report.md`, the four nodes running at the end (S stopped at step
-   7, its evidence checked then). It checks that every node has the same
-   network, chain ID, network ID and build commit, and the same final
-   height, tip, UTXO digest and headers. It recomputes every retarget
+   A.json B.json C.json D.json --tips *.tips.jsonl --checkpoints
+   *.checkpoints.jsonl --expect C=500000000 --expect-commit CANDIDATE
+   --expect-same partition-cd=rejoin --late-joiner D --out report.md`, the
+   four nodes running at the end (S stopped at step 7, its evidence checked
+   then; its checkpoints are included). It checks that every node has the
+   same network, chain ID, network ID and build commit (with
+   `--expect-commit`, the candidate's), and the same final height, tip,
+   UTXO digest and headers. At each checkpoint label, every node recorded
+   there agrees on height, tip and UTXO digest. A checkpoint on the final
+   chain recorded the tip's target and next target its headers have (so
+   tip-143's `next_target` is block 144's). The rejoin checkpoint equals
+   partition-cd exactly. D's sync time is read from its tips: from its
+   first recorded tip to the height the others had by then. It recomputes every retarget
    from the recorded header timestamps, with its own copy of the rule
    and parameters (`tests/testnet.rs` checks the parameters still match
    `params.rs`). It reconciles each wallet (confirmed = spendable +
@@ -2502,10 +2528,13 @@ hash rate. `evidence.py selftest` and `tests/testnet.rs` pin block 144's
 target on synthetic schedules from their separate copies of the rule:
 blocks 1 s apart give `04165b…` and blocks 900 s apart `1fb19f…` (about
 1.981 times the genesis target) on the rehearsal network.
-`scripts/testnet_rehearsal.sh` runs all four steps in CI: it watches and
-finally collects A to D, and checks S's evidence against the others just
-before stopping it. It also checks the report refuses a changed UTXO digest, a block-144
-target the rule doesn't give, and a wrong expected balance.
+`scripts/testnet_rehearsal.sh` runs all of these steps in CI: it watches,
+records every checkpoint label above on the nodes present, finally
+collects A to D, and checks S's evidence against the others just before
+stopping it. It also checks the report refuses a changed UTXO digest, a
+block-144 target the rule doesn't give, a wrong expected balance, a
+checkpoint where one node recorded another digest, and another build
+commit than the one expected.
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 

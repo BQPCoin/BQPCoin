@@ -16,13 +16,28 @@ talks to the node through `bqpcoin rpc` (the RPC listens on loopback only).
       turns these into propagation latency: when each node first saw each
       block.
 
+  evidence.py checkpoint --datadir D --network N --name A --label L
+      --out A.checkpoints.jsonl [--pid P]
+      Append one checkpoint record: the label, local clock, height, tip and
+      UTXO digest (read together, retried until the tip holds still: pause
+      the miners first), the tip's target and the next block's, the
+      verification caches and memory. Run on every node at each checkpoint
+      of the runbook, with the same label.
+
   evidence.py report A.json B.json ... [--tips *.tips.jsonl]
-      [--expect NAME=BASE_UNITS ...] [--out report.md]
+      [--checkpoints *.checkpoints.jsonl] [--expect NAME=BASE_UNITS ...]
+      [--expect-commit SHA] [--expect-same LABEL=LABEL ...]
+      [--late-joiner NAME] [--out report.md]
       Check the nodes agree (network, IDs, build commit, final height, tip and
       UTXO digest, headers), verify every retarget from the recorded header
       timestamps, reconcile each wallet's balances (and any expected
-      confirmed totals), and tabulate memory, caches and propagation. Exits
-      non-zero if any check fails.
+      confirmed totals), and tabulate memory, caches and propagation. With
+      checkpoints: every node recorded at a label agrees on height, tip and
+      UTXO digest; a checkpoint on the final chain recorded the targets its
+      headers have; and each --expect-same pair of labels recorded the same
+      state. --expect-commit: every node runs that build commit (the release
+      candidate's). --late-joiner: that node's sync time, from its tips.
+      Exits non-zero if any check fails.
 
   evidence.py retarget A.json
       Only the retarget verification, for one node's headers.
@@ -137,6 +152,35 @@ def collect(a):
     with open(a.out, 'w') as f:
         json.dump(ev, f, indent=1)
     print(f'{a.name}: height {txout["height"]}, {len(headers)} headers -> {a.out}')
+
+
+def checkpoint(a):
+    """Append one checkpoint record (see the module docstring)."""
+    for _ in range(5):
+        info = rpc(a, 'getinfo')
+        txout = rpc(a, 'gettxoutsetinfo')
+        again = rpc(a, 'getinfo')
+        if info['tip'] == txout['tip'] == again['tip']:
+            break
+        time.sleep(1)
+    else:
+        sys.exit(f'{a.name}: the tip kept moving; pause every miner before a checkpoint')
+    rec = {
+        'name': a.name,
+        'label': a.label,
+        't': time.time(),
+        'height': txout['height'],
+        'tip': txout['tip'],
+        'utxo_digest': txout['utxo_digest'],
+        'target': info.get('target'),
+        'next_target': info.get('next_target'),
+        'mining_paused': info.get('mining_paused'),
+        'verification_caches': info.get('verification_caches'),
+        'memory': memory(a.pid) if a.pid else None,
+    }
+    with open(a.out, 'a') as f:
+        f.write(json.dumps(rec) + '\n')
+    print(f'{a.name} at {a.label}: height {rec["height"]}, tip {rec["tip"][:16]}…, digest {rec["utxo_digest"][:16]}…')
 
 
 def watch(a):
@@ -293,7 +337,11 @@ def retarget(a):
 def report(a):
     evs = [json.load(open(p)) for p in a.evidence]
     tips = [json.loads(line) for path in a.tips for line in open(path)]
-    lines, fails = build_report(evs, tips, dict(x.split('=', 1) for x in a.expect))
+    cps = [json.loads(line) for path in a.checkpoints for line in open(path) if line.strip()]
+    lines, fails = build_report(evs, tips, dict(x.split('=', 1) for x in a.expect),
+                                checkpoints=cps, expect_commit=a.expect_commit,
+                                expect_same=[tuple(x.split('=', 1)) for x in a.expect_same],
+                                late_joiner=a.late_joiner)
     text = '\n'.join(lines) + '\n'
     if a.out:
         open(a.out, 'w').write(text)
@@ -318,10 +366,69 @@ def wallet_recorded(w):
             and all(amount(w['balances'].get(k)) for k in BALANCE_FIELDS))
 
 
-def build_report(evs, tips, expect):
+def same_target(a, b):
+    """Whether two recorded targets (hex strings) are the same number."""
+    try:
+        return a is not None and b is not None and int(a, 16) == int(b, 16)
+    except (TypeError, ValueError):
+        return False
+
+
+def sync_time(tips, name):
+    """A late joiner's sync time from tip records: from its first recorded
+    tip to the first at the height any other node had reached by then. None
+    if it can't be told."""
+    mine = sorted((t for t in tips if t.get('name') == name), key=lambda t: t['t'])
+    if not mine:
+        return None
+    start = mine[0]['t']
+    others = [t['height'] for t in tips if t.get('name') != name and t['t'] <= start]
+    if not others:
+        return None
+    goal = max(others)
+    done = next((t['t'] for t in mine if t['height'] >= goal), None)
+    return None if done is None else (done - start, goal)
+
+
+def checkpoint_report(cps, headers, expect_same, check, lines):
+    """Checks on checkpoint records `cps` against the final chain's
+    `headers` (see the module docstring)."""
+    by_label = {}
+    for c in cps:
+        by_label.setdefault(c.get('label'), []).append(c)
+    on_chain = {h['height']: h for h in headers}
+    lines.append('| Checkpoint | Nodes | Height | Tip | UTXO digest |')
+    lines.append('|---|---|---:|---|---|')
+    states = {}
+    for label, recs in by_label.items():
+        names = [r.get('name') for r in recs]
+        st = {(r.get('height'), r.get('tip'), r.get('utxo_digest')) for r in recs}
+        h, tip, digest = sorted(st, key=str)[0]
+        states[label] = st
+        lines.append(f'| {label} | {", ".join(map(str, names))} | {h} | `{str(tip)[:16]}…` | `{str(digest)[:16]}…` |')
+        check(bool(label) and len(set(names)) == len(names), f'{label}: one record per node')
+        check(len(st) == 1, f'{label}: every node on one height, tip and UTXO digest')
+        for r in recs:
+            hd = on_chain.get(r.get('height'))
+            if hd is None or hd.get('hash') != r.get('tip'):
+                continue  # a branch the final chain doesn't have (a partition's losing side)
+            ok = same_target(r.get('target'), hd.get('target'))
+            nxt = on_chain.get(r['height'] + 1)
+            if nxt is not None:
+                ok = ok and same_target(r.get('next_target'), nxt.get('target'))
+            check(ok, f'{label}: {r.get("name")} recorded the targets the final chain has '
+                      f'(blocks {r["height"]} and {r["height"] + 1})')
+    for a_label, b_label in expect_same:
+        sa, sb = states.get(a_label), states.get(b_label)
+        check(sa is not None and sb is not None and len(sa) == 1 and sa == sb,
+              f'{a_label} and {b_label} recorded the same height, tip and UTXO digest')
+
+
+def build_report(evs, tips, expect, checkpoints=(), expect_commit=None, expect_same=(), late_joiner=None):
     """The report's lines and its failed checks, for evidence `evs`, tip
-    records `tips` and expected confirmed totals `expect` (name -> base
-    units)."""
+    records `tips`, expected confirmed totals `expect` (name -> base
+    units), checkpoint records, the release candidate's commit, pairs of
+    checkpoint labels that must match, and the late joiner's name."""
     fails, lines = [], []
     check = lambda ok, what: (lines.append(f'- {"ok" if ok else "**FAIL**"}: {what}'),
                               None if ok else fails.append(what))
@@ -337,6 +444,9 @@ def build_report(evs, tips, expect):
         vals = {e['info'].get(key) for e in evs}
         shown = next(iter(vals)) if len(vals) == 1 else ', '.join(sorted(map(str, vals)))
         check(len(vals) == 1, f'{key} the same on every node: `{shown}`')
+    if expect_commit is not None:
+        check(all(e['info'].get('build_commit') == expect_commit for e in evs),
+              f'every node runs the release candidate\'s build commit `{expect_commit}`')
     if {e['info'].get('build_commit') for e in evs} == {'unknown'}:
         lines.append('- note: build commit unknown (build with `BQPCOIN_BUILD_COMMIT=$(git rev-parse HEAD)`)')
 
@@ -406,6 +516,16 @@ def build_report(evs, tips, expect):
         kb = lambda k: f'{m[k] / 1024:.1f} MiB' if m.get(k) else 'n/a'
         lines.append(f'| {e["name"]} | {kb("peak_kb")} | {kb("rss_kb")} | '
                      f'{e["info"].get("verification_caches")} |')
+
+    if checkpoints or expect_same:
+        lines.append('\n## Checkpoints\n')
+        checkpoint_report(list(checkpoints), evs[0]['headers'], expect_same, check, lines)
+
+    if late_joiner is not None:
+        lines.append('\n## Late joiner\n')
+        st = sync_time(tips, late_joiner)
+        check(st is not None, f'{late_joiner}: sync time from its recorded tips'
+              + (f': {st[0]:.1f} s to height {st[1]}' if st else ' (not enough tip records)'))
 
     if tips:
         lines.append('\n## Propagation (first seen, from synchronised clocks)\n')
@@ -561,6 +681,36 @@ def selftest(_):
     tips = [{'tip': 'x', 'name': 'A', 't': 0}, {'tip': 'x', 'name': 'B', 't': 1},
             {'tip': 'y', 'name': 'A', 't': 0}, {'tip': 'y', 'name': 'B', 't': 9}]
     assert any('median spread 5.000 s' in line for line in build_report(good, tips, {})[0])
+
+    # The release candidate's commit.
+    assert not build_report(good, [], {}, expect_commit='x')[1]
+    assert build_report(good, [], {}, expect_commit='y')[1]
+
+    # Checkpoints: agreement at each label, the targets the final chain
+    # has, and pairs of labels that must match.
+    def cp(name, label, h, tip=None, digest='d', target=None, nxt=None):
+        return {'name': name, 'label': label, 'height': h, 'tip': tip or full[h]['hash'],
+                'utxo_digest': digest, 'target': target or full[h]['target'],
+                'next_target': nxt or (full[h + 1]['target'] if h + 1 < len(full) else None)}
+    rep = lambda cps, same=(): build_report(good, [], {}, checkpoints=cps, expect_same=list(same))[1]
+    fine = [cp('A', 'tip-143', 143), cp('B', 'tip-143', 143), cp('A', 'ab', 7, tip='side', digest='e'),
+            cp('B', 'ab', 7, tip='side', digest='e'), cp('A', 'cd', 9), cp('A', 'rejoin', 9)]
+    assert not rep(fine, [('cd', 'rejoin')]), rep(fine, [('cd', 'rejoin')])
+    assert rep(fine + [cp('B', 'tip-143', 143, digest='other')]), 'one name twice at a label'
+    assert rep([cp('A', 'x', 5), cp('B', 'x', 5, digest='other')]), 'digests disagree'
+    assert rep([cp('A', 'x', 5), cp('B', 'x', 6)]), 'heights disagree'
+    assert rep([cp('A', 'x', 143, nxt=full[143]['target'])]), 'a next target the chain does not have'
+    assert rep([cp('A', 'x', 143, target='00' * 16)]), 'a tip target the chain does not have'
+    assert rep(fine, [('cd', 'tip-143')]), 'labels that must match but do not'
+    assert rep(fine, [('cd', 'missing')]), 'a label that must match but was not recorded'
+
+    # Late joiner: from its first tip to the height others had by then.
+    joins = [{'name': 'A', 't': 0, 'height': 100, 'tip': 'a'}, {'name': 'D', 't': 10, 'height': 0, 'tip': 'g'},
+             {'name': 'D', 't': 15, 'height': 50, 'tip': 'm'}, {'name': 'D', 't': 22.5, 'height': 100, 'tip': 'a'}]
+    assert sync_time(joins, 'D') == (12.5, 100), sync_time(joins, 'D')
+    assert sync_time(joins[:3], 'D') is None and sync_time(joins, 'X') is None
+    assert not build_report(good, joins, {}, late_joiner='D')[1]
+    assert build_report(good, joins[:3], {}, late_joiner='D')[1]
     print('selftest OK')
 
 
@@ -585,12 +735,20 @@ def main():
     r.add_argument('evidence', nargs='+')
     r.add_argument('--tips', nargs='*', default=[])
     r.add_argument('--expect', nargs='*', default=[])
+    r.add_argument('--checkpoints', nargs='*', default=[])
+    r.add_argument('--expect-commit')
+    r.add_argument('--expect-same', nargs='*', default=[])
+    r.add_argument('--late-joiner')
     r.add_argument('--out')
+    k = sub.add_parser('checkpoint')
+    node_args(k)
+    k.add_argument('--label', required=True)
+    k.add_argument('--pid', type=int)
     t = sub.add_parser('retarget')
     t.add_argument('evidence')
     sub.add_parser('selftest')
     a = ap.parse_args()
-    {'collect': collect, 'watch': watch, 'report': report,
+    {'collect': collect, 'watch': watch, 'report': report, 'checkpoint': checkpoint,
      'retarget': retarget, 'selftest': selftest}[a.cmd](a)
 
 

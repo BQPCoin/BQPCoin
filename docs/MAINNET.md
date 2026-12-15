@@ -136,38 +136,50 @@ by every node before it relays the block. Rules version 10 caps a block at
 * Measured growth under realistic mixed loads is in ARCHITECTURE §5a
   ("A mixed history", `tests/scale_mixed.rs`): about 13 GiB a year.
 
-**Launch gate (outstanding, roadmap PR #44).** On the reference hardware
-for launch nodes, an end-to-end run must show that validating a full block
-takes at most a tenth of the block interval (60 s) on one core. The run
-uses real, distinct, valid inputs, a cold signature cache, real PoW
-verification, and mixed spends including the worst pairwise mix above.
-* The projection asserts the same bound for signature checks alone, and
-  its figures are about a tenth of it.
-* The projection doesn't qualify launch hardware by itself.
+**The launch gate: `bqpcoin qualify-block`.** On the reference hardware
+for launch nodes, every full block must validate within a tenth of the
+block interval (60 s) on one core. The command (`src/qualify.rs`) measures
+that end to end with the release binary itself:
+* **Real blocks.** Each spend path's full block (as many inputs as fit
+  16 MiB and the 2,048-signature budget) and the worst mix of two paths,
+  chosen from verification times measured on the machine. Every input is
+  a distinct, valid output, signed for the chain; 64 inputs a transaction.
+* **Mainnet's rules**, with three setup values changed that validation
+  doesn't depend on: the easiest PoW target (one evaluation mines a
+  block), one-block coinbase maturity, and a throwaway genesis a day in
+  the past, so timestamps follow the schedule and ASERT keeps the target.
+  The PoW check itself is mainnet's SeqMem-SHAKE.
+* **Cold, from bytes to a committed tip.** Each block is written out, the
+  database closed, and a fresh process opens it, decodes the block and
+  submits it; the time is decode plus `submit_block` (PoW, structure,
+  UTXO reads, every signature, the commit). It must report one PoW check
+  and exactly one signature check per input: nothing cached. The
+  operating system's file cache isn't dropped (that needs root:
+  `echo 3 > /proc/sys/vm/drop_caches` between runs, if wanted).
+* **All cores and one.** Each block is validated twice, on two copies of
+  the same database: once with every core, once in a process pinned to
+  one CPU (`sched_setaffinity`, Linux; elsewhere there is no verdict).
+* **The verdict.** `PASS` (exit 0) only if every full block was measured
+  on one core and none took over 60 s; `FAIL` (exit 1) if one did; no
+  verdict (exit 3) for `--scenario` or `--max-inputs` runs. `--json FILE`
+  keeps the figures as evidence (docs/LAUNCH.md).
 
-## BTC claims: disabled at launch
+Results on this project's 4-core build container (one run, about 34
+minutes, almost all of it signing the 6,705 inputs):
 
-Mainnet has no snapshot root, so no claim transaction is valid. The claim
-machinery stays built and tested on regtest (`proven-128` proofs, a
-constant-time witness, PR #42). Enabling it later is a consensus upgrade
-with its own decision record, carrying:
-* a reproducible Bitcoin UTXO snapshot (height and root), built and
-  checked independently;
-* the independent review of the claim circuits and prover
-  (docs/REVIEW.md);
-* an activation, under rules that still accept the chain before it.
+| Block | Inputs | Bytes | Validate, 4 cores | Validate, 1 core | of which PoW |
+|---|---|---|---|---|---|
+| SLH-DSA-256s | 560 | 16,761,873 | 0.75 s | 1.67 s | 284 ms |
+| SLH-DSA-192s | 1,026 | 16,772,835 | 0.96 s | 2.26 s | 223 ms |
+| Hybrid, fallback | 1,023 | 16,773,773 | 0.80 s | 1.83 s | 229 ms |
+| Hybrid, one-time | 2,048 | 2,196,535 | 1.23 s | 3.30 s | 232 ms |
+| Worst mix: 505 × 256s + 1,543 × one-time | 2,048 | 16,770,484 | 2.01 s | **4.54 s** | 336 ms |
 
-Exposed-key outputs (HD-derived keys whose public key or xpub was
-revealed, and Taproot outputs) are excluded from eligibility. Anyone who
-can compute discrete logarithms could claim them.
-
-## P2P transport
-
-The handshake KEM is FrodoKEM-976-SHAKE alone (P2P protocol 6). The HQC-192
-half of the former hybrid was dropped: its implementation couldn't be shown
-to match any published HQC (docs/REVIEW.md §3.1), while FrodoKEM matches its
-team's KAT. The transport isn't consensus; a failure costs privacy, never
-funds.
+`PASS`: the worst block took 4.54 s on one core, under a thirteenth of the
+gate, and inside the projection's 3.9–6.4 s for the same mix. The tool
+chose that mix from its own measurements. The build container isn't the
+launch hardware: the gate is the same run on the reference machine
+(docs/LAUNCH.md).
 
 ## Genesis: the launch-day values
 
@@ -179,7 +191,13 @@ Mainnet's genesis time (`MAINNET_GENESIS_TIME`) and message
 * a mainnet node warns at start that its chain isn't the launched mainnet;
 * release qualification refuses a release of version 1.0.0 or later.
 
-At launch, in one change (the *launch commit*):
+At launch, in one change (the *launch commit*). `scripts/launch_commit.py
+--time T --message M --seed …` makes steps 1–5's edits, refusing a time
+that isn't in the future, a message that isn't printable ASCII, a
+malformed seed or a genesis already final; it changes the working tree and
+never commits. `scripts/launch_dry_run.sh` rehearses the whole procedure in
+a scratch worktree, and CI runs it on every commit. The order of work
+around it is docs/LAUNCH.md.
 1. Set `MAINNET_GENESIS_TIME` to the announced start. Release
    qualification refuses a final genesis time that isn't after the release
    commit's own time (`source_date_epoch`, recorded in every binary's
@@ -190,8 +208,9 @@ At launch, in one change (the *launch commit*):
    message in `LAUNCHED_GENESIS` in `tests/mainnet.rs`. That test compares
    them with no clock, so the frozen values keep passing every test run
    after launch.
-4. Update mainnet's genesis inputs in `scripts/reference_vectors.py` and
-   the four mainnet values in `tests/vectors.rs` it computes. The genesis
+4. Update mainnet's genesis inputs in `scripts/reference_vectors.py`
+   (`MAINNET_GENESIS_TIME`, `MAINNET_GENESIS_MESSAGE`) and the four
+   mainnet values in `tests/vectors.rs` it computes. The genesis
    hash, chain ID, consensus digest and network ID all change, and so does
    the signing domain.
 5. Add the launch nodes to `default_seeds`.
@@ -253,22 +272,26 @@ committed before its genesis).
   into the release. That is a code change with its own review, not part of
   this freeze.
 
-## Launch gates (roadmap PR #44)
+## Launch gates
 
-The release workflow qualifies a release only from a pushed tag, so the
-gates come in two groups.
+docs/LAUNCH.md lists every gate with its evidence, who provides it and
+where it stands, and the order of work. In short, the release workflow
+qualifies a release only from a pushed tag, so the gates come in two
+groups.
 
-**Before tagging `v1.0.0`:**
-* The end-to-end full-block validation run on the launch reference
-  hardware, within its gate (see "Block capacity"). The signature-cost
-  projection alone doesn't qualify it.
+**Before tagging `v1.0.0`**, on a *candidate commit* published as a
+testnet release (release qualification treats `1.0.0` and its candidates
+as the launch release, which needs the final genesis):
+* `bqpcoin qualify-block` on the launch reference hardware, ending `PASS`
+  (see "Block capacity").
 * Independent review of the cryptography (docs/REVIEW.md), including
   constant-time testing of the KEM, and of consensus.
-* The hosted testnet rehearsal (ARCHITECTURE §5c) on the release
-  candidate's code, with `scripts/evidence.py report` passing.
-* The launch commit: the genesis values set as above, launch seeds added,
-  and the commit pushed. Its push starts the public disclosure interval,
-  so announce it.
+* The hosted testnet rehearsal (ARCHITECTURE §5c) on the candidate's
+  binaries, its commands from `scripts/hosted_plan.py`, with
+  `scripts/evidence.py report … --expect-commit CANDIDATE` passing.
+* The launch commit: the candidate plus `scripts/launch_commit.py`'s
+  edits, nothing else; pushed and announced, which starts the public
+  disclosure interval.
 
 **After the tag push, before publishing the draft:**
 * The draft's qualification report passes. That covers both binaries,

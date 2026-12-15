@@ -89,7 +89,10 @@ the draft:
 
 * **Hosted testnet rehearsal.** Five independently hosted nodes ran the
   runbook (ARCHITECTURE §5c) on this build, and `scripts/evidence.py
-  report` passes on the evidence they collected. Link the report.
+  report` passes on the evidence they collected, with `--expect-commit`
+  naming the commit they ran. Link the report. For the mainnet launch
+  release, that is the candidate commit the launch commit builds on
+  (docs/LAUNCH.md).
 * **Independent rebuild.** Someone other than CI ran
   `scripts/reproducible_build.sh --check` at the release commit with the
   release toolchain, on the same architecture, and got the same SHA-256.

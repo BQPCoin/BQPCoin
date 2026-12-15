@@ -334,3 +334,7 @@ the old binary (with peers still on the old rules).
 Operators taking part in the hosted rehearsal follow the runbook in
 ARCHITECTURE §5c and collect evidence with `scripts/evidence.py`. Its
 report is one of the release's sign-off gates (docs/RELEASE.md).
+`scripts/hosted_plan.py ROSTER.json` writes each host's exact commands,
+in order, from a roster of the five hosts (`--example` prints one): node
+starts with the right listen address, data directory and pinned seed,
+wallet steps, mining budgets, and the checkpoint each step records.
