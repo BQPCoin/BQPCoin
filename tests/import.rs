@@ -154,6 +154,9 @@ fn an_old_rules_database_is_imported_and_a_fresh_node_syncs_from_it() {
 
     // Import with the command operators run, from a read-only source: it
     // is only read (byte for byte), and nothing but chain.redb is left.
+    // (Root ignores the read-only bit, so run as root this only checks the
+    // bytes; CI runs as an ordinary user, where it also checks that the
+    // import needs no write access to the source.)
     let bytes = std::fs::read(&old).unwrap();
     set_read_only(&old, true);
     let datadir = tmp.0.join("seed");

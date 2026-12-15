@@ -2116,6 +2116,10 @@ pub fn import_chain(
     let _cleanup = Cleanup(vec![source.clone(), building.clone()]);
     std::fs::copy(from, &source)
         .map_err(|e| format!("copying {} to {}: {e}", from.display(), source.display()))?;
+    // The copy keeps the source's permissions; a read-only source would
+    // give a read-only copy, which the store can't open.
+    make_owner_writable(&source)
+        .map_err(|e| format!("making {} writable: {e}", source.display()))?;
     // Both stores are closed when this returns.
     let report = replay(params, from, &source, &building, progress)?;
     // Publish: a hard link never replaces an existing file.
@@ -2129,6 +2133,23 @@ pub fn import_chain(
         let _ = d.sync_all();
     }
     Ok(report)
+}
+
+/// Owner read and write, nothing for anyone else (the copy holds the
+/// chain, not secrets, but there's no reason to share it).
+fn make_owner_writable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut p = std::fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(path, p)
+    }
 }
 
 /// [`import_chain`]'s replay, from the working copy `source` of `from`
