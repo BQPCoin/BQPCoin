@@ -6,13 +6,18 @@
 //! Timing (`#[ignore]`d: it needs a quiet machine and minutes): a
 //! dudect-style test. Two classes of keys, one fixed and one random, are
 //! timed in random interleaving, and Welch's t-statistic compares their
-//! times; |t| above 4.5 is evidence of a leak. A positive control runs the
-//! same harness on the variable-time reference, which must show one. A low
+//! times; |t| above 4.5 is evidence of a leak. Two statistics are
+//! reported: the raw one, over every sample, and one with the slowest 10%
+//! dropped, at a threshold taken from both classes pooled (so a slowdown
+//! confined to one class is still visible). The test asserts on the
+//! cropped one, which interrupts and preemption disturb less, and flags a
+//! large raw |t| for investigation. A positive control runs the same
+//! harness on the variable-time reference, which must show a leak. A low
 //! |t| is evidence, not proof: it says this machine, this build and these
 //! inputs showed no difference.
 //!
 //! ```bash
-//! cargo test --release --test secp256k1_ct -- --ignored --nocapture
+//! cargo test --release --test secp256k1_ct -- --ignored --nocapture --test-threads=1
 //! ```
 
 use bqpcoin::stark::secp256k1::{self, group_order};
@@ -132,26 +137,72 @@ fn exceptional_keys_still_have_public_keys() {
 // Timing
 // ---------------------------------------------------------------------------
 
-/// Welch's t between two samples, after dropping each class's slowest 10%
-/// (interrupts and preemption land there).
-fn welch_t(a: &mut [f64], b: &mut [f64]) -> f64 {
-    let crop = |v: &mut [f64]| -> Vec<f64> {
-        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        v[..v.len() * 9 / 10].to_vec()
-    };
-    let (a, b) = (crop(a), crop(b));
+/// Welch's t between two samples (0 when both have no variance and equal
+/// means).
+fn welch(a: &[f64], b: &[f64]) -> f64 {
     let stats = |v: &[f64]| {
         let m = v.iter().sum::<f64>() / v.len() as f64;
         let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() - 1) as f64;
         (m, var, v.len() as f64)
     };
-    let ((ma, va, na), (mb, vb, nb)) = (stats(&a), stats(&b));
-    (ma - mb) / (va / na + vb / nb).sqrt()
+    let ((ma, va, na), (mb, vb, nb)) = (stats(a), stats(b));
+    let se = (va / na + vb / nb).sqrt();
+    if se == 0.0 { 0.0 } else { (ma - mb) / se }
+}
+
+/// The value below which `keep` of `pooled` falls.
+fn percentile(pooled: &[f64], keep: f64) -> f64 {
+    let mut v = pooled.to_vec();
+    v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    v[((v.len() as f64 * keep) as usize).min(v.len() - 1)]
+}
+
+/// Welch's t, raw and with the slowest 10% dropped at a threshold taken
+/// from both classes pooled.
+struct Stats {
+    raw: f64,
+    cropped: f64,
+}
+
+fn welch_stats(a: &[f64], b: &[f64]) -> Stats {
+    let pooled: Vec<f64> = a.iter().chain(b).copied().collect();
+    let cut = percentile(&pooled, 0.9);
+    let keep = |v: &[f64]| v.iter().copied().filter(|&x| x <= cut).collect::<Vec<_>>();
+    Stats {
+        raw: welch(a, b),
+        cropped: welch(&keep(a), &keep(b)),
+    }
+}
+
+/// The review's example: a slowdown in 10% of one class. Each class's own
+/// slowest 10% would drop exactly the slow samples and hide it (t = 0);
+/// the raw statistic and the pooled threshold both still see it.
+#[test]
+fn a_slowdown_in_one_class_is_not_cropped_away() {
+    let a: Vec<f64> = [99.0; 500].into_iter().chain([101.0; 500]).collect();
+    let b: Vec<f64> = [99.0; 500]
+        .into_iter()
+        .chain([101.0; 400])
+        .chain([201.0; 100])
+        .collect();
+    let per_class = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        v[..v.len() * 9 / 10].to_vec()
+    };
+    assert_eq!(welch(&per_class(&a), &per_class(&b)), 0.0, "the blind spot");
+    let s = welch_stats(&a, &b);
+    assert!((s.raw + 10.41).abs() < 0.01, "raw t = {}", s.raw);
+    assert!(
+        s.cropped != 0.0,
+        "pooled cropping still differs: {}",
+        s.cropped
+    );
 }
 
 /// Time `f` on a fixed key (class 0) and on random keys (class 1),
-/// interleaved at random; Welch's t of the two classes.
-fn dudect(samples: usize, fixed: [u8; 32], f: impl Fn(&[u8; 32])) -> f64 {
+/// interleaved at random: Welch's t of the two classes, raw and cropped.
+fn dudect(samples: usize, fixed: [u8; 32], f: impl Fn(&[u8; 32])) -> Stats {
     let mut rng = StdRng::seed_from_u64(7);
     let (mut a, mut b) = (Vec::new(), Vec::new());
     // Inputs first, so drawing them isn't timed.
@@ -178,7 +229,18 @@ fn dudect(samples: usize, fixed: [u8; 32], f: impl Fn(&[u8; 32])) -> f64 {
         let t = start.elapsed().as_nanos() as f64;
         if *random { b.push(t) } else { a.push(t) }
     }
-    welch_t(&mut a, &mut b)
+    welch_stats(&a, &b)
+}
+
+/// Print both statistics, and flag a large raw one for investigation.
+fn report(name: &str, s: &Stats) {
+    println!("{name}: t = {:.2} (raw {:.2})", s.cropped, s.raw);
+    if s.raw.abs() > 4.5 {
+        println!(
+            "  {name}: raw |t| = {:.2} > 4.5: investigate (outliers, or a slow path in one class)",
+            s.raw.abs()
+        );
+    }
 }
 
 /// A fixed key with few bits set: what makes double-and-add fast.
@@ -195,14 +257,21 @@ fn public_point_shows_no_timing_difference() {
     let t = dudect(100_000, sparse_key(), |k| {
         std::hint::black_box(secp256k1::public_point(k));
     });
-    println!("public_point: t = {t:.2}");
+    report("public_point", &t);
     // Positive control: the same harness sees the variable-time reference.
     let control = dudect(20_000, sparse_key(), |k| {
         std::hint::black_box(secp256k1::public_key_vartime(k));
     });
-    println!("variable-time reference (control): t = {control:.2}");
-    assert!(control.abs() > 4.5, "the harness can't see a known leak");
-    assert!(t.abs() < 4.5, "public_point: |t| = {:.2}", t.abs());
+    report("variable-time reference (control)", &control);
+    assert!(
+        control.cropped.abs() > 4.5,
+        "the harness can't see a known leak"
+    );
+    assert!(
+        t.cropped.abs() < 4.5,
+        "public_point: |t| = {:.2}",
+        t.cropped.abs()
+    );
 }
 
 #[test]
@@ -211,6 +280,10 @@ fn claim_witness_generation_shows_no_timing_difference() {
     let t = dudect(4_000, sparse_key(), |k| {
         std::hint::black_box(bqpcoin::stark::claim::generate_trace(k).unwrap());
     });
-    println!("claim::generate_trace: t = {t:.2}");
-    assert!(t.abs() < 4.5, "generate_trace: |t| = {:.2}", t.abs());
+    report("claim::generate_trace", &t);
+    assert!(
+        t.cropped.abs() < 4.5,
+        "generate_trace: |t| = {:.2}",
+        t.cropped.abs()
+    );
 }

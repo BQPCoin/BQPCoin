@@ -2654,8 +2654,9 @@ adversary.
 evaluations. The pinned PCS therefore requires `2·(queries + 5·points)`
 mask rows: 5 is the extension degree, and the trace is opened at 2 points.
 The mask has as many rows as the trace. A 128-row trace thus allows at
-most **54 queries**. The default's 22 leave room to double them (44), and
-`proven-128` uses 43. A test
+most **54 queries**. `proven-128`, the default since consensus rules v9,
+uses 43, leaving 11 queries of headroom; `conjectured-128-r64` used 22.
+A test
 pins `FriProfile::max_queries` to the PCS itself (54 queries prove, 55 are
 refused), and the prover refuses a profile that doesn't fit. Taller
 circuits get proportionally more room.
@@ -2832,10 +2833,11 @@ refusal. **Before composing with BIP-32,** whose HMAC hashes the 32-byte
 private key, the canonical scalar bytes must be constrained wherever they
 enter the hash.
 
-**Side channels** (PR #42). Everything that touches a private key runs
-on `crypto-bigint`'s constant-time fixed-width integers: the range check
+**Side channels** (PR #42). The secp256k1 witness arithmetic runs on
+`crypto-bigint`'s constant-time fixed-width integers: the range check
 (`scalar`), the public key (`public_point`, `public_key`) and the
-witness behind every claim (`secp256k1::fill`).
+gadget's witness behind every claim (`secp256k1::fill`). What that does
+and doesn't cover is below; the STARK prover around it is not covered.
 * Each row's table point is chosen by a masked scan of all 16
   candidates, never by indexing with a secret window, and all 16 one-hot
   columns are written.
@@ -2859,20 +2861,27 @@ the variable-time reference and `k256` on 200 keys and the edge cases, and
 runs a dudect-style timing test (ignored by default: it needs a quiet
 machine). It times a fixed sparse key against random keys, in random
 order, and compares the two classes with Welch's t (|t| > 4.5 indicates a
-leak). Results on this project's 4-core build container:
+leak). It reports t over every sample (raw) and with the slowest 10%
+dropped at a threshold from both classes pooled (cropped: interrupts and
+preemption land there), asserts on the cropped one and flags a large raw
+one. Cropping each class separately, as a first version did, can hide a
+slowdown confined to one class; a deterministic test pins that case.
+Results on this project's 4-core build container:
 
-| Function | Samples | Welch's t (two runs) |
-|---|---|---|
-| `public_point` | 100,000 (first run 20,000) | 2.84 (−0.44) |
-| `claim::generate_trace` (the whole claim witness) | 4,000 | 0.19 (−1.10) |
-| `public_key_vartime` (positive control: double-and-add) | 20,000 | −654.1 (−513.9) |
-| `public_point` with `invert_vartime` (mutation: a plausible regression) | 100,000 | **−10.05** (−4.01 at 20,000) |
+| Function | Samples | Welch's t, cropped (raw) | Earlier runs (per-class crop) |
+|---|---|---|---|
+| `public_point` | 100,000 | −0.97 (0.08) | 2.84; −0.44 at 20,000 |
+| `claim::generate_trace` (the compressed-key claim's whole witness) | 4,000 | −2.03 (−0.93) | 0.19; −1.10 |
+| `public_key_vartime` (positive control: double-and-add) | 20,000 | −3,851 (−1,898) | −654; −514 |
+| `public_point` with `invert_vartime` (mutation: a plausible regression) | 100,000 | **−68.2 (−15.7)** | −10.05; −4.01 at 20,000 |
 
 The control shows the harness detects a gross leak, and the mutation that
-it detects a subtle one in this code, given enough samples: at 20,000 a
-variable-time inversion stayed under the threshold, so the test uses
-100,000. A low |t| is evidence from one machine, build and input
-distribution, not a proof of constant-time machine code.
+it detects a subtle one in this code. With the earlier per-class crop, a
+variable-time inversion stayed under the threshold at 20,000 samples, so
+the test uses 100,000; the pooled crop now separates it far more clearly.
+Only the control and the mutation exceed 4.5 raw. A low |t| is evidence
+from one machine, build and input distribution, not a proof of
+constant-time machine code.
 
 *Not covered.*
 * **The STARK prover's field arithmetic.** The trace (secret digits
@@ -2884,6 +2893,10 @@ distribution, not a proof of constant-time machine code.
   constant-time. It runs once per key, locally.
 * The test-only `force_doublings` path branches on secret equalities; it
   is never taken when proving.
+* **Timing coverage.** Only `public_point` and the compressed-key claim's
+  witness are timed. The P2SH-P2WPKH and uncompressed-key claims use the
+  same gadget (`secp256k1::fill`) and constant-time encodings, but their
+  own witnesses aren't timed separately.
 
 **The claim** (`src/stark/claim.rs`) proves "I know a private key `k`
 (0 < k < n) such that HASH160 of the compressed encoding of `k·G` is `h`".
@@ -3252,7 +3265,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
 | Difficulty | ASERT (aserti3-2d), 12-hour half-life, anchored at block 1; floor 16 evaluations a block (mainnet and testnet; regtest: 10-block window) | — | — | — | built (consensus rules version 8) |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI, `proven-128`), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.12 MB (compressed-key P2PKH / P2WPKH), ~1.43 MB (P2SH-P2WPKH), ~1.29 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); 128 bits by the proven estimate since v9; constant-time prover |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI, `proven-128`), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.12 MB (compressed-key P2PKH / P2WPKH), ~1.43 MB (P2SH-P2WPKH), ~1.29 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); 128 bits by the proven estimate since v9; fixed-width (constant-time) secp256k1 witness arithmetic, with timing tests |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
@@ -3299,13 +3312,15 @@ path. That is a policy outcome for the snapshot **[decision]**.
    (an inventory, known-answer tests for every primitive, findings, and
    what hasn't been checked): above all HQC-192, not yet shown to match a
    published HQC (§5), and constant-time testing of the KEMs (§5).
-10. **Side-channel hardening of the claim prover** (§6). Largely
-    resolved (PR #42): everything that touches a private key runs on
-    constant-time fixed-width arithmetic, and a dudect-style test finds no
-    timing difference. Open: the STARK prover's own field arithmetic
-    (Plonky3's Goldilocks) has rare value-dependent branches over the
-    trace, and private-key parsing (WIF, hex) in the claim tool is not
-    constant-time.
+10. **Side-channel hardening of the claim prover** (§6). Partly
+    resolved (PR #42): the secp256k1 witness arithmetic (range check,
+    public key, the claim witness) runs on fixed-width constant-time
+    integers, and timing tests of `public_point` and the compressed-key
+    claim's witness find no difference. Open: the STARK prover's own field
+    arithmetic (Plonky3's Goldilocks) has rare value-dependent branches
+    over the trace, private-key parsing (WIF, hex) in the claim tool is not
+    constant-time, and the other two claims' witnesses share the gadget
+    but aren't timed separately.
 11. **Difficulty adjustment when miners leave** (§4, "Launch calibration
     and network growth" and "ASERT"). Resolved in consensus rules version
     8: ASERT with a 12-hour half-life, anchored at block 1, and a floor of

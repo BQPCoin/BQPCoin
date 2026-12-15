@@ -741,7 +741,7 @@ fn every_variant_is_claimed_in_one_block() {
 
 /// Consensus rules v9: claims are proven under `proven-128`, and every such
 /// proof fits the raised limit, while the old 1 MiB limit would refuse all
-/// of them before verification. Proofs under the previous default,
+/// of them before verification. The limit is inclusive. Proofs under the previous default,
 /// `conjectured-128`, are smaller but don't verify: consensus checks
 /// claims under the default profile only, so the profile and the limit had
 /// to change together.
@@ -767,6 +767,21 @@ fn proof_sizes_against_the_consensus_limit() {
             old.check_transaction(honest),
             Err(ChainError::ClaimProofTooLarge)
         );
+        // The limit is inclusive: a proof of exactly the limit is admitted,
+        // one byte over is not.
+        for (limit, expect) in [
+            (len, Ok(1000)),
+            (len - 1, Err(ChainError::ClaimProofTooLarge)),
+        ] {
+            let mut p = params();
+            p.max_claim_proof_bytes = limit;
+            assert_eq!(
+                Chain::new(p).check_transaction(honest),
+                expect,
+                "{:?}: limit {limit}",
+                case.variant
+            );
+        }
 
         let ctx = honest.claim_context(&params().chain_id(), &f.root);
         let ctx = ctx.as_bytes();

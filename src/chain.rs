@@ -348,7 +348,25 @@ impl Chain {
     }
 
     /// Construct a chain on any store. Parameters are validated first.
-    pub fn with_store(params: Params, mut store: Box<dyn Store>) -> Result<Self, OpenError> {
+    pub fn with_store(params: Params, store: Box<dyn Store>) -> Result<Self, OpenError> {
+        Self::with_store_rules(params, store, true)
+    }
+
+    /// Open a chain database written under *other* consensus rules (an
+    /// earlier release's), for reading only: the source of
+    /// [`import_chain`]. Network, genesis and storage format must still
+    /// match. Nothing is validated or written; never submit blocks to it.
+    pub fn open_for_import(params: Params, path: &Path) -> Result<Self, OpenError> {
+        params.validate()?;
+        let store = DiskStore::open(path)?;
+        Self::with_store_rules(params, Box::new(store), false)
+    }
+
+    fn with_store_rules(
+        params: Params,
+        mut store: Box<dyn Store>,
+        check_rules: bool,
+    ) -> Result<Self, OpenError> {
         params.validate()?;
         let chain_id = params.chain_id();
         let snapshot = store.load(&chain_id)?;
@@ -395,18 +413,24 @@ impl Chain {
                 chain.active = snap.active;
                 chain.utxo_count = snap.utxo_count;
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
-                if snap.consensus != chain.params.consensus_digest() {
+                if check_rules && snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
                         "chain database was created under different consensus rules or parameters \
                          (for example before a consensus upgrade): move chain.redb aside and \
-                         resync from peers on the same rules; the wallet, its signing state and \
-                         the node identity are separate files and are kept (docs/OPERATING.md, \
-                         \"Consensus upgrades\")"
+                         resync from peers on the same rules, or, when the new rules still accept \
+                         the old chain, rebuild it from the old file with `bqpcoin import-chain`; \
+                         the wallet, its signing state and the node identity are separate files \
+                         and are kept (docs/OPERATING.md, \"Consensus upgrades\")"
                             .into(),
                     )
                     .into());
                 }
                 chain.check_loaded(&ghash)?;
+            }
+            None if !check_rules => {
+                return Err(
+                    StoreError("no chain to import: the source database is empty".into()).into(),
+                );
             }
             None => {
                 // Network, format and consensus commitment are committed
@@ -2016,6 +2040,85 @@ fn verify_signatures(
         cache.insert(k);
     }
     Ok(())
+}
+
+/// What [`import_chain`] rebuilt, checked equal in source and result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportReport {
+    pub height: u32,
+    pub tip: Hash512,
+    pub utxo_digest: Hash512,
+    pub utxos: usize,
+    /// Claimed snapshot entries and used one-time leaves.
+    pub nullifiers: usize,
+}
+
+/// Rebuild a chain database written under earlier consensus rules into a
+/// fresh one under `params`' rules, for an upgrade whose rules still accept
+/// the old chain (docs/OPERATING.md, "Consensus upgrades").
+///
+/// Every block of the source's active chain is submitted to the new
+/// database in order and fully validated under the current rules: a block
+/// they refuse stops the import with its height and the error, and the
+/// partial result must be discarded. At the end the new tip, height, UTXO
+/// digest and count, and nullifier set must equal the source's. The
+/// source is only read. `to` must not exist. `progress` is called after
+/// each block with (height, source height).
+pub fn import_chain(
+    params: Params,
+    from: &Path,
+    to: &Path,
+    mut progress: impl FnMut(u32, u32),
+) -> Result<ImportReport, String> {
+    if !from.is_file() {
+        return Err(format!("{}: no such database", from.display()));
+    }
+    if to.exists() {
+        return Err(format!(
+            "{} already exists: import into a new path",
+            to.display()
+        ));
+    }
+    let old = Chain::open_for_import(params.clone(), from)
+        .map_err(|e| format!("opening {}: {e}", from.display()))?;
+    let mut new = Chain::open(params, to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+    let top = old.height();
+    for h in 1..=top {
+        let block = old
+            .block_at(h)
+            .ok_or_else(|| format!("the source has no block at height {h}"))?;
+        match new.submit_block(block, None) {
+            Ok(Accepted::NewTip { .. }) => {}
+            Ok(other) => return Err(format!("block {h}: not a new tip ({other:?})")),
+            Err(e) => {
+                return Err(format!(
+                    "block {h} is invalid under the current rules: {e}; discard {}",
+                    to.display()
+                ));
+            }
+        }
+        progress(h, top);
+    }
+    let report = ImportReport {
+        height: new.height(),
+        tip: new.tip(),
+        utxo_digest: new.utxo_digest(),
+        utxos: new.utxo_count(),
+        nullifiers: new.nullifiers.len(),
+    };
+    let source = ImportReport {
+        height: top,
+        tip: old.tip(),
+        utxo_digest: old.utxo_digest(),
+        utxos: old.utxo_count(),
+        nullifiers: old.nullifiers.len(),
+    };
+    if report != source || new.nullifiers != old.nullifiers {
+        return Err(format!(
+            "the rebuilt chain differs from the source: rebuilt {report:?}, source {source:?}"
+        ));
+    }
+    Ok(report)
 }
 
 /// The genesis block. Its single zero-value output pays to an address
