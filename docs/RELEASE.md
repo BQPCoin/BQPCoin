@@ -2,6 +2,9 @@
 
 How a BQPCoin release candidate is cut, built and signed off. Releases are
 for the public testnet only (docs/OPERATING.md); mainnet is not launched.
+Versions 0.x are testnet releases; 1.0.0 and later are mainnet releases,
+which qualification refuses until mainnet's genesis is final
+(docs/MAINNET.md).
 
 ## What CI does
 
@@ -37,6 +40,9 @@ automatically:
   the version;
 * each was built twice and compared, all from the tag's commit and
   version;
+* a mainnet release (version 1.0.0 or later, candidates included) has
+  mainnet's genesis final (`bqpcoin params`; docs/MAINNET.md, "Genesis"):
+  0.x releases are testnet releases and don't need it;
 * CI's jobs `test`, `msrv`, `parallel`, `arm64`, `reproducible` and
   `supply-chain` each ran on the commit and succeeded, and so did every
   other check run except the release job itself (anything unfinished
@@ -92,8 +98,12 @@ the draft:
   (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse
   and are pinned). With none, the release notes must tell operators to pass
   `--seed`.
-* **Scope.** A testnet release: mainnet's genesis target (launch
-  difficulty) is open (ARCHITECTURE §4; §8), and BTC claims stay disabled.
+* **Scope.** A testnet release (0.x): mainnet's parameters are frozen but
+  its genesis time and message are launch-day values (docs/MAINNET.md),
+  and BTC claims stay disabled. A mainnet release (1.0.0 and later) asks
+  for mainnet seeds instead; the launch release (1.0.0 and its
+  candidates) also asks for its publication sign-offs (docs/MAINNET.md,
+  "Launch gates").
 * **Open problems** (ARCHITECTURE §8) reviewed for anything the release
   changes.
 

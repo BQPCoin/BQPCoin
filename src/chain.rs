@@ -52,6 +52,9 @@ pub enum ChainError {
     TimeTooNew,
     BadMerkleRoot,
     BlockTooLarge,
+    /// More signatures than `Params::max_block_signatures` (in a block, or
+    /// in one transaction, which could then never be mined).
+    TooManySignatures,
     NoCoinbase,
     MultipleCoinbase,
     BadCoinbaseHeight,
@@ -1359,6 +1362,12 @@ impl Chain {
         if block.txs[1..].iter().any(|t| t.is_coinbase()) {
             return Err(ChainError::MultipleCoinbase);
         }
+        // The signature budget, counted from the witnesses before any UTXO
+        // is read or signature verified.
+        let signatures: usize = block.txs.iter().map(|t| t.signature_count()).sum();
+        if signatures > self.params.max_block_signatures {
+            return Err(ChainError::TooManySignatures);
+        }
         let mut txids = HashSet::new();
         let mut spends = HashSet::new();
         let mut claims = HashSet::new();
@@ -1731,6 +1740,9 @@ impl Chain {
             return Err(ChainError::MultipleCoinbase);
         }
         check_tx_sanity(tx)?;
+        if tx.signature_count() > self.params.max_block_signatures {
+            return Err(ChainError::TooManySignatures);
+        }
         let mut seen = HashSet::new();
         if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(ChainError::DuplicateInput);
@@ -2210,10 +2222,12 @@ fn replay(
 /// The genesis block. Its single zero-value output pays to an address
 /// that commits to a dated message and has no known public key.
 pub fn genesis_block(params: &Params) -> Block {
-    let msg = b"2025-12-05 If P = BQP, every elliptic curve is already broken. Hashes remain.";
     let out = TxOut {
         value: 0,
-        address: Address(tagged_hash("BQPCOIN/genesis-message", &[msg])),
+        address: Address(tagged_hash(
+            "BQPCOIN/genesis-message",
+            &[params.genesis_message],
+        )),
     };
     let coinbase = Transaction::coinbase(0, vec![out]);
     let merkle_root = merkle_root(&[coinbase.wtxid()]);

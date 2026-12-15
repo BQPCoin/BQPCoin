@@ -28,13 +28,12 @@ Sources:
 * Argon2id (RFC 9106): the reference implementation (P-H-C), its KAT file
   and the hashes its test.c checks.
 * FrodoKEM-976-SHAKE: the FrodoKEM team's KAT (microsoft/PQCrypto-LWEKE).
-* HQC-192: the HQC team's reference KATs (gitlab.com/pqc-hqc/hqc), v5.0.0
-  and v5.1.0, and the KAT the hqc-kem crate ships (read from the local cargo
-  registry: its upstream commit isn't public).
+
+HQC-192 was here until the transport dropped it (docs/MAINNET.md): the
+crate matched no published HQC KAT (docs/REVIEW.md §3.1).
 """
 
 import argparse
-import glob
 import hashlib
 import json
 import os
@@ -46,11 +45,8 @@ ACVP = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
 WYCHEPROOF = "c0cfeee0654850a5f407628a00381e6e685227cd"
 ARGON2 = "f57e61e19229e23c4445b85494dbf7c07de721cb"
 FRODO = "c7554115289771c547010c7b27e54b0fd4d6575d"
-HQC_V500 = "f46e54222ffb76706678a9ec8a43cd2188a12ab1"
-HQC_V510 = "06567ccbad10580d78dd7863b15d23f41076d57f"
 
 GH = "https://raw.githubusercontent.com"
-GL_HQC = "https://gitlab.com/pqc-hqc/hqc/-/raw"
 
 # key: (URL at a pinned commit, SHA-256 of the file, license key)
 SOURCES = {
@@ -70,16 +66,7 @@ SOURCES = {
                     "ec518844e823fb6a1bd38f79f2b5d1bbddf23f490c0a343c450aa8e3f5af5988", "argon2"),
     "frodo": (f"{GH}/microsoft/PQCrypto-LWEKE/{FRODO}/FrodoKEM/KAT/PQCkemKAT_31296_shake.rsp",
               "e29858b32dbd88f926e2a45d3d464812642e1df7cd45fcf9c3db4b4c683f45f0", "frodo"),
-    "hqc_v500": (f"{GL_HQC}/{HQC_V500}/kats/ref/hqc-3/PQCkemKAT_4602.rsp",
-                 "ba3f3d1e70fe73c666bede150ca7dbd0f332fc02959fe5178f8de8141b712b14", "hqc_v500"),
-    "hqc_v510": (f"{GL_HQC}/{HQC_V510}/kats/ref/hqc-3/PQCkemKAT_32.rsp",
-                 "7dcb2b670d1e108c0d7dc0c88b466c63c121de5ac4f96fd2e868c7040065a4ff", "hqc_v510"),
 }
-
-# The crate's own KAT, read from the local cargo registry (its upstream
-# commit isn't public): package path, SHA-256, license key.
-HQC_CRATE_KAT = ("hqc-kem-0.1.0-rc.0", "kat/hqc-3.rsp",
-                 "edbb4725ddc4e882fea460c9d04ca6499266be3d6cacd2909c05c744fc45901b", "hqc_crate")
 
 # Each source's license, as its repository states it at the pinned commit.
 # "file" is copied into tests/data/kat/licenses/ ("section" copies only that
@@ -101,16 +88,6 @@ LICENSES = {
               "url": f"{GH}/microsoft/PQCrypto-LWEKE/{FRODO}/LICENSE",
               "sha256": "27ebda9d51f0a56b7e281ccd8230a27236dcb51c05f64b07869ecf6e965d68b0",
               "file": "PQCrypto-LWEKE-MIT.txt"},
-    "hqc_v500": {"name": "Public domain",
-                 "url": f"{GL_HQC}/{HQC_V500}/LICENSE",
-                 "sha256": "b13ac4224f66fac9f0bd9f1bbee6e102c1d28e86d3ba27ac2e5c5de7036658e0",
-                 "file": "hqc-v5.0.0.txt"},
-    "hqc_v510": {"name": "Public domain",
-                 "url": f"{GL_HQC}/{HQC_V510}/LICENSE",
-                 "sha256": "b13ac4224f66fac9f0bd9f1bbee6e102c1d28e86d3ba27ac2e5c5de7036658e0",
-                 "file": "hqc-v5.1.0.txt"},
-    "hqc_crate": {"name": "MIT OR Apache-2.0 (the package's Cargo.toml; it ships no license text)",
-                  "url": None, "sha256": None, "file": None},
 }
 
 # The SLH-DSA parameter sets BQPCoin uses.
@@ -153,20 +130,6 @@ def fetch(key, cache, opener=download):
     url, want, lic = SOURCES[key]
     data = fetch_pinned(url, want, cache, opener)
     return data, {"url": url, "sha256": want, "license": LICENSES[lic]["name"]}
-
-
-def local_crate_file():
-    crate, rel, want, lic = HQC_CRATE_KAT
-    cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
-    paths = sorted(glob.glob(os.path.join(cargo_home, "registry", "src", "*", crate, rel)))
-    if not paths:
-        raise SourceError(f"{crate} isn't in the cargo registry: run `cargo fetch --locked` first")
-    with open(paths[-1], "rb") as f:
-        data = f.read()
-    got = hashlib.sha256(data).hexdigest()
-    if got != want:
-        raise SourceError(f"{paths[-1]} has SHA-256 {got}, the pin says {want}")
-    return data, {"file": f"{crate}/{rel} (crates.io package)", "sha256": want, "license": LICENSES[lic]["name"]}
 
 
 def digest(hexstr):
@@ -309,9 +272,6 @@ FIXTURES = {
     "chacha20_poly1305.json": ["chacha"],
     "argon2id.json": ["argon2_kat", "argon2_test"],
     "frodokem976shake.json": ["frodo"],
-    "hqc192_v5.0.0.json": ["hqc_v500"],
-    "hqc192_v5.1.0.json": ["hqc_v510"],
-    "hqc192_crate.json": ["hqc_crate"],
 }
 
 
@@ -347,12 +307,8 @@ def manifest(out):
     rows = []
     for fixture, keys in FIXTURES.items():
         for key in keys:
-            if key == "hqc_crate":
-                crate, rel, sha, lic = HQC_CRATE_KAT
-                where = f"`{crate}/{rel}` (crates.io package)"
-            else:
-                url, sha, lic = SOURCES[key]
-                where = url
+            url, sha, lic = SOURCES[key]
+            where = url
             l = LICENSES[lic]
             copy = f"`licenses/{l['file']}`" if l["file"] else "—"
             rows.append(f"| `{fixture}` | {where} | `{sha}` | {l['name']} | {copy} |")
@@ -437,8 +393,8 @@ def selftest():
         SOURCES.update(saved)
     # Every source and fixture is accounted for.
     named = {k for keys in FIXTURES.values() for k in keys}
-    assert named == set(SOURCES) | {"hqc_crate"}, named
-    assert {lic for _, _, lic in SOURCES.values()} | {HQC_CRATE_KAT[3]} == set(LICENSES)
+    assert named == set(SOURCES), named
+    assert {lic for _, _, lic in SOURCES.values()} == set(LICENSES)
     assert markdown_section("# T\n## A\nx\n## License\nterms\nmore\n## Next\ny\n", "## License") == "## License\nterms\nmore\n"
     print("extract_kats selftest: OK")
 
@@ -460,9 +416,6 @@ def main():
         chacha(a.cache, a.out)
         argon2(a.cache, a.out)
         kem("frodokem976shake.json", *fetch("frodo", a.cache), a.out)
-        kem("hqc192_v5.0.0.json", *fetch("hqc_v500", a.cache), a.out)
-        kem("hqc192_v5.1.0.json", *fetch("hqc_v510", a.cache), a.out)
-        kem("hqc192_crate.json", *local_crate_file(), a.out)
         licenses(a.cache, a.out)
         manifest(a.out)
     except SourceError as e:

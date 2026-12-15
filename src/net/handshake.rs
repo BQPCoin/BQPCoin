@@ -1,15 +1,15 @@
 //! Mutually authenticated, forward-secret handshake.
 //!
-//! Confidentiality rests on a hybrid FrodoKEM-976 ⊕ HQC-192 ephemeral KEM
+//! Confidentiality rests on a FrodoKEM-976-SHAKE ephemeral KEM
 //! ([`super::kem`]). Authentication uses SLH-DSA node identities, so it
 //! rests on SHAKE256 alone: the same assumption as consensus.
 //!
 //! ```text
 //! R → I  M0: challenge = H(responder secret, time bucket)       (stateless)
-//! I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid KEM public key,
+//! I → R  M1: magic, version, chain_id, nonce_i, ephemeral KEM public key,
 //!            challenge, puzzle nonce                          (I: solves puzzle)
-//! R → I  M2: nonce_r, hybrid ciphertext                       (R: encapsulate, ~ms)
-//!            K = hybrid shared secret; handshake keys = XOF(K, H(M1‖M2))
+//! R → I  M2: nonce_r, KEM ciphertext                          (R: encapsulate, ~ms)
+//!            K = KEM shared secret; handshake keys = XOF(K, H(M1‖M2))
 //! I → R  M3: AEAD{ id_I, SLH-DSA_I(H(M1‖M2)) }               (I: signs first)
 //! R → I  M4: AEAD{ id_R, SLH-DSA_R(H(M1‖M2‖M3)) }            (R: verifies, then signs)
 //!            traffic keys = XOF(K, H(M1‖M2‖M3‖M4))
@@ -25,15 +25,15 @@
 //! * **Identity hiding from passive observers:** identities and signatures
 //!   travel encrypted under handshake keys.
 //! * **DoS ordering:** the responder's only work before the initiator has
-//!   paid for an SLH-DSA signature is one hybrid encapsulation (milliseconds).
+//!   paid for an SLH-DSA signature is one KEM encapsulation (milliseconds).
 //! * **Network separation:** the chain ID is in M1 and in every signature.
-//! * **Admission control:** before the ~8 ms encapsulation, the responder
+//! * **Admission control:** before the encapsulation (a few ms), the responder
 //!   requires M1 to echo one of *its own* current challenges and to solve a
 //!   work puzzle over M1, and it never accepts the same M1 twice. The
 //!   puzzle's work is therefore spent per responder: a solved M1 is useless
 //!   at any other node, and at this node after one use.
 
-use super::kem::{self, EphemeralKeyPair, HybridCiphertext, HybridPublicKey, KemError};
+use super::kem::{self, EphemeralKeyPair, KemCiphertext, KemError, KemPublicKey};
 use super::transport::{CipherState, TransportError};
 use crate::crypto::{
     Address, KeyPair, P2P_AUTH_CONTEXT, PublicKey, SigScheme, decode_pubkey, encode_pubkey,
@@ -50,7 +50,9 @@ use std::io::{self, Read, Write};
 /// and carries a work puzzle.
 /// v4: `Version` carries a block-relay-only flag.
 /// v5: `GetPool` added.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// v6: the handshake KEM is FrodoKEM-976-SHAKE alone (HQC-192 dropped):
+/// one public key and one ciphertext, and a new key-derivation tag.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Responder challenges rotate this often. The current and the previous
 /// one are accepted, so a challenge stays valid for 60–120 s.
 pub const CHALLENGE_SECS: u64 = 60;
@@ -267,7 +269,7 @@ fn solve_puzzle(prefix: &Hash512, bits: u32) -> u64 {
 /// challenge, and a nonce solving the work puzzle over all of it.
 fn build_m1(
     cfg: &HandshakeConfig,
-    epk: &HybridPublicKey,
+    epk: &KemPublicKey,
     version: u32,
     challenge: &Hash512,
 ) -> Vec<u8> {
@@ -276,8 +278,7 @@ fn build_m1(
         .u32(version)
         .raw(cfg.chain_id.as_bytes())
         .raw(&random32())
-        .bytes(&epk.frodo)
-        .bytes(&epk.hqc)
+        .bytes(&epk.0)
         .raw(challenge.as_bytes());
     let mut m1 = w.finish();
     let nonce = solve_puzzle(&puzzle_prefix(&m1), cfg.puzzle_bits);
@@ -407,10 +408,7 @@ pub fn initiate_with_version<S: Read + Write>(
     t.add(&m2);
     let mut r = Reader::new(&m2);
     let _nonce_r: [u8; 32] = r.array()?;
-    let ct = HybridCiphertext {
-        frodo: r.bytes()?,
-        hqc: r.bytes()?,
-    };
+    let ct = KemCiphertext(r.bytes()?);
     r.finish()?;
     let k = eph.decapsulate(&ct)?;
     drop(eph);
@@ -480,16 +478,13 @@ pub fn respond<S: Read + Write>(
         return Err(HandshakeError::WrongNetwork);
     }
     let _nonce_i: [u8; 32] = r.array()?;
-    let epk = HybridPublicKey {
-        frodo: r.bytes()?,
-        hqc: r.bytes()?,
-    };
+    let epk = KemPublicKey(r.bytes()?);
     let challenge = Hash512(r.array()?);
     let nonce = r.u64()?;
     r.finish()?;
 
-    // Admission, before any expensive work (the hybrid encapsulation below
-    // costs ~8 ms): our own current challenge, a solved puzzle over the
+    // Admission, before any expensive work (the encapsulation below
+    // costs a few ms): our own current challenge, a solved puzzle over the
     // whole message, and a message never admitted before.
     let now = unix_now();
     if !guard.challenge_valid(&challenge, now) {
@@ -503,7 +498,7 @@ pub fn respond<S: Read + Write>(
 
     let (ct, k) = kem::encapsulate(&epk)?;
     let mut w = Writer::new();
-    w.raw(&random32()).bytes(&ct.frodo).bytes(&ct.hqc);
+    w.raw(&random32()).bytes(&ct.0);
     let m2 = w.finish();
     write_frame(stream, &m2)?;
     t.add(&m2);

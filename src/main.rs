@@ -1110,8 +1110,9 @@ fn params() {
                 .collect::<Vec<_>>()
         );
         println!(
-            "  max block size:    {} MiB",
-            p.max_block_bytes / (1024 * 1024)
+            "  max block size:    {} MiB, at most {} signatures",
+            p.max_block_bytes / (1024 * 1024),
+            p.max_block_signatures
         );
         println!(
             "  block spacing:     {} s, {}",
@@ -1148,6 +1149,14 @@ fn params() {
             p.default_port + 1
         );
         println!("  default seeds:     {}", p.default_seeds.len());
+        let genesis = if p.network != Params::mainnet().network {
+            "fixed".to_string()
+        } else if bqpcoin::params::MAINNET_GENESIS_FINAL {
+            format!("final (time {})", p.genesis_time)
+        } else {
+            "provisional (launch-day value not set; docs/MAINNET.md)".to_string()
+        };
+        println!("  genesis:           {genesis}");
     }
     println!("\nsignature schemes:");
     for s in SigScheme::ALL {
@@ -1643,6 +1652,12 @@ fn run_node(args: &[String]) {
         (true, true) => format!("{} default", chosen.len()),
         (true, false) => "none (--no-default-seeds)".to_string(),
     };
+    if cfg.params.network == Params::mainnet().network && !bqpcoin::params::MAINNET_GENESIS_FINAL {
+        eprintln!(
+            "warning: mainnet's genesis time and message are provisional (not yet launched; \
+             docs/MAINNET.md): this node's chain is not the launched mainnet"
+        );
+    }
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
     install_stop_signals();
     let mut rpc = datadir.as_ref().map(|d| {

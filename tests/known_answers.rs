@@ -9,8 +9,7 @@
 //! | SHAKE256 (FIPS 202) | every consensus hash, PoW, key derivation | NIST ACVP SHAKE-256 |
 //! | ChaCha20-Poly1305 (RFC 8439) | P2P transport records | Wycheproof |
 //! | Argon2id (RFC 9106) | the wallet file's passphrase key | the reference implementation's KATs |
-//! | FrodoKEM-976-SHAKE | P2P key exchange (with HQC) | the FrodoKEM team's KAT |
-//! | HQC-192 | P2P key exchange (with FrodoKEM) | the HQC team's KATs, and the crate's |
+//! | FrodoKEM-976-SHAKE | P2P key exchange | the FrodoKEM team's KAT |
 //!
 //! LMS (SP 800-208) has its own: `tests/lms.rs` (RFC 8554 and NIST ACVP).
 //!
@@ -390,103 +389,5 @@ fn frodokem_976_shake() {
         assert_eq!(ss.value(), &hex(&t["ss"])[..], "count {c}");
         let (back, _) = dk.decapsulate(&ct).unwrap();
         assert_eq!(back.value(), ss.value(), "count {c}");
-    }
-}
-
-/// The KAT randomness this harness uses: SHAKE256 of the case's seed and a
-/// 0x00 domain byte, read as one stream for key generation and then
-/// encapsulation. It reproduces the KAT the crate ships; whether it is how
-/// the v5.0.0 and v5.1.0 reference KAT generators expand their seeds hasn't
-/// been established (see the test below).
-struct HqcKatRng(shake::Shake256Reader);
-
-impl HqcKatRng {
-    fn new(seed: &[u8]) -> Self {
-        use shake::{ExtendableOutput, Update};
-        let mut h = shake::Shake256::default();
-        h.update(seed);
-        h.update(&[0x00]);
-        HqcKatRng(h.finalize_xof())
-    }
-}
-
-impl rand::TryRng for HqcKatRng {
-    type Error = core::convert::Infallible;
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut b = [0u8; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut b = [0u8; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        use shake::XofReader;
-        self.0.read(dest);
-        Ok(())
-    }
-}
-
-impl rand::TryCryptoRng for HqcKatRng {}
-
-/// One HQC-192 KAT case run through the crate: digests of its key pair and
-/// ciphertext, and its shared secret.
-fn hqc_case(seed: &[u8]) -> (String, String, String, Vec<u8>) {
-    let mut rng = HqcKatRng::new(seed);
-    let (ek, dk) = hqc_kem::hqc192::generate_key(&mut rng);
-    let (ct, ss) = ek.encapsulate(&mut rng);
-    assert_eq!(dk.decapsulate(&ct).as_ref(), ss.as_ref());
-    (
-        sha256_hex(ek.as_ref()),
-        sha256_hex(dk.as_ref()),
-        sha256_hex(ct.as_ref()),
-        ss.as_ref().to_vec(),
-    )
-}
-
-/// HQC-192, the transport's code-based KEM. What this establishes:
-///
-/// * the crate reproduces, in every output of all 100 cases, the KAT it
-///   ships (which it attributes to reference commit 161cd4f, 2026-02-10,
-///   not in the published repository);
-/// * run through this harness from the same seeds, its outputs differ from
-///   the HQC team's v5.0.0 and v5.1.0 KATs in every output of every case.
-///
-/// What it doesn't establish: that the crate's algorithm differs from those
-/// releases (a KAT generator that expands or consumes its seed differently
-/// would change every output too), or anything about interoperability, which
-/// would need keys and ciphertexts exchanged with a reference
-/// implementation. docs/REVIEW.md §3.1 records this as open. The test pins
-/// the observed state, so a crate update that changes it is noticed.
-#[test]
-fn hqc_192_against_the_reference_kats() {
-    let v500 = load("hqc192_v5.0.0.json");
-    let v510 = load("hqc192_v5.1.0.json");
-    let krate = load("hqc192_crate.json");
-    let (a, b, k) = (
-        v500["tests"].as_array().unwrap(),
-        v510["tests"].as_array().unwrap(),
-        krate["tests"].as_array().unwrap(),
-    );
-    assert_eq!((a.len(), b.len(), k.len()), (100, 100, 100));
-    let field = |v: &Value, f: &str| v[f].as_str().unwrap().to_string();
-    for i in 0..100 {
-        // The crate's own KAT: v5.0.0's seeds, every output matching.
-        assert_eq!(k[i]["seed"], a[i]["seed"]);
-        let (pk, sk, ct, ss) = hqc_case(&hex(&k[i]["seed"]));
-        assert_eq!(pk, field(&k[i], "pkSha256"), "crate count {i}: pk");
-        assert_eq!(sk, field(&k[i], "skSha256"), "crate count {i}: sk");
-        assert_eq!(ct, field(&k[i], "ctSha256"), "crate count {i}: ct");
-        assert_eq!(ss, hex(&k[i]["ss"]), "crate count {i}: ss");
-        // The published releases, under this harness: nothing matches.
-        for (name, r) in [("v5.0.0", &a[i]), ("v5.1.0", &b[i])] {
-            let (pk, sk, ct, ss) = hqc_case(&hex(&r["seed"]));
-            assert_ne!(pk, field(r, "pkSha256"), "{name} count {i}: pk now matches");
-            assert_ne!(sk, field(r, "skSha256"), "{name} count {i}: sk now matches");
-            assert_ne!(ct, field(r, "ctSha256"), "{name} count {i}: ct now matches");
-            assert_ne!(ss, hex(&r["ss"]), "{name} count {i}: ss now matches");
-        }
     }
 }

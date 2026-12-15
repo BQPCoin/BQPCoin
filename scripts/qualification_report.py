@@ -197,6 +197,7 @@ def collect(dist, names=None):
             "sha256": actual,
             "glibc": info.get("glibc") or None,
             "rustc": info.get("rustc release") or None,
+            "source_date_epoch": int(info["source_date_epoch"]) if info.get("source_date_epoch", "").isdigit() else None,
             "files_ok": files_ok,
             "reproduced": reproduced,
             "problems": problems,
@@ -327,6 +328,35 @@ def seeds_by_network(params_text):
     return seeds
 
 
+def mainnet_genesis(params_text):
+    """Mainnet's genesis from `bqpcoin params`: (status, time), status
+    "final" or "provisional" (time only when final), or (None, None) if it
+    isn't stated."""
+    network = None
+    for line in (params_text or "").splitlines():
+        if line and not line.startswith(" "):
+            network = line.strip()
+        m = re.match(r"\s+genesis:\s+(\w+)(?: \(time (\d+)\))?", line)
+        if m and network == "bqpcoin-main":
+            return m.group(1), int(m.group(2)) if m.group(2) else None
+    return None, None
+
+
+def is_mainnet_release(version):
+    """Versions 1.0.0 and later (candidates included) are mainnet releases;
+    0.x releases are for the testnet (docs/RELEASE.md)."""
+    m = re.match(r"(\d+)\.", (version or "").partition("+")[0])
+    return bool(m) and int(m.group(1)) >= 1
+
+
+def is_launch_release(version):
+    """The mainnet launch release itself: 1.0.0 and its candidates. Later
+    mainnet releases (1.0.1, 1.1.0, 2.0.0) keep the launched genesis."""
+    # Build metadata (`+…`) doesn't change which release it is; only the
+    # classification ignores it (tag and artifact names stay exact).
+    return bool(re.fullmatch(r"1\.0\.0(-[0-9A-Za-z.-]+)?", (version or "").partition("+")[0]))
+
+
 def build_report(
     dist,
     checks=None,
@@ -371,6 +401,25 @@ def build_report(
         one = False
     ci_ok, ci_lines, ci_problems = check_ci(checks, commit, required, ignore) if commit else (False, [], ["no single commit to check CI for"])
     failures += ci_problems
+    genesis, genesis_time = mainnet_genesis(params_text)
+    mainnet = is_mainnet_release(version)
+    launch = is_launch_release(version)
+    # The release's own commit time (every binary records it): a launch
+    # whose genesis isn't after it is stale, whenever this report runs.
+    epochs = {b.get("source_date_epoch") for b in bins.values()}
+    commit_time = next(iter(epochs)) if len(epochs) == 1 else None
+    genesis_ok = not mainnet or genesis == "final"
+    if not genesis_ok:
+        failures.append(
+            f"version {version} is a mainnet release (1.0.0 or later), but mainnet's genesis is "
+            f"{genesis or 'not stated (params not read)'}: set its launch-day values first (docs/MAINNET.md)"
+        )
+    elif launch and (genesis_time is None or commit_time is None or genesis_time <= commit_time):
+        genesis_ok = False
+        failures.append(
+            f"mainnet's final genesis time ({genesis_time}) must be after the release commit's time "
+            f"({commit_time}): a stale launch (docs/MAINNET.md, \"Genesis\")"
+        )
 
     files_ok = bool(bins) and not missing and all(b["files_ok"] for b in bins.values())
     reproduced = bool(bins) and all(b["reproduced"] for b in bins.values())
@@ -423,22 +472,49 @@ def build_report(
            if expect_version else ""),
     )
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
+    item(
+        genesis_ok,
+        f"Mainnet genesis: {genesis or 'not stated'}"
+        + (f" (time {genesis_time})" if genesis_time else "")
+        + ("; the launch release needs it final and after its commit's time" if launch
+           else "; a mainnet release needs it final (the launched genesis)" if mainnet
+           else "; this is a testnet release (0.x), which doesn't need it"),
+    )
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
-    test_seeds = seeds_by_network(params_text).get("bqpcoin-testnet-1")
+    seeds = seeds_by_network(params_text)
+    test_seeds = seeds.get("bqpcoin-testnet-1")
+    main_seeds = seeds.get("bqpcoin-main")
+
+    def seed_line(label, n):
+        return (
+            f"- [ ] **{label} seeds**: {n if n is not None else 'unknown (params not read)'} default seed(s) in this build"
+            + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if n == 0 else ".")
+        )
+
     lines.append(
         "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c): five independently hosted nodes on this build; "
         "`scripts/evidence.py report` passes on the collected evidence. Link the report here."
     )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
-    lines.append(
-        f"- [ ] **Testnet seeds**: {test_seeds if test_seeds is not None else 'unknown (params not read)'} default seed(s) in this build"
-        + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if test_seeds == 0 else ".")
-    )
-    lines.append(
-        "- [ ] **Scope**: a testnet release. Mainnet is not launched (its genesis target, the launch difficulty, is open, "
-        "ARCHITECTURE §4 and §8), and BTC claims stay disabled."
-    )
+    if launch:
+        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(
+            "- [ ] **Scope**: the mainnet launch release. Its publication sign-offs (docs/MAINNET.md, \"Launch "
+            "gates\") are done, the public disclosure interval is announced, and BTC claims stay disabled."
+        )
+    elif mainnet:
+        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(
+            "- [ ] **Scope**: a mainnet release after launch. The launched genesis is unchanged "
+            "(`LAUNCHED_GENESIS` in tests/mainnet.rs), and any consensus change is a documented upgrade."
+        )
+    else:
+        lines.append(seed_line("Testnet", test_seeds))
+        lines.append(
+            "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
+            "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
+        )
     lines.append("- [ ] **Open problems** (ARCHITECTURE §8) reviewed for anything this release changes.")
     if failures:
         lines += ["", "## Automatic checks that failed", ""] + [f"- {f}" for f in failures]
@@ -448,7 +524,7 @@ def build_report(
 def selftest():
     commit = "c" * 40
 
-    def make(dist, arches=ARCHES, reproduced=True, commit=commit, version="0.1.0"):
+    def make(dist, arches=ARCHES, reproduced=True, commit=commit, version="0.1.0", epoch=1_765_000_000):
         os.makedirs(dist, exist_ok=True)
         for arch in arches:
             name = f"bqpcoin-{version}-{arch}-linux"
@@ -459,7 +535,7 @@ def selftest():
             open(os.path.join(dist, name + ".buildinfo"), "w").write(
                 f"name:              {name}\nsha256:            {digest}\ncommit:            {commit}\n"
                 f"version:           {version}\nreproduced:        {'yes (two builds)' if reproduced else 'not checked'}\n"
-                f"glibc:             2.34\nrustc release: 1.97.0\n"
+                f"glibc:             2.34\nrustc release: 1.97.0\nsource_date_epoch: {epoch}\n"
             )
         return dist
 
@@ -475,13 +551,65 @@ def selftest():
         }
 
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
-    params = "bqpcoin-main\n  default seeds:     0\nbqpcoin-testnet-1\n  default seeds:     2\n"
+    params = (
+        "bqpcoin-main\n  default seeds:     0\n  genesis:           provisional (launch-day value not set)\n"
+        "bqpcoin-testnet-1\n  default seeds:     2\n  genesis:           fixed\n"
+    )
     arm = "bqpcoin-0.1.0-aarch64-linux"
     with tempfile.TemporaryDirectory() as t:
         good = make(os.path.join(t, "good"))
         md, fails = build_report(good, green, params)
         assert fails == [], fails
-        assert md.count("- [x]") == 4 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert md.count("- [x]") == 5 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert "Mainnet genesis: provisional; this is a testnet release" in md, md
+        # A mainnet release (1.0.0 or later, candidates too) needs a final
+        # mainnet genesis.
+        assert mainnet_genesis(params) == ("provisional", None) and mainnet_genesis("") == (None, None)
+        assert [is_mainnet_release(v) for v in ("0.9.9", "1.0.0", "1.0.0-rc.1", "2.3.0", None)] == [False, True, True, True, False]
+        assert [is_launch_release(v) for v in ("1.0.0", "1.0.0-rc.2", "1.0.1", "1.1.0-rc.1", "10.0.0", None)] == [
+            True, True, False, False, False, False]
+        assert [is_launch_release(v) for v in ("1.0.0+build.1", "1.0.0-rc.1+build.1", "1.0.1+build.1")] == [True, True, False]
+        assert is_mainnet_release("1.0.1+build.1") and not is_mainnet_release("0.9.0+build.1")
+        # The release commit's time is 1,800,000,000; a final genesis must
+        # come after it, whenever the report runs.
+        final = lambda t: params.replace("provisional (launch-day value not set)", f"final (time {t})").replace(
+            "default seeds:     0", "default seeds:     3")
+        for version, stated, ok in (
+            ("1.0.0", params, False),
+            ("1.0.0-rc.1", params, False),
+            ("1.0.0", final(1_800_000_100), True),
+            ("1.0.0", final(1_800_000_000), False),  # not after the commit
+            ("1.0.0", final(1_700_000_000), False),  # a stale launch
+            ("1.0.0", "", False),
+            # After launch: committed after the genesis, same identity.
+            ("1.0.1", final(1_800_000_100), True),
+            ("1.1.0-rc.1", final(1_800_000_100), True),
+            ("2.0.0", final(1_800_000_100), True),
+            ("1.0.1", params, False),  # still needs a final genesis
+            # Build metadata doesn't change the kind of release.
+            ("1.0.0+build.1", final(1_800_000_000), False),
+            ("1.0.0-rc.1+build.1", final(1_700_000_000), False),
+            ("1.0.0+build.1", final(1_800_000_100), True),
+            ("1.0.1+build.1", final(1_800_000_100), True),
+        ):
+            launch_release = is_launch_release(version)
+            epoch = 1_800_000_000 if launch_release else 1_800_000_200
+            d = make(os.path.join(t, f"main-{version}-{ok}-{len(stated)}-{stated[-40:].count('1')}"), version=version, epoch=epoch)
+            md_m, fails_m = build_report(d, green, stated)
+            genesis_fail = [f for f in fails_m if "mainnet release" in f or "genesis time" in f]
+            assert bool(genesis_fail) != ok, (version, stated, fails_m)
+            assert ("- [x] Mainnet genesis: final" in md_m) == ok, md_m
+            if ok:
+                # A mainnet release asks for mainnet's seeds and still the
+                # hosted rehearsal, never the testnet's sign-off; only the
+                # launch release asks for the launch scope.
+                assert "**Mainnet seeds**: 3 default seed(s)" in md_m, md_m
+                assert "a testnet release" not in md_m, md_m
+                assert "**Testnet seeds**" not in md_m and "Hosted testnet rehearsal" in md_m, md_m
+                assert ("the mainnet launch release" in md_m) == launch_release, md_m
+                assert ("a mainnet release after launch" in md_m) == (not launch_release), md_m
+        # A testnet release keeps the testnet sign-off.
+        assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
         assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 

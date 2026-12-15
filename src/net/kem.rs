@@ -1,35 +1,34 @@
-//! Hybrid key encapsulation for the P2P transport:
-//! FrodoKEM-976-SHAKE (plain LWE) combined with HQC-192 (quasi-cyclic codes).
+//! Key encapsulation for the P2P transport: FrodoKEM-976-SHAKE (plain,
+//! unstructured LWE).
 //!
-//! The session secret stays secure as long as **either** KEM holds. The
-//! two rest on unrelated problems: unstructured LWE, and syndrome decoding
-//! of quasi-cyclic codes. Only the transport uses these KEMs; consensus
-//! never depends on them.
+//! Until P2P protocol 6 this was a hybrid with HQC-192, secure while either
+//! KEM held. PR #41 found that the HQC implementation (`hqc-kem`
+//! 0.1.0-rc.0) can't be shown to match any published HQC, while FrodoKEM
+//! matches all 100 cases of its team's KAT; mainnet's decision record
+//! (docs/MAINNET.md) dropped HQC. FrodoKEM is the conservative choice of
+//! the two: no ring or module structure for an attack to use. Only the
+//! transport uses it; consensus never depends on it, and a failure costs
+//! privacy, never funds.
 //!
-//! Combiner:
+//! The session secret:
 //!
 //! ```text
-//! K = SHAKE256("BQPCOIN/p2p-kem/v1", ss_frodo ‖ ss_hqc ‖ ct_frodo ‖ ct_hqc ‖ pk_frodo ‖ pk_hqc)
+//! K = SHAKE256("BQPCOIN/p2p-kem/v2", lengths ‖ ss ‖ ct ‖ pk)
 //! ```
 //!
-//! Binding both ciphertexts and both public keys makes the combined KEM
-//! IND-CCA secure whenever one component is: an attacker who breaks one
-//! KEM still can't maul its ciphertext without changing `K`.
+//! FrodoKEM is already IND-CCA (Fujisaki–Okamoto, implicit rejection);
+//! hashing the ciphertext and public key into `K` as well binds the secret
+//! to this exchange, as the hybrid's combiner did.
 
 use crate::hash::{Hash512, tagged_hash};
 use frodo_kem_rs::Algorithm;
-use hqc_kem::{Hqc192, Hqc192Params, HqcParams};
 
 const FRODO: Algorithm = Algorithm::FrodoKem976Shake;
-type HqcEk = hqc_kem::EncapsulationKey<Hqc192Params>;
-type HqcDk = hqc_kem::DecapsulationKey<Hqc192Params>;
-type HqcCt = hqc_kem::Ciphertext<Hqc192Params>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KemError {
     BadLength,
     Frodo,
-    Hqc,
 }
 
 impl std::fmt::Display for KemError {
@@ -40,25 +39,13 @@ impl std::fmt::Display for KemError {
 
 impl std::error::Error for KemError {}
 
-/// Serialized hybrid public key.
+/// A serialized FrodoKEM-976-SHAKE public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HybridPublicKey {
-    pub frodo: Vec<u8>,
-    pub hqc: Vec<u8>,
-}
+pub struct KemPublicKey(pub Vec<u8>);
 
-/// Serialized hybrid ciphertext.
+/// A serialized FrodoKEM-976-SHAKE ciphertext (salted variant).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HybridCiphertext {
-    pub frodo: Vec<u8>,
-    pub hqc: Vec<u8>,
-}
-
-fn random<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    getrandom::fill(&mut b).expect("OS randomness unavailable");
-    b
-}
+pub struct KemCiphertext(pub Vec<u8>);
 
 fn random_vec(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
@@ -66,94 +53,62 @@ fn random_vec(n: usize) -> Vec<u8> {
     b
 }
 
-/// An ephemeral hybrid key pair, used for exactly one handshake. The
-/// secret halves are zeroised on drop by the underlying crates.
+/// An ephemeral key pair, used for exactly one handshake. The secret key is
+/// zeroised on drop by the underlying crate.
 pub struct EphemeralKeyPair {
-    frodo_dk: frodo_kem_rs::DecryptionKey,
-    hqc_dk: HqcDk,
-    public: HybridPublicKey,
+    dk: frodo_kem_rs::DecryptionKey,
+    public: KemPublicKey,
 }
 
 impl EphemeralKeyPair {
     pub fn generate() -> Self {
         let seed = random_vec(FRODO.params().key_seed_length);
-        let (frodo_ek, frodo_dk) = FRODO
+        let (ek, dk) = FRODO
             .generate_keypair_from_seed(&seed)
             .expect("seed length from params");
-        let (hqc_ek, hqc_dk) = Hqc192::generate_key_deterministic(&random::<32>());
         EphemeralKeyPair {
-            frodo_dk,
-            hqc_dk,
-            public: HybridPublicKey {
-                frodo: frodo_ek.as_ref().to_vec(),
-                hqc: hqc_ek.as_ref().to_vec(),
-            },
+            dk,
+            public: KemPublicKey(ek.as_ref().to_vec()),
         }
     }
 
-    pub fn public(&self) -> &HybridPublicKey {
+    pub fn public(&self) -> &KemPublicKey {
         &self.public
     }
 
-    /// Recover the combined secret. Both component KEMs use implicit
-    /// rejection, so a malformed-but-well-sized ciphertext yields an
-    /// unrelated secret rather than an error. The mismatch then surfaces
-    /// as an AEAD failure, with no decryption-failure oracle.
-    pub fn decapsulate(&self, ct: &HybridCiphertext) -> Result<Hash512, KemError> {
+    /// Recover the session secret. FrodoKEM uses implicit rejection, so a
+    /// malformed-but-well-sized ciphertext yields an unrelated secret
+    /// rather than an error; the mismatch then surfaces as an AEAD failure,
+    /// with no decryption-failure oracle.
+    pub fn decapsulate(&self, ct: &KemCiphertext) -> Result<Hash512, KemError> {
         let fct = FRODO
-            .ciphertext_from_bytes(&ct.frodo)
+            .ciphertext_from_bytes(&ct.0)
             .map_err(|_| KemError::BadLength)?;
-        let hct = HqcCt::try_from(&ct.hqc[..]).map_err(|_| KemError::BadLength)?;
-        let (fss, _msg) = self
-            .frodo_dk
-            .decapsulate(&fct)
-            .map_err(|_| KemError::Frodo)?;
-        let hss = self.hqc_dk.decapsulate(&hct);
-        Ok(combine(fss.as_ref(), hss.as_ref(), ct, &self.public))
+        let (ss, _msg) = self.dk.decapsulate(&fct).map_err(|_| KemError::Frodo)?;
+        Ok(derive(ss.as_ref(), ct, &self.public))
     }
 }
 
-/// Encapsulate to a peer's ephemeral hybrid public key.
-pub fn encapsulate(pk: &HybridPublicKey) -> Result<(HybridCiphertext, Hash512), KemError> {
-    let fek = FRODO
-        .encryption_key_from_bytes(&pk.frodo)
+/// Encapsulate to a peer's ephemeral public key.
+pub fn encapsulate(pk: &KemPublicKey) -> Result<(KemCiphertext, Hash512), KemError> {
+    let ek = FRODO
+        .encryption_key_from_bytes(&pk.0)
         .map_err(|_| KemError::BadLength)?;
-    let hek = HqcEk::try_from(&pk.hqc[..]).map_err(|_| KemError::BadLength)?;
     let p = FRODO.params();
-    let (fct, fss) = FRODO
-        .encapsulate(
-            &fek,
-            random_vec(p.message_length),
-            random_vec(p.salt_length),
-        )
+    let (fct, ss) = FRODO
+        .encapsulate(&ek, random_vec(p.message_length), random_vec(p.salt_length))
         .map_err(|_| KemError::Frodo)?;
-    let (hct, hss) = hek
-        .encapsulate_deterministic(&random_vec(Hqc192Params::params().k), &random::<16>())
-        .map_err(|_| KemError::Hqc)?;
-    let ct = HybridCiphertext {
-        frodo: fct.as_ref().to_vec(),
-        hqc: hct.as_ref().to_vec(),
-    };
-    let k = combine(fss.as_ref(), hss.as_ref(), &ct, pk);
+    let ct = KemCiphertext(fct.as_ref().to_vec());
+    let k = derive(ss.as_ref(), &ct, pk);
     Ok((ct, k))
 }
 
-fn combine(fss: &[u8], hss: &[u8], ct: &HybridCiphertext, pk: &HybridPublicKey) -> Hash512 {
-    let lens: Vec<u8> = [
-        fss.len(),
-        hss.len(),
-        ct.frodo.len(),
-        ct.hqc.len(),
-        pk.frodo.len(),
-        pk.hqc.len(),
-    ]
-    .iter()
-    .flat_map(|l| (*l as u32).to_le_bytes())
-    .collect();
-    tagged_hash(
-        "BQPCOIN/p2p-kem/v1",
-        &[&lens, fss, hss, &ct.frodo, &ct.hqc, &pk.frodo, &pk.hqc],
-    )
+fn derive(ss: &[u8], ct: &KemCiphertext, pk: &KemPublicKey) -> Hash512 {
+    let lens: Vec<u8> = [ss.len(), ct.0.len(), pk.0.len()]
+        .iter()
+        .flat_map(|l| (*l as u32).to_le_bytes())
+        .collect();
+    tagged_hash("BQPCOIN/p2p-kem/v2", &[&lens, ss, &ct.0, &pk.0])
 }
 
 #[cfg(test)]
@@ -165,26 +120,21 @@ mod tests {
         let kp = EphemeralKeyPair::generate();
         let (ct, k1) = encapsulate(kp.public()).unwrap();
         assert_eq!(kp.decapsulate(&ct).unwrap(), k1);
-        assert_eq!(kp.public().frodo.len(), 15_632);
+        assert_eq!(kp.public().0.len(), 15_632);
         // FrodoKEM-976 (salted variant): 15,744 B + 48 B salt.
-        assert_eq!(ct.frodo.len(), 15_792);
-        assert_eq!(kp.public().hqc.len(), 4_514);
-        assert_eq!(ct.hqc.len(), 8_978);
+        assert_eq!(ct.0.len(), 15_792);
     }
 
     #[test]
-    fn tampering_either_component_changes_the_secret() {
+    fn tampering_changes_the_secret_and_a_bad_length_is_refused() {
         let kp = EphemeralKeyPair::generate();
         let (ct, k) = encapsulate(kp.public()).unwrap();
         let mut a = ct.clone();
-        a.frodo[100] ^= 1;
+        a.0[100] ^= 1;
         assert_ne!(kp.decapsulate(&a).unwrap(), k);
-        let mut b = ct.clone();
-        b.hqc[100] ^= 1;
-        assert_ne!(kp.decapsulate(&b).unwrap(), k);
-        let mut c = ct;
-        c.hqc.pop();
-        assert_eq!(kp.decapsulate(&c), Err(KemError::BadLength));
+        let mut b = ct;
+        b.0.pop();
+        assert_eq!(kp.decapsulate(&b), Err(KemError::BadLength));
     }
 
     #[test]

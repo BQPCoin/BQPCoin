@@ -22,7 +22,18 @@ use crate::tx::{Amount, COIN};
 /// v9: claim proofs under the `proven-128` FRI profile (128 bits by the
 ///     proven estimate), with [`DEFAULT_MAX_CLAIM_PROOF_BYTES`] raised for
 ///     their size in the same change.
-pub const CONSENSUS_RULES_VERSION: u32 = 9;
+/// v10: at most [`MAX_BLOCK_SIGNATURES`] signatures a block
+///     ([`Params::max_block_signatures`]).
+pub const CONSENSUS_RULES_VERSION: u32 = 10;
+
+/// The most signatures a block may carry (consensus rules v10). One-time
+/// (LMS) signatures are ~1 KB but verify about as slowly as SLH-DSA ones
+/// (~2.9 ms), so a 16 MiB block of them held ~15,700 and took ~46 s to
+/// verify on one core. 2,048 is above what SLH-DSA spends can reach (at
+/// most 1,026 192s inputs fit a block) and caps the projected worst case
+/// (signature checks, any mix of spends) near 4–6.4 s on one core
+/// (`tests/block_capacity.rs`, docs/MAINNET.md).
+pub const MAX_BLOCK_SIGNATURES: usize = 2048;
 
 /// How each block's target is set. Committed in
 /// [`Params::consensus_digest`].
@@ -50,6 +61,24 @@ pub const MAINNET_ASERT_HALF_LIFE_SECS: u64 = 12 * 3600;
 /// holds about 11 of the largest. It was 1 MiB under `conjectured-128`
 /// (0.66-0.85 MB proofs); the profile and the limit changed together.
 pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 3 * 512 * 1024;
+
+/// The genesis message of the testnet and regtest, and mainnet's until its
+/// launch-day value is set.
+pub const ORIGINAL_GENESIS_MESSAGE: &[u8] =
+    b"2025-12-05 If P = BQP, every elliptic curve is already broken. Hashes remain.";
+
+/// **Launch-day value.** Mainnet's genesis time: a placeholder (in the past)
+/// until launch, when it is set together with [`MAINNET_GENESIS_MESSAGE`]
+/// and [`MAINNET_GENESIS_FINAL`] (docs/MAINNET.md, "Genesis"). Every other
+/// mainnet parameter is frozen (`tests/mainnet.rs`).
+pub const MAINNET_GENESIS_TIME: u64 = 1_764_892_800; // 2025-12-05T00:00:00Z
+/// **Launch-day value.** Mainnet's genesis message (see
+/// [`MAINNET_GENESIS_TIME`]).
+pub const MAINNET_GENESIS_MESSAGE: &[u8] = ORIGINAL_GENESIS_MESSAGE;
+/// Whether mainnet's genesis time and message are final. While `false`, a
+/// mainnet node warns at start, `bqpcoin params` says so, and release
+/// qualification refuses a mainnet release (version 1.0.0 or later).
+pub const MAINNET_GENESIS_FINAL: bool = false;
 
 /// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.
 /// Saturates at `u128::MAX`. Panics if `c == 0`.
@@ -129,6 +158,9 @@ pub struct Params {
     pub pow_limit: Target,
     pub genesis_target: Target,
     pub genesis_time: u64,
+    /// The message the genesis block's only output commits to; with
+    /// `genesis_time`, part of the genesis block, so of the chain ID.
+    pub genesis_message: &'static [u8],
     /// Serialized size limit. Hash-based signatures are large (16–30 KB),
     /// so blocks are larger than Bitcoin's to keep a comparable tx count.
     pub max_block_bytes: usize,
@@ -149,6 +181,9 @@ pub struct Params {
     pub snapshot_root: Option<Hash512>,
     /// Largest accepted claim proof, in bytes.
     pub max_claim_proof_bytes: usize,
+    /// The most signatures (key spends, and each signature of a policy
+    /// spend) a block may carry. Consensus.
+    pub max_block_signatures: usize,
     /// Default bootstrap peers, each `NODEID@HOST:PORT` (identity-pinned;
     /// see [`crate::net::seeds`]). Used only when the operator gives no
     /// `--seed` and not `--no-default-seeds`. P2P-only, so not part of the
@@ -181,7 +216,8 @@ impl Params {
             pow_limit: u128::MAX
                 >> (MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2 - MAINNET_POW_LIMIT_HEADROOM_LOG2),
             genesis_target: u128::MAX >> MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2,
-            genesis_time: 1_764_892_800, // 2025-12-05T00:00:00Z
+            genesis_time: MAINNET_GENESIS_TIME,
+            genesis_message: MAINNET_GENESIS_MESSAGE,
             max_block_bytes: 16 * 1024 * 1024,
             median_time_span: 11,
             // 8 MiB scratchpad, 2^18 + 2 chained SHAKE256 calls per
@@ -199,6 +235,7 @@ impl Params {
             // No snapshot is fixed for mainnet yet.
             snapshot_root: None,
             max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
+            max_block_signatures: MAX_BLOCK_SIGNATURES,
             // Empty until launch nodes exist. Each entry will be a launch
             // node's identity (its `node id` line), `@`, and a stable DNS
             // name or IP with the port, e.g.
@@ -227,6 +264,8 @@ impl Params {
             network: "bqpcoin-testnet-1",
             genesis_target: u128::MAX >> MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2,
             genesis_time: 1_796_083_200, // 2026-12-01T00:00:00Z
+            // Its own, so mainnet's launch-day message never moves it.
+            genesis_message: ORIGINAL_GENESIS_MESSAGE,
             default_port: 19333,
             // No snapshot: BTC claims stay disabled.
             snapshot_root: None,
@@ -276,6 +315,7 @@ impl Params {
             pow_limit: u128::MAX >> 1,
             genesis_target: u128::MAX >> 4,
             genesis_time: 1_764_892_800,
+            genesis_message: ORIGINAL_GENESIS_MESSAGE,
             max_block_bytes: 16 * 1024 * 1024,
             median_time_span: 11,
             pow: PowParams {
@@ -289,6 +329,7 @@ impl Params {
             // Tests that exercise claims set their own snapshot.
             snapshot_root: None,
             max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
+            max_block_signatures: MAX_BLOCK_SIGNATURES,
             // Never dial out on its own: test networks are local.
             default_seeds: &[],
         }
@@ -369,6 +410,7 @@ impl Params {
             None => w.u8(0),
         };
         w.u64(self.max_claim_proof_bytes as u64);
+        w.u64(self.max_block_signatures as u64);
         w.u32(CONSENSUS_RULES_VERSION);
         tagged_hash("BQPCOIN/consensus-params/v2", &[&w.buf])
     }
@@ -436,6 +478,9 @@ impl Params {
         }
         if self.max_claim_proof_bytes == 0 || self.max_claim_proof_bytes >= self.max_block_bytes {
             return fail("max_claim_proof_bytes must be positive and below max_block_bytes");
+        }
+        if self.max_block_signatures == 0 {
+            return fail("max_block_signatures must be positive");
         }
         Ok(())
     }

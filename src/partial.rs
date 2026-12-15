@@ -258,6 +258,21 @@ impl PartialTx {
             .count()
     }
 
+    /// How many signatures the finalized transaction will carry: each input's
+    /// key conditions' thresholds `k`, summed (signatures already present
+    /// count too, since every one ends up in the transaction). What the
+    /// block signature budget counts, known before anyone signs.
+    pub fn final_signature_count(&self) -> usize {
+        self.inputs
+            .iter()
+            .flat_map(|p| p.clause.0.iter())
+            .map(|cond| match cond {
+                Condition::Keys { k, .. } => *k as usize,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// An upper bound on the finalized transaction's size, whatever paths
     /// its remaining signers take: each key condition counts the `k` longest
     /// of its signatures, those already present at their length and the

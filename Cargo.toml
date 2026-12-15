@@ -23,7 +23,6 @@ getrandom = "0.3"
 redb = "5"
 # P2P transport only (never consensus). See docs/ARCHITECTURE.md §5.
 frodo-kem-rs = { version = "0.10", default-features = false, features = ["frodo976shake"] }
-hqc-kem = "=0.1.0-rc.0"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 # Claim proofs (zero-knowledge STARKs). Plonky3 is pinned exactly: it is a
 # release candidate, and the proof format must not change underneath us.

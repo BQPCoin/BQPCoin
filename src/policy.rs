@@ -303,6 +303,18 @@ pub struct PolicyWitness {
 }
 
 impl PolicyWitness {
+    /// The signatures this witness presents, valid or not (what a block's
+    /// signature budget counts).
+    pub fn signature_count(&self) -> usize {
+        self.satisfactions
+            .iter()
+            .map(|s| match s {
+                Satisfaction::Signatures(sigs) => sigs.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub fn encode(&self, w: &mut Writer) {
         self.clause.encode(w);
         w.u8(self.path.len() as u8);

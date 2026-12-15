@@ -21,8 +21,8 @@ nothing but SHAKE256:
 | Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
 | Ledger | UTXO, segregated witnesses, non-malleable txids |
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
-| Consensus | Most-cumulative-work fork choice, ASERT difficulty (12-hour half-life; regtest: a window), undo-based reorgs |
-| P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
+| Consensus | Most-cumulative-work fork choice, ASERT difficulty (12-hour half-life; regtest: a window), undo-based reorgs, at most 2,048 signatures a block; mainnet's parameters frozen (docs/MAINNET.md) |
+| P2P transport | FrodoKEM-976 ephemeral KEM (P2P protocol 6; HQC-192 dropped), SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
 | Claim proofs | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's proven estimate (the `proven-128` profile, consensus rules v9; the previous `conjectured-128` profile had 128 bits only by the conjectured estimate). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks); enforced by consensus as claim transactions against a snapshot root |
@@ -61,8 +61,8 @@ an output can never be reinterpreted under a different parameter set.
   category 5: 512-bit SHAKE256 digests and SLH-DSA-256s by default (192s,
   category 3, also accepted).
 * **P2P transport** protects ephemeral session privacy, and a break costs
-  privacy, never coins. It uses category-3 KEMs (FrodoKEM-976 ⊕ HQC-192)
-  and ChaCha20-Poly1305, whose 256-bit keys leave 128-bit security against
+  privacy, never coins. It uses a category-3 KEM (FrodoKEM-976, plain
+  LWE) and ChaCha20-Poly1305, whose 256-bit keys leave 128-bit security against
   Grover. Category-5 KEMs would add ~25 KB to every handshake for a
   property consensus doesn't depend on.
 
@@ -80,6 +80,10 @@ an output can never be reinterpreted under a different parameter set.
 * **[docs/REVIEW.md](docs/REVIEW.md)**: the package for an independent
   review of the cryptography: every primitive and its implementation, what
   each is checked against, findings, and what hasn't been checked.
+* **[docs/MAINNET.md](docs/MAINNET.md)**: mainnet's decision record. Every
+  consensus parameter, frozen, with its reason, plus the signature
+  schemes, block capacity, BTC claims (disabled at launch), the transport,
+  and the genesis values left for launch day.
 
 ## Quick start
 
@@ -254,7 +258,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/partial.rs` | Partially signed policy spends: carry what co-signers need, check every signature and preimage on the way in, finalize at the threshold |
 | `src/policy.rs` | Spending policies: a SHAKE256 MAST of flat clauses (k-of-n keys, height/time/relative timelocks, hashlocks), witnesses and their checks |
 | `src/signing_state.rs` | One-time leaf reservations (NIST SP 800-208 §9.1): durable, locked, checksummed, bound to one wallet and to its live copy, so a restored backup or another wallet's state is refused |
-| `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
+| `src/net/kem.rs` | FrodoKEM-976-SHAKE KEM (the session secret bound to the ciphertext and public key) |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
 | `src/net/message.rs` | Wire protocol |
@@ -272,7 +276,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/policy.rs` | Policies: tree paths, malformed policies, encodings, multisig, clause-bound signatures, clauses outside the tree, height/time/relative timelocks, HTLCs, LMS keys in policies, schemes, reorg eviction, keys sharing a signing key, path depth at validation and decoding, relative locks inside a block |
-| `tests/known_answers.rs` | Every primitive against published vectors (`tests/data/kat/`, extracted from upstream files pinned by commit and SHA-256 by `scripts/extract_kats.py`, with their licenses and a manifest, `SOURCES.md`): SLH-DSA (NIST ACVP keyGen, sigGen, sigVer, through BQPCoin's key types), SHAKE256 (NIST ACVP), ChaCha20-Poly1305 (Wycheproof), Argon2id (RFC 9106 and the reference KATs, plus the wallet's own derivation at its default parameters against the reference C implementation), FrodoKEM-976-SHAKE (the FrodoKEM team's KAT), and HQC-192 against the crate's own KAT, with the HQC team's v5.0.0 and v5.1.0 KATs pinned as differing under the test's harness (docs/REVIEW.md §3.1) |
+| `tests/known_answers.rs` | Every primitive against published vectors (`tests/data/kat/`, extracted from upstream files pinned by commit and SHA-256 by `scripts/extract_kats.py`, with their licenses and a manifest, `SOURCES.md`): SLH-DSA (NIST ACVP keyGen, sigGen, sigVer, through BQPCoin's key types), SHAKE256 (NIST ACVP), ChaCha20-Poly1305 (Wycheproof), Argon2id (RFC 9106 and the reference KATs, plus the wallet's own derivation at its default parameters against the reference C implementation), FrodoKEM-976-SHAKE (the FrodoKEM team's KAT) |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
 | `tests/wallet_index.rs` | The chain's wallet index and the store's address index against a pass over the set, an address built to share another's fingerprint told apart, through payments, an output spent in its own block, a reorg and a restart; discovery deciding each gap against one view of a changing chain, never issuing a funded key it already derived, and asking about each key once on a still chain |
 | `tests/wallet_policy.rs` | Wallet policies: descriptor round trips and malformed descriptors, restoring keys from origins, per-clause status through timelocks, preimages and maturity, 2-of-3 co-signing serially and in parallel, partial-transaction checks (repeated inputs and checked amounts among them), preimages released only explicitly and backed up separately, one-time leaves in policies (and an abandoned partial's) |
@@ -288,6 +292,9 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |
 | `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands, secrets on standard input, resuming a claim batch, a second node restoring the wallet |
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
+| `tests/mainnet.rs` | Mainnet's parameters, frozen: every value as a literal, the exact issuance (20,999,949.9769 BQP), and the genesis as the only launch-day value |
+| `tests/signature_budget.rs` | The block signature budget: counted from witnesses, refused in blocks before inputs are read and in loose transactions, kept by the template and by the wallet before signing |
+| `tests/block_capacity.rs` | Full mainnet blocks by spend path: bytes and inputs per block, verification time on one core and all cores, relay and storage; the launch gate (ignored by default) |
 | `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
 | `tests/signing_lock.rs` | Signing without the chain lock: `send`, `partialsign` and `sweeppolicy` paused at their first signature while the lock is free, a block is mined and `getblockcount` answers; a payment whose input is spent meanwhile refused on submission, and a hybrid one keeping its reserved leaf consumed; a busy signing state never holding up the chain; a measurement of lock waits (ignored) |
 | `tests/asert.rs` | ASERT arithmetic: all 14,000 rows of Bitcoin Cash's aserti3-2d test vectors (`tests/data/aserti3-2d`), and 70 128-bit vectors from an independent Python implementation (`scripts/asert_reference.py`, which CI also runs against the Bitcoin Cash vectors and with `--check`) |
