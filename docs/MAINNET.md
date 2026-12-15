@@ -78,12 +78,19 @@ mempool and relay policy, and wallet defaults (new wallets use 256s).
 ## Block capacity
 
 `tests/block_capacity.rs` (run on the hardware being qualified, in release
-mode, with `--ignored --nocapture --test-threads=1`) measures each way to
-spend: its exact bytes per input in a two-output payment, how many inputs a
-block holds, and the median time to verify one signature. It projects
-full-block verification on one core and on all cores, since a block's
-signatures are verified in parallel chunks, one per core. Each figure
-includes the block's PoW check (~176 ms).
+mode, with `--ignored --nocapture --test-threads=1`) is a **signature-cost
+projection**.
+* **What it measures.** For each way to spend: its exact bytes per input
+  in a two-output payment, how many inputs a block holds, and the median
+  time to verify one signature.
+* **What it projects.** Full-block verification on one core and on all
+  cores (a block's signatures are verified in parallel chunks, one per
+  core). It also searches every mix of two spend paths for the worst block
+  that fits both limits. Each figure includes the block's PoW check
+  (~176 ms, an estimate).
+* **What it leaves out.** It times one signature repeatedly; transaction
+  hashing, UTXO work and a cold signature cache aren't in it. The launch
+  gate below is an end-to-end run.
 
 Results on this project's 4-core build container (two runs; the machine is
 shared, so times vary by about 1.7×):
@@ -94,6 +101,7 @@ shared, so times vary by about 1.7×):
 | SLH-DSA-192s | 16,345 | 1,026 | 1.3–2.3 ms | 1.5–2.5 s | 0.5–0.8 s |
 | Hybrid, fallback | 16,394 | 1,023 | 1.3–2.3 ms | 1.5–2.5 s | 0.5–0.8 s |
 | Hybrid, one-time | 1,070 | **2,048** (15,675 without the budget) | 1.9–2.9 ms | **4.0–6.1 s** (29.5–46 s without) | 1.1–1.7 s |
+| Worst mix: 505 × 256s + 1,543 × one-time | — | 2,048 | — | **4.1–6.4 s** | 1.1–1.8 s |
 
 **The signature budget.** Without it, a block filled with one-time spends
 held 15,675 signatures: 30–46 s to verify on one core, 7–12 s on four, paid
@@ -106,10 +114,14 @@ by every node before it relays the block. Rules version 10 caps a block at
 * SLH-DSA spends never reach 2,048 (at most 1,026 fit a block), so the
   budget only binds on blocks dense in one-time spends. Mixed blocks still
   fit more payments than SLH-DSA alone.
-* The mempool refuses a transaction over the budget, the miner fills
-  templates within both bytes and signatures, and the wallet refuses a
-  payment with more inputs than the budget before signing anything
-  (`tests/signature_budget.rs`).
+* The mempool refuses a transaction over the budget, and the miner fills
+  templates within both bytes and signatures.
+* The wallet refuses, before signing anything or reserving a one-time
+  leaf:
+  * a payment with more inputs than the budget;
+  * a policy spend whose key conditions' thresholds add up to more,
+    whether it starts the spend or receives a partial already signed by
+    others (`tests/signature_budget.rs`, `tests/wallet_policy.rs`).
 
 **Relay and storage of full blocks**, whatever fills them:
 * 16 MiB a block, 144 a day: 2.25 GiB a day, about 821 GiB a year at
@@ -119,10 +131,14 @@ by every node before it relays the block. Rules version 10 caps a block at
 * Measured growth under realistic mixed loads is in ARCHITECTURE §5a
   ("A mixed history", `tests/scale_mixed.rs`): about 13 GiB a year.
 
-**Launch gate.** On the reference hardware for launch nodes, the benchmark
-must show full-block verification of the slowest spend path within a
-tenth of the block interval (60 s) on one core; the benchmark asserts it.
-The figures above are about a tenth of that.
+**Launch gate (outstanding, roadmap PR #44).** On the reference hardware
+for launch nodes, an end-to-end run must show that validating a full block
+takes at most a tenth of the block interval (60 s) on one core. The run
+uses real, distinct, valid inputs, a cold signature cache, real PoW
+verification, and mixed spends including the worst mix above.
+* The projection asserts the same bound for signature checks alone, and
+  its figures are about a tenth of it.
+* The projection doesn't qualify launch hardware by itself.
 
 ## BTC claims: disabled at launch
 
@@ -158,14 +174,17 @@ Mainnet's genesis time (`MAINNET_GENESIS_TIME`) and message
 * a mainnet node warns at start that its chain isn't the launched mainnet;
 * release qualification refuses a release of version 1.0.0 or later.
 
-At launch, in one change:
-1. Set `MAINNET_GENESIS_TIME` to the launch time, in the future of the
-   release (the test refuses a final genesis in the past: blocks could be
-   mined for the time between).
+At launch, in one change (the *launch commit*):
+1. Set `MAINNET_GENESIS_TIME` to the announced start. Release
+   qualification refuses a final genesis time that isn't after the release
+   commit's own time (`source_date_epoch`, recorded in every binary's
+   `.buildinfo`): a deterministic check, whenever the report runs.
 2. Set `MAINNET_GENESIS_MESSAGE` to a new dated message, unpredictable
-   before that date (a headline of the day, say), so no one could have
-   mined ahead.
-3. Set `MAINNET_GENESIS_FINAL` to `true`.
+   before its date (a headline of the day, say).
+3. Set `MAINNET_GENESIS_FINAL` to `true`, and pin the same time and
+   message in `LAUNCHED_GENESIS` in `tests/mainnet.rs`. That test compares
+   them with no clock, so the frozen values keep passing every test run
+   after launch.
 4. Update mainnet's genesis inputs in `scripts/reference_vectors.py` and
    the four mainnet values in `tests/vectors.rs` it computes. The genesis
    hash, chain ID, consensus digest and network ID all change, and so does
@@ -173,15 +192,56 @@ At launch, in one change:
 5. Add the launch nodes to `default_seeds`.
 6. Tag 1.0.0 once the launch gates below are signed off.
 
+### What the launch does and doesn't guarantee
+
+* **When the genesis becomes knowable.** As soon as the launch commit is
+  public: before the release is built, qualified and tagged, since the
+  release workflow runs from it. From then on anyone can compute the
+  genesis hash and mine on it.
+* **What the dated message guarantees.** Only an earliest time: no work
+  on this genesis can predate the message's date.
+* **What the genesis time doesn't guarantee.** An equal start.
+  * Nodes refuse a header more than 2 hours ahead of their clock
+    (`MAX_FUTURE_BLOCK_TIME`), so blocks timestamped far ahead can't be
+    published early.
+  * But a miner can mine a private chain during the disclosure window,
+    with timestamps from the genesis time on, and publish it at the start.
+    Each block's timestamp only has to exceed the median of the last
+    eleven, and templates use `max(now, next allowed time)`.
+  * ASERT, anchored at block 1, makes blocks that get ahead of the
+    schedule harder (the target halves for every 12 hours ahead). That
+    raises the cost of a long private chain but doesn't prevent a head
+    start.
+* **The guarantee, then.** A head start bounded by the disclosure window:
+  the time from the launch commit's publication to the announced start,
+  and whatever work the miners present had during it.
+  * The release pipeline sets the window's floor: CI, the reproducible
+    builds and qualification take about 1–2 hours, plus the people
+    signing off.
+  * Keep it as short as the gates allow, state its length in the launch
+    announcement, and publish the release at the announced start.
+* **Not built: an equal start at one instant.** That would need a genesis
+  input that is unknowable until the start and that every node obtains
+  independently. Two possible sources:
+  * a public randomness beacon value for an announced round;
+  * a Bitcoin block hash at an announced height.
+
+  Either would be supplied at startup and checked, rather than compiled
+  into the release. That is a code change with its own review, not part of
+  this freeze.
+
 The testnet and regtest keep their own genesis (`ORIGINAL_GENESIS_MESSAGE`),
 whatever mainnet's becomes.
 
 ## Launch gates (roadmap PR #44)
 
-* The capacity benchmark on the launch reference hardware, within its gate.
+* The end-to-end full-block validation run on the launch reference
+  hardware, within its gate (see "Block capacity"); the signature-cost
+  projection alone doesn't qualify it.
 * The hosted testnet rehearsal (ARCHITECTURE §5c) on the release
   candidate, with `scripts/evidence.py report` passing.
 * Independent review of the cryptography (docs/REVIEW.md), including
   constant-time testing of the KEM, and of consensus.
 * An independent rebuild of the release binaries.
-* The genesis values set as above, and the release qualified as 1.0.0.
+* The genesis values set as above, the disclosure window stated in the
+  launch announcement, and the release qualified as 1.0.0.

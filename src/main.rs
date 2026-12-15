@@ -1150,11 +1150,11 @@ fn params() {
         );
         println!("  default seeds:     {}", p.default_seeds.len());
         let genesis = if p.network != Params::mainnet().network {
-            "fixed"
+            "fixed".to_string()
         } else if bqpcoin::params::MAINNET_GENESIS_FINAL {
-            "final"
+            format!("final (time {})", p.genesis_time)
         } else {
-            "provisional (launch-day value not set; docs/MAINNET.md)"
+            "provisional (launch-day value not set; docs/MAINNET.md)".to_string()
         };
         println!("  genesis:           {genesis}");
     }

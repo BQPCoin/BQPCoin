@@ -79,28 +79,41 @@ fn every_mainnet_consensus_parameter_is_frozen() {
     assert_ne!(other.consensus_digest(), p.consensus_digest());
 }
 
-/// The launch-day values: placeholders until `MAINNET_GENESIS_FINAL`, and
-/// then in the future of the build (a genesis in the past would let anyone
-/// premine the time since then).
+/// Mainnet's genesis as launched: `None` until launch, when the launch
+/// commit writes the final time and message here, beside the constants
+/// (docs/MAINNET.md, "Genesis"). Pinned, not compared with a clock, so the
+/// same frozen values pass every test run after launch too. Whether the
+/// time was in the future when the release was cut is release
+/// qualification's check, against the release commit's own time.
+const LAUNCHED_GENESIS: Option<(u64, &[u8])> = None;
+
+/// The launch-day values: placeholders until `MAINNET_GENESIS_FINAL`, then
+/// exactly the launched ones.
 #[test]
 fn mainnet_genesis_is_the_only_launch_day_value() {
     let p = Params::mainnet();
     assert_eq!(p.genesis_time, MAINNET_GENESIS_TIME);
     assert_eq!(p.genesis_message, MAINNET_GENESIS_MESSAGE);
-    if MAINNET_GENESIS_FINAL {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(
-            MAINNET_GENESIS_TIME > now,
-            "a final genesis time must not be in the past"
-        );
-        assert_ne!(MAINNET_GENESIS_MESSAGE, ORIGINAL_GENESIS_MESSAGE);
-    } else {
-        // Placeholders, exactly as before the freeze.
-        assert_eq!(MAINNET_GENESIS_TIME, 1_764_892_800);
-        assert_eq!(MAINNET_GENESIS_MESSAGE, ORIGINAL_GENESIS_MESSAGE);
+    // Final exactly when the launched values are pinned here.
+    assert_eq!(
+        MAINNET_GENESIS_FINAL,
+        LAUNCHED_GENESIS.is_some(),
+        "final values must be pinned in LAUNCHED_GENESIS, and only final ones"
+    );
+    match LAUNCHED_GENESIS {
+        Some((time, message)) => {
+            assert_eq!(
+                (MAINNET_GENESIS_TIME, MAINNET_GENESIS_MESSAGE),
+                (time, message)
+            );
+            assert_ne!(MAINNET_GENESIS_MESSAGE, ORIGINAL_GENESIS_MESSAGE);
+            assert!(time > 1_764_892_800, "after the placeholder");
+        }
+        None => {
+            // Placeholders, exactly as before the freeze.
+            assert_eq!(MAINNET_GENESIS_TIME, 1_764_892_800);
+            assert_eq!(MAINNET_GENESIS_MESSAGE, ORIGINAL_GENESIS_MESSAGE);
+        }
     }
     // The testnet and regtest keep their genesis whatever mainnet's is.
     assert_eq!(Params::testnet().genesis_message, ORIGINAL_GENESIS_MESSAGE);

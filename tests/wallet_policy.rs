@@ -987,3 +987,257 @@ fn an_oversized_policy_spend_is_refused_before_signing() {
     ));
     assert_eq!(received.signatures_missing(0), 2, "nothing signed");
 }
+
+// ---------------------------------------------------------------------------
+// The block signature budget and policy spends
+// ---------------------------------------------------------------------------
+
+/// Two chains with the same blocks: one under regtest's budget of 2,048
+/// signatures, one under a budget of 3. A hybrid wallet `a` (with signing
+/// state, so it signs with one-time leaves) and a wallet `b` share two
+/// 2-of-2 policy outputs; `a` alone has a 1-of-1 output; and the funder has
+/// a mature coinbase left for key payments.
+struct Budget {
+    big: Chain,
+    small: Chain,
+    a: Wallet,
+    b: Wallet,
+    funder: Wallet,
+    two: [OutPoint; 2],
+    one: OutPoint,
+    state: std::path::PathBuf,
+}
+
+fn budget_setup() -> Budget {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-wbudget-{}", u64::from_le_bytes(rnd)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state");
+    let mut a = Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &state).unwrap();
+    let mut b = wallet(32);
+    let (pka, oa) = a.new_policy_key().unwrap();
+    let (pkb, ob) = b.new_policy_key().unwrap();
+    let (pka1, oa1) = a.new_policy_key().unwrap();
+    let two_of_two = described(
+        Policy::new(vec![Clause(vec![keys(2, &[&pka, &pkb])])]).unwrap(),
+        &[(pka.clone(), oa), (pkb.clone(), ob)],
+    );
+    let one_of_one = described(
+        Policy::new(vec![Clause(vec![keys(1, &[&pka1])])]).unwrap(),
+        &[(pka1.clone(), oa1)],
+    );
+    let text = two_of_two.to_string();
+    let addr2 = a
+        .import_descriptor(&Descriptor::parse(&text).unwrap())
+        .unwrap();
+    b.import_descriptor(&Descriptor::parse(&text).unwrap())
+        .unwrap();
+    let addr1 = a.import_descriptor(&one_of_one).unwrap();
+    let funder = wallet(9);
+    let mut big = Chain::new(Params::regtest());
+    let mut small = Chain::new(Params {
+        max_block_signatures: 3,
+        ..Params::regtest()
+    });
+    let both = |big: &mut Chain, small: &mut Chain, txs: Vec<Transaction>, to: Address| {
+        let blk = block_on(big, txs, to);
+        for c in [big, small] {
+            let r = c.submit_block(blk.clone(), None).unwrap();
+            assert!(matches!(r, Accepted::NewTip { .. }), "{r:?}");
+        }
+    };
+    for _ in 0..5 {
+        both(&mut big, &mut small, vec![], funder.primary_address());
+    }
+    for _ in 0..2 {
+        both(&mut big, &mut small, vec![], payee());
+    }
+    let mut outs = vec![];
+    for addr in [addr2, addr2, addr1] {
+        let tx = funder.pay(&big, addr, 10 * COIN, 1_000).unwrap();
+        outs.push(OutPoint {
+            txid: tx.txid(),
+            index: 0,
+        });
+        both(&mut big, &mut small, vec![tx], payee());
+    }
+    Budget {
+        big,
+        small,
+        a,
+        b,
+        funder,
+        two: [outs[0], outs[1]],
+        one: outs[2],
+        state,
+    }
+}
+
+fn pay_out(value: Amount) -> Vec<TxOut> {
+    vec![TxOut {
+        value,
+        address: payee(),
+    }]
+}
+
+/// A policy spend carrying more signatures than a block may (two 2-of-2
+/// inputs: four, over a budget of three) is refused when it starts, and a
+/// partial received from elsewhere is refused before this wallet signs it,
+/// even when the other co-signer has already signed: no one-time leaf is
+/// reserved (the signing state is unchanged, byte for byte). A 2-of-2 and a
+/// 1-of-1 (three) fit, and the finished spend is valid.
+#[test]
+fn policy_spends_over_the_signature_budget_are_refused_before_signing() {
+    let Budget {
+        big,
+        mut small,
+        a,
+        b,
+        two,
+        one,
+        state,
+        ..
+    } = budget_setup();
+    let both_two = [(two[0], 0), (two[1], 0)];
+    assert!(matches!(
+        a.start_policy_spend(&small, &both_two, pay_out(20 * COIN - 1_000)),
+        Err(WalletError::TooManySignatures {
+            signatures: 4,
+            limit: 3
+        })
+    ));
+    // Started and signed by b on a chain with room for it, then received.
+    let mut ptx = b
+        .start_policy_spend(&big, &both_two, pay_out(20 * COIN - 1_000))
+        .unwrap();
+    assert_eq!(ptx.final_signature_count(), 4);
+    assert_eq!(b.sign_partial(&big, &mut ptx), Ok(2));
+    let before = std::fs::read(&state).unwrap();
+    let mut received = PartialTx::from_bytes(&ptx.to_bytes()).unwrap();
+    assert!(matches!(
+        a.sign_partial(&small, &mut received),
+        Err(WalletError::TooManySignatures {
+            signatures: 4,
+            limit: 3
+        })
+    ));
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        before,
+        "a leaf was reserved"
+    );
+    assert_eq!(received.signatures_missing(0), 1);
+    assert_eq!(received.signatures_missing(1), 1);
+    // A 2-of-2 and a 1-of-1: three signatures, within the budget.
+    let mixed = [(two[0], 0), (one, 0)];
+    let mut ptx = a
+        .start_policy_spend(&small, &mixed, pay_out(20 * COIN - 1_000))
+        .unwrap();
+    assert_eq!(ptx.final_signature_count(), 3);
+    assert_eq!(a.sign_partial(&small, &mut ptx), Ok(2));
+    assert_eq!(b.sign_partial(&small, &mut ptx), Ok(1));
+    let tx = ptx.finalize().unwrap();
+    assert_eq!(
+        tx.signature_count(),
+        3,
+        "two for the 2-of-2, one for the 1-of-1"
+    );
+    assert_eq!(small.check_transaction(&tx), Ok(1_000));
+}
+
+/// Consensus counts a threshold witness's signatures, not its inputs: a
+/// block with a 2-of-2 spend (two) and a key payment (one) fits a budget of
+/// three, and one more key spend doesn't. Warming the verification cache
+/// first changes nothing, and the block at the limit reconnects after a
+/// reorganisation takes it off and back.
+#[test]
+fn blocks_count_policy_signatures_against_the_budget() {
+    let Budget {
+        big,
+        mut small,
+        a,
+        b,
+        funder,
+        two,
+        ..
+    } = budget_setup();
+    let mut ptx = a
+        .start_policy_spend(&small, &[(two[0], 0)], pay_out(10 * COIN - 1_000))
+        .unwrap();
+    a.sign_partial(&small, &mut ptx).unwrap();
+    b.sign_partial(&small, &mut ptx).unwrap();
+    let policy_tx = ptx.finalize().unwrap();
+    assert_eq!(policy_tx.signature_count(), 2);
+    let key_tx = funder.pay(&small, payee(), COIN, 1_000).unwrap();
+    assert_eq!(key_tx.signature_count(), 1);
+    // A second key payment from other coins: one more signature.
+    let spent: std::collections::HashSet<_> = key_tx.inputs.iter().map(|i| i.prev).collect();
+    let extra = funder
+        .pay_excluding(&small, &|o| spent.contains(o), payee(), COIN, 1_000)
+        .unwrap();
+    // Warm the cache: every transaction verified as a loose one first.
+    for t in [&policy_tx, &key_tx, &extra] {
+        assert!(small.check_transaction(t).is_ok());
+    }
+    let parent = small.tip();
+    let over = block_on(
+        &small,
+        vec![policy_tx.clone(), key_tx.clone(), extra],
+        payee(),
+    );
+    assert_eq!(
+        small.submit_block(over, None),
+        Err(ChainError::TooManySignatures)
+    );
+    let at = block_on(&small, vec![policy_tx, key_tx], payee());
+    assert!(matches!(
+        small.submit_block(at.clone(), None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    // Off and back: a longer side branch from the parent, then the block's
+    // own branch made longer again.
+    let side_height = small.height();
+    let mut side_prev = parent;
+    for i in 0..2 {
+        side_prev = extend_on(&mut small, side_prev, side_height + i);
+    }
+    assert_ne!(
+        small.hash_at(side_height),
+        Some(at.hash()),
+        "reorganised off"
+    );
+    let mut prev = at.hash();
+    for i in 1..=2 {
+        prev = extend_on(&mut small, prev, side_height + i);
+    }
+    assert_eq!(small.hash_at(side_height), Some(at.hash()), "and back on");
+    let _ = big;
+}
+
+/// Mine an empty block on `prev` (at `height`), submit it, and return its
+/// hash.
+fn extend_on(chain: &mut Chain, prev: Hash512, height: u32) -> Hash512 {
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: Hash512::ZERO,
+            time: T0 + 600 * height as u64 + 3,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: vec![Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: 0,
+                address: payee(),
+            }],
+        )],
+    };
+    b.header.merkle_root = merkle_root(&[b.txs[0].wtxid()]);
+    miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+    let hash = b.hash();
+    chain.submit_block(b, None).unwrap();
+    hash
+}

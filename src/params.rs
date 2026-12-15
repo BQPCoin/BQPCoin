@@ -30,8 +30,9 @@ pub const CONSENSUS_RULES_VERSION: u32 = 10;
 /// (LMS) signatures are ~1 KB but verify about as slowly as SLH-DSA ones
 /// (~2.9 ms), so a 16 MiB block of them held ~15,700 and took ~46 s to
 /// verify on one core. 2,048 is above what SLH-DSA spends can reach (at
-/// most 1,026 192s inputs fit a block) and caps the worst case near ~6 s on
-/// one core (`tests/block_capacity.rs`, docs/MAINNET.md).
+/// most 1,026 192s inputs fit a block) and caps the projected worst case
+/// (signature checks, any mix of spends) near 4–6.4 s on one core
+/// (`tests/block_capacity.rs`, docs/MAINNET.md).
 pub const MAX_BLOCK_SIGNATURES: usize = 2048;
 
 /// How each block's target is set. Committed in

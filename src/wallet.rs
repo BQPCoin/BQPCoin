@@ -65,11 +65,12 @@ pub enum WalletError {
         inputs: usize,
     },
     Partial(PartialError),
-    /// The payment would carry more signatures (one per input) than a
-    /// block may (consensus, [`crate::params::Params::max_block_signatures`]),
-    /// found before anything is signed: consolidate first.
-    TooManyInputs {
-        inputs: usize,
+    /// The transaction would carry more signatures (a payment, one per
+    /// input; a policy spend, each key condition's threshold) than a block
+    /// may (consensus, [`crate::params::Params::max_block_signatures`]),
+    /// found before anything is signed: consolidate, or spend in parts.
+    TooManySignatures {
+        signatures: usize,
         limit: usize,
     },
 }
@@ -93,14 +94,23 @@ impl std::fmt::Display for WalletError {
                 "a payment from {inputs} inputs would be up to {bytes} bytes, more than a block \
                  template's {limit}: consolidate smaller coins first (pay yourself in parts)"
             ),
-            WalletError::TooManyInputs { inputs, limit } => write!(
+            WalletError::TooManySignatures { signatures, limit } => write!(
                 f,
-                "a payment from {inputs} inputs would carry {inputs} signatures, more than a \
-                 block's {limit}: consolidate smaller coins first (pay yourself in parts)"
+                "the transaction would carry {signatures} signatures, more than a block's \
+                 {limit}: consolidate smaller coins first (spend in parts)"
             ),
             e => write!(f, "{e:?}"),
         }
     }
+}
+
+/// Refuse a transaction that would carry more than `limit` signatures (the
+/// block signature budget).
+fn fits_signatures(limit: usize, signatures: usize) -> Result<(), WalletError> {
+    if signatures > limit {
+        return Err(WalletError::TooManySignatures { signatures, limit });
+    }
+    Ok(())
 }
 
 /// Refuse a transaction whose size (or upper bound) exceeds the template
@@ -914,6 +924,10 @@ impl Wallet {
             ptx.max_final_size(),
             ptx.inputs().len(),
         )?;
+        fits_signatures(
+            chain.params().max_block_signatures,
+            ptx.final_signature_count(),
+        )?;
         Ok(ptx)
     }
 
@@ -966,6 +980,13 @@ impl Wallet {
             crate::miner::template_budget(chain.params()),
             ptx.max_final_size(),
             ptx.inputs().len(),
+        )?;
+        // And carry no more signatures than a block may: the byte bound
+        // alone doesn't imply it (one-time signatures already present count
+        // at their short length).
+        fits_signatures(
+            chain.params().max_block_signatures,
+            ptx.final_signature_count(),
         )?;
         let mut idxs = vec![];
         for p in ptx.inputs() {
@@ -1648,12 +1669,7 @@ impl Wallet {
         }
         // One signature per input: over the block budget, it could never be
         // mined. Refused before any leaf is planned or reserved.
-        if idxs.len() > snap.max_signatures {
-            return Err(WalletError::TooManyInputs {
-                inputs: idxs.len(),
-                limit: snap.max_signatures,
-            });
-        }
+        fits_signatures(snap.max_signatures, idxs.len())?;
         let scheme = |idx: &u32| self.pubs[idx].scheme;
         // The fast path: every signature at its scheme's longest (a hybrid
         // input at its 16,225-byte fallback), a bound that holds whether or

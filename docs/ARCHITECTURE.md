@@ -676,10 +676,12 @@ SLH-DSA ones (~2–3 ms), so a 16 MiB block of them held ~15,700 and took
 30–46 s to verify on one core. A block may now carry at most 2,048
 signatures (one per key spend, plus each one a policy spend's clause
 carries), counted from the witnesses before anything is read. SLH-DSA
-spends never reach it; the worst case is now 4–6 s on one core
-(`tests/block_capacity.rs`, docs/MAINNET.md "Block capacity"). The
-mempool, the template and the wallet respect it
-(`tests/signature_budget.rs`).
+spends never reach it. The projected worst case, for signature checks in
+any mix of spends, is now 4–6.4 s on one core (`tests/block_capacity.rs`,
+docs/MAINNET.md "Block capacity"); an end-to-end run on launch hardware
+is still to come. The mempool, the template and the wallet respect it,
+and so do policy spends (`tests/signature_budget.rs`,
+`tests/wallet_policy.rs`).
 
 The structural fix is a **block-wide STARK proving that every SLH-DSA
 signature in the block verifies**, so blocks can drop the witnesses. The

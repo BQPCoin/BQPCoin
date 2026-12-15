@@ -115,7 +115,7 @@ impl From<WalletError> for RpcError {
                 codes::WALLET_LOCKED,
                 "wallet locked: unlock it with walletpassphrase",
             ),
-            e @ (WalletError::TooLarge { .. } | WalletError::TooManyInputs { .. }) => {
+            e @ (WalletError::TooLarge { .. } | WalletError::TooManySignatures { .. }) => {
                 err(codes::WALLET, e.to_string())
             }
             e => err(codes::WALLET, format!("{e:?}")),

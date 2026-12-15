@@ -1,7 +1,10 @@
-//! Worst-case cost of a full mainnet block (docs/MAINNET.md, "Block
-//! capacity"): for each way to spend, how many inputs a 16 MiB block holds,
-//! how long their signatures take to verify, what relaying and storing full
-//! blocks costs. Ignored by default (it signs with every scheme and times
+//! A **signature-cost projection** of full mainnet blocks (docs/MAINNET.md,
+//! "Block capacity"): for each way to spend, and for the worst mix of two,
+//! how many inputs a 16 MiB block holds, how long their signatures take to
+//! verify, what relaying and storing full blocks costs. It times one
+//! signature repeatedly and adds a PoW estimate; transaction hashing, UTXO
+//! work and a cold cache aren't in it. The launch gate is an end-to-end run
+//! of real blocks on the reference hardware (outstanding, roadmap PR #44). Ignored by default (it signs with every scheme and times
 //! verification): run it on the hardware being qualified, in release mode.
 //!
 //! ```bash
@@ -136,10 +139,14 @@ fn full_mainnet_blocks_by_spend_path() {
     );
     println!("|---|---|---|---|---|---|");
     let mut worst_1 = 0.0f64;
+    // Per path: (bytes per input, seconds per signature), for the mixes.
+    let mut costs = vec![];
+    let base = tx_with(&paths[0], 0).serialized_size();
     for p in &paths {
         let (by_size, per_input) = capacity(p, budget);
         let inputs = by_size.min(params.max_block_signatures as u32);
         let us = verify_us(p, &msg);
+        costs.push((per_input, us / 1e6));
         let pow = MAINNET_POW_EVAL_MS as f64 / 1e3;
         let one_core = inputs as f64 * us / 1e6 + pow;
         let unbounded = by_size as f64 * us / 1e6 + pow;
@@ -160,6 +167,47 @@ fn full_mainnet_blocks_by_spend_path() {
             without(format!("{one_core:.1} s"), format!("{unbounded:.1} s")),
         );
     }
+    // Mixed blocks: the two limits (bytes, signatures) allow combinations a
+    // single path doesn't, and on hardware where a large signature verifies
+    // more slowly than a small one, a mix can be worse than either alone.
+    // The worst linear combination uses at most two paths, so every pair is
+    // searched, input count by input count.
+    let limit = params.max_block_signatures;
+    let mut worst_mix = (0.0f64, String::new());
+    for (i, &(bi, ti)) in costs.iter().enumerate() {
+        for (j, &(bj, tj)) in costs.iter().enumerate().skip(i) {
+            for ni in 0..=limit {
+                let used = base + ni * bi;
+                if used > budget {
+                    break;
+                }
+                let nj = if j == i {
+                    0
+                } else {
+                    ((budget - used) / bj).min(limit - ni)
+                };
+                let secs = ni as f64 * ti + nj as f64 * tj;
+                if secs > worst_mix.0 {
+                    worst_mix = (
+                        secs,
+                        if nj == 0 {
+                            format!("{ni} × {}", paths[i].name)
+                        } else {
+                            format!("{ni} × {} + {nj} × {}", paths[i].name, paths[j].name)
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let pow = MAINNET_POW_EVAL_MS as f64 / 1e3;
+    let mix_1 = worst_mix.0 + pow;
+    println!(
+        "worst mix within both limits: {} — {mix_1:.1} s on one core, {:.1} s on {cores}",
+        worst_mix.1,
+        worst_mix.0 / cores as f64 + pow
+    );
+    worst_1 = worst_1.max(mix_1);
     // Relay and storage of full blocks, whatever fills them.
     let mib = params.max_block_bytes as f64 / (1024.0 * 1024.0);
     let per_day = 86_400 / params.target_spacing_secs;
@@ -175,11 +223,14 @@ fn full_mainnet_blocks_by_spend_path() {
         );
     }
     println!(
-        "worst case on one core: {worst_1:.1} s a block (signature budget {})",
+        "projected worst case on one core: {worst_1:.1} s a block (signature budget {})",
         params.max_block_signatures
     );
-    // The launch gate (docs/MAINNET.md): a full block of the slowest
-    // spends verifies within a tenth of the block interval on one core.
+    // A projection, not the launch gate itself: signature checks (one
+    // signature repeated, timed alone) and the PoW estimate, without
+    // transaction hashing, UTXO work or a cold signature cache. The gate
+    // (docs/MAINNET.md, "Launch gates") is an end-to-end run of real
+    // blocks; this only says the signatures alone fit well inside it.
     assert!(
         worst_1 <= params.target_spacing_secs as f64 / 10.0,
         "{worst_1:.1} s on one core: over a tenth of the block interval"

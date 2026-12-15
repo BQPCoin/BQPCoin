@@ -179,8 +179,8 @@ fn the_wallet_refuses_a_payment_over_the_budget() {
     assert!(
         matches!(
             e,
-            WalletError::TooManyInputs {
-                inputs: 4,
+            WalletError::TooManySignatures {
+                signatures: 4,
                 limit: 3
             }
         ),
@@ -191,4 +191,69 @@ fn the_wallet_refuses_a_payment_over_the_budget() {
     alice
         .pay(&c, wallet(2).primary_address(), 140 * COIN, 1000)
         .unwrap();
+}
+
+/// The production budget (2,048 on every network), at its boundary: a
+/// block whose witnesses carry 2,049 signatures is refused as over it,
+/// 2,048 passes it (and fails later, on inputs that don't exist). The
+/// signatures are never verified, so they can be dummies.
+#[test]
+fn the_production_budget_holds_at_2048() {
+    let p = Params::regtest();
+    assert_eq!(p.max_block_signatures, 2048);
+    assert_eq!(Params::mainnet().max_block_signatures, 2048);
+    let mut c = Chain::new(p);
+    extend(&mut c, vec![], wallet(1).primary_address());
+    let key = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"boundary");
+    let tx = |inputs: std::ops::Range<u32>| Transaction {
+        version: 1,
+        claim: None,
+        lock_time: 0,
+        inputs: inputs
+            .map(|index| TxIn {
+                prev: OutPoint {
+                    txid: Hash512::ZERO,
+                    index,
+                },
+                witness: Witness::Key {
+                    public_key: key.public_key().clone(),
+                    signature: vec![0; 8],
+                },
+            })
+            .collect(),
+        outputs: vec![TxOut {
+            value: 1,
+            address: wallet(2).primary_address(),
+        }],
+    };
+    // Split over two transactions, so the count is the block's, not one
+    // transaction's.
+    let over = block_on(
+        &c,
+        vec![tx(0..1024), tx(1024..2049)],
+        wallet(1).primary_address(),
+    );
+    assert_eq!(
+        over.txs.iter().map(|t| t.signature_count()).sum::<usize>(),
+        2049
+    );
+    assert_eq!(
+        c.submit_block(over, None),
+        Err(ChainError::TooManySignatures)
+    );
+    let at = block_on(
+        &c,
+        vec![tx(0..1024), tx(1024..2048)],
+        wallet(1).primary_address(),
+    );
+    assert_eq!(
+        at.txs.iter().map(|t| t.signature_count()).sum::<usize>(),
+        2048
+    );
+    let e = c.submit_block(at, None).unwrap_err();
+    assert_ne!(
+        e,
+        ChainError::TooManySignatures,
+        "2,048 is within the budget"
+    );
 }
