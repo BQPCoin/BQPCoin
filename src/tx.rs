@@ -354,6 +354,20 @@ impl Transaction {
                 .sum::<usize>()
     }
 
+    /// The signatures its witnesses present: one per key spend, and each
+    /// one a policy spend's clause carries. What
+    /// [`crate::params::Params::max_block_signatures`] counts, structurally,
+    /// before anything is verified.
+    pub fn signature_count(&self) -> usize {
+        self.inputs
+            .iter()
+            .map(|i| match &i.witness {
+                Witness::Key { .. } => 1,
+                Witness::Policy(p) => p.signature_count(),
+            })
+            .sum()
+    }
+
     pub fn serialized_size(&self) -> usize {
         self.to_bytes().len()
     }

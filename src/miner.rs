@@ -24,7 +24,7 @@ pub fn template_budget(params: &crate::params::Params) -> usize {
 pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time: u64) -> Block {
     let height = chain.height() + 1;
     let params = chain.params();
-    let txs = mempool.select(template_budget(params));
+    let txs = mempool.select(template_budget(params), params.max_block_signatures);
     // The fees the pool validated at admission: an input's value can't
     // change while its transaction stays valid, so no read of the UTXO set
     // is needed (or can fail and leave a fee out). The pool must be

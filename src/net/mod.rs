@@ -1,6 +1,6 @@
 //! Peer-to-peer networking.
 //!
-//! * [`kem`]: hybrid FrodoKEM ⊕ HQC key encapsulation.
+//! * [`kem`]: FrodoKEM-976-SHAKE key encapsulation.
 //! * [`handshake`]: mutually authenticated key exchange with SLH-DSA
 //!   node identities.
 //! * [`transport`]: ChaCha20-Poly1305 framed records.

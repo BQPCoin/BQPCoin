@@ -287,18 +287,22 @@ impl Mempool {
         self.txs.get(txid).map(|e| e.fee)
     }
 
-    /// Highest fee-rate transactions fitting in `max_bytes`.
-    pub fn select(&self, max_bytes: usize) -> Vec<Transaction> {
+    /// Highest fee-rate transactions fitting in `max_bytes` and, together,
+    /// carrying at most `max_signatures` signatures (the block's signature
+    /// budget): a transaction that would exceed either is skipped.
+    pub fn select(&self, max_bytes: usize, max_signatures: usize) -> Vec<Transaction> {
         let mut entries: Vec<&PoolEntry> = self.txs.values().collect();
         entries.sort_by(|a, b| {
             // a.fee/a.size > b.fee/b.size  <=>  a.fee*b.size > b.fee*a.size
             (b.fee as u128 * a.size as u128).cmp(&(a.fee as u128 * b.size as u128))
         });
-        let mut used = 0;
+        let (mut used, mut signatures) = (0, 0);
         let mut out = vec![];
         for e in entries {
-            if used + e.size <= max_bytes {
+            let s = e.tx.signature_count();
+            if used + e.size <= max_bytes && signatures + s <= max_signatures {
                 used += e.size;
+                signatures += s;
                 out.push(e.tx.clone());
             }
         }

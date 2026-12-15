@@ -92,7 +92,6 @@ dependencies = [
  "frodo-kem-rs",
  "getrandom",
  "hbs-lms",
- "hqc-kem",
  "k256",
  "libc",
  "num-bigint 0.4.8",
@@ -450,7 +449,7 @@ checksum = "024739dc43a6da5138b8392d4d373af06b4273a7ff2e91002c1555d1b2c0905a"
 dependencies = [
  "digest 0.10.7",
  "sha2 0.10.9",
- "sha3 0.10.9",
+ "sha3",
  "signature 1.6.4",
  "subtle",
  "tinyvec",
@@ -464,22 +463,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
-]
-
-[[package]]
-name = "hqc-kem"
-version = "0.1.0-rc.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a17f8c7ca9e20957a346a39a110c8f05a4c9fdb9ce2bb15d08a1a72ecec44710"
-dependencies = [
- "ctutils",
- "pkcs8",
- "rand",
- "sha3 0.12.0",
- "shake",
- "subtle",
- "thiserror",
- "zeroize",
 ]
 
 [[package]]
@@ -1142,17 +1125,6 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
-]
-
-[[package]]
-name = "sha3"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
-dependencies = [
- "digest 0.11.3",
- "keccak 0.2.2",
- "sponge-cursor",
 ]
 
 [[package]]

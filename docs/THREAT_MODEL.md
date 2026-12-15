@@ -66,8 +66,7 @@ design; see ARCHITECTURE.md §4).
 | SIDH / SIKE | Already broken classically (2022) | — | Excluded |
 | CSIDH-style group actions | Not known broken | Subexponential (Kuperberg) | Excluded on principle |
 | ML-KEM / ML-DSA / Falcon (structured lattices) | Not known broken | Not known broken | **Kept out of consensus.** Not planned for transport either |
-| HQC (quasi-cyclic codes) | Not known broken | Not known broken | Transport only, combined with an unstructured KEM |
-| FrodoKEM (plain LWE) | Not known broken | Not known broken | Transport: ephemeral KEM, combined with HQC |
+| FrodoKEM (plain LWE) | Not known broken | Not known broken | Transport: the ephemeral KEM (HQC was dropped from it, docs/MAINNET.md) |
 | Classic McEliece (binary Goppa) | Not known broken (since 1978) | Not known broken | Not used: peer identities are SLH-DSA instead |
 | ChaCha20-Poly1305 | No speed-up | Grover: 256-bit key → 128-bit | Transport record layer |
 | SHAKE256 / SHA-3 | No speed-up | Grover on preimages, BHT on collisions | **The only consensus primitive** |

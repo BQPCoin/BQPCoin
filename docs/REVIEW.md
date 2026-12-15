@@ -16,7 +16,7 @@ by the project itself. Nothing in this document should be read as an audit.
 | **Consensus** | Funds: forged spends, a forged chain | SLH-DSA, LMS (hybrid), SHAKE256 (hashes, Merkle roots, addresses, PoW) |
 | **BTC claims** (disabled on mainnet and testnet) | Funds: claims of BTC outputs by someone else | STARKs (Plonky3) over SHA-256 / RIPEMD-160 / secp256k1 circuits |
 | **Wallet** | One wallet's funds: a stolen wallet file opened, a one-time key reused | Argon2id, ChaCha20-Poly1305 (file encryption), LMS signing state |
-| **P2P transport** | Privacy and eclipse resistance, never funds: blocks and transactions are validated whoever relays them | FrodoKEM-976-SHAKE ⊕ HQC-192, SLH-DSA identities, ChaCha20-Poly1305 records |
+| **P2P transport** | Privacy and eclipse resistance, never funds: blocks and transactions are validated whoever relays them | FrodoKEM-976-SHAKE (HQC-192 dropped, §3.1), SLH-DSA identities, ChaCha20-Poly1305 records |
 
 The adversaries (a classical P = BQP adversary, and physical quantum
 computers) and what falls against each are in THREAT_MODEL.md. The design
@@ -39,7 +39,6 @@ repository.
 | ChaCha20-Poly1305 (RFC 8439) | `chacha20poly1305` (RustCrypto) | 0.11.0 | Transport records; the wallet file | Every Wycheproof case (96-bit nonce) — `tests/known_answers.rs` |
 | Argon2id v0x13 (RFC 9106) | `argon2` (RustCrypto) | 0.5.3 | The wallet file's passphrase key | The primitive: RFC 9106's vector (secret and associated data) and the reference implementation's eight test.c hashes, none at the wallet's parameters. The wallet's own derivation (`wallet_file::derive_key`, `KdfParams::DEFAULT`: 64 MiB, 3 passes, 1 lane): one fixed input against the reference C implementation — `tests/known_answers.rs` |
 | FrodoKEM-976-SHAKE (salted) | `frodo-kem-rs` | 0.10.0 | Transport key exchange | All 100 cases of the FrodoKEM team's KAT, with NIST's AES-CTR DRBG — `tests/known_answers.rs` |
-| HQC-192 | `hqc-kem` | **0.1.0-rc.0** | Transport key exchange | Its own KAT only; **not shown to match a published HQC** (§3.1) — `tests/known_answers.rs` |
 | KEM combiner, handshake, record layer | **Ours** (`src/net/`) | — | Transport | Unit and integration tests (`tests/p2p.rs`); no formal analysis |
 | Constant-time big integers | `crypto-bigint` (RustCrypto) | 0.7.12 | The claim prover's secp256k1 arithmetic on private keys | Against the variable-time reference and `k256` (200 keys and edge cases), and a dudect-style timing test — `tests/secp256k1_ct.rs` |
 | STARK prover and verifier | Plonky3 (`p3-*`) | 0.9.0-rc.2, pinned exactly, profile `proven-128` | BTC claim proofs (disabled) | Own circuits tested against `sha2`, `ripemd`, `k256` (`tests/stark.rs`, `tests/hash160.rs`, `tests/claim*.rs`); proofs exchanged between serial and parallel builds (`tests/proof_exchange.rs`) |
@@ -53,7 +52,9 @@ designers' bytes, inputs whole.
 
 ## 3. Findings
 
-### 3.1 HQC-192 is unverified against any published HQC (transport)
+### 3.1 HQC-192 was unverified against any published HQC (transport) **[resolved: dropped]**
+
+**Resolution (PR #43, docs/MAINNET.md):** the transport now uses FrodoKEM-976-SHAKE alone (P2P protocol 6), and `hqc-kem` is no longer a dependency; its KATs and test were removed with it. The finding is kept below as it was made.
 
 `hqc-kem 0.1.0-rc.0` was run through one KAT harness (`HqcKatRng` in
 `tests/known_answers.rs`: SHAKE256 of the seed and a `0x00` byte, read as
@@ -82,13 +83,11 @@ What this establishes is a byte mismatch under this harness, nothing more:
   while either FrodoKEM or HQC is, and FrodoKEM matches its team's KAT. A
   transport failure costs privacy, never funds.
 
-**Recommendation:** before mainnet, either establish that the crate is a
-published HQC (document each release's KAT randomness mapping and match
+**Recommendation (as made, now carried out by its last option):** before
+mainnet, either establish that the crate is a published HQC (document each release's KAT randomness mapping and match
 its KAT, or exchange serialized keys and ciphertexts with the reference
 implementation), or move to an implementation that is shown to match one
 (v5.1.0 or the eventual FIPS 207), or drop HQC and rely on FrodoKEM alone.
-`tests/known_answers.rs` pins the observed state, so a crate update that
-changes it fails a test and is noticed.
 
 ARCHITECTURE §5 previously described the HQC sizes as "from HQC v5 (the
 FIPS 207 draft)": the sizes are v5.0.0's; whether the algorithm is, is the
@@ -140,7 +139,7 @@ open question above.
 4. **The wallet file** (`src/wallet_file.rs`): Argon2id parameters, nonce
    handling, what's left in memory.
 5. **The transport** (`src/net/handshake.rs`, `src/net/kem.rs`,
-   `src/net/transport.rs`), with §3.1 in mind.
+   `src/net/transport.rs`): FrodoKEM alone since protocol 6 (§3.1).
 6. **The claim prover and circuits** (`src/stark/`, `src/claims.rs`), before
    claims are enabled: above all the constant-time witness generation in
    `src/stark/secp256k1.rs`.
@@ -157,15 +156,15 @@ and wildcard versions. The same job checks that the inventory below still
 matches `Cargo.lock` (`scripts/lockfile_inventory.py --check`):
 
 <!-- lockfile-inventory: generated by scripts/lockfile_inventory.py -->
-* **Packages in `Cargo.lock`:** 137: BQPCoin itself, 136 from crates.io. Every target and feature counts (dev-dependencies, the `parallel` feature, build scripts and proc-macros), not only what the node binary links.
-* **Crates at more than one version (17):** `block-buffer` 0.10.4 / 0.12.1, `cipher` 0.4.4 / 0.5.2, `const-oid` 0.9.6 / 0.10.3, `cpufeatures` 0.2.17 / 0.3.1, `crypto-bigint` 0.5.5 / 0.7.12, `crypto-common` 0.1.7 / 0.2.2, `der` 0.7.10 / 0.8.3, `digest` 0.10.7 / 0.11.3, `embedded-io` 0.4.0 / 0.6.1, `inout` 0.1.4 / 0.2.6, `keccak` 0.1.6 / 0.2.2, `num-bigint` 0.4.8 / 0.5.1, `rand_core` 0.6.4 / 0.10.1, `sha2` 0.10.9 / 0.11.0, `sha3` 0.10.9 / 0.12.0, `signature` 1.6.4 / 3.0.0, `syn` 2.0.119 / 3.0.10.
+* **Packages in `Cargo.lock`:** 135: BQPCoin itself, 134 from crates.io. Every target and feature counts (dev-dependencies, the `parallel` feature, build scripts and proc-macros), not only what the node binary links.
+* **Crates at more than one version (16):** `block-buffer` 0.10.4 / 0.12.1, `cipher` 0.4.4 / 0.5.2, `const-oid` 0.9.6 / 0.10.3, `cpufeatures` 0.2.17 / 0.3.1, `crypto-bigint` 0.5.5 / 0.7.12, `crypto-common` 0.1.7 / 0.2.2, `der` 0.7.10 / 0.8.3, `digest` 0.10.7 / 0.11.3, `embedded-io` 0.4.0 / 0.6.1, `inout` 0.1.4 / 0.2.6, `keccak` 0.1.6 / 0.2.2, `num-bigint` 0.4.8 / 0.5.1, `rand_core` 0.6.4 / 0.10.1, `sha2` 0.10.9 / 0.11.0, `signature` 1.6.4 / 3.0.0, `syn` 2.0.119 / 3.0.10.
 <!-- /lockfile-inventory -->
 
 Triage when this check was added:
 
 | Finding | Reaches the binary? | Resolution |
 |---|---|---|
-| RUSTSEC-2026-0385, `ctutils` 0.4.2: masks and `u128` comparisons not constant-time | **Yes**: `ctutils` is the constant-time layer under `digest` 0.11 (SLH-DSA, SHAKE256, HQC's SHA-3), and is used directly by FrodoKEM, HQC and Poly1305 | Updated to 0.4.9 (fixed). Whether compiled code is constant-time is still unchecked (§3.3) |
+| RUSTSEC-2026-0385, `ctutils` 0.4.2: masks and `u128` comparisons not constant-time | **Yes**: `ctutils` is the constant-time layer under `digest` 0.11 (SLH-DSA, SHAKE256; then HQC's SHA-3), and is used directly by FrodoKEM and Poly1305 (and was by HQC) | Updated to 0.4.9 (fixed). Whether compiled code is constant-time is still unchecked (§3.3) |
 | `serde` 1.0.229 yanked | Yes (RPC, wallet file) | Updated to 1.0.230 |
 | RUSTSEC-2026-0387, `crypto-bigint` 0.5.5: timing variability | No: only via `k256` 0.13, a dev-dependency that cross-checks the claim circuits' secp256k1 arithmetic in tests | Exception (`k256` 0.13 requires `crypto-bigint` 0.5) |
 | RUSTSEC-2024-0436, `paste` unmaintained | No code at run time: a proc-macro used by Plonky3's `p3-field` at build time | Exception (no maintained release; Plonky3 would have to drop it) |
@@ -208,9 +207,7 @@ cargo test --locked --release
 ```
 
 Re-extracting the vectors from their pinned sources and comparing them
-with the vendored ones. This downloads about 70 MB from GitHub and GitLab,
-and reads the HQC crate's own KAT from the cargo registry (under
-`$CARGO_HOME`, or `~/.cargo`), so run it after `cargo fetch`. Every source
+with the vendored ones. This downloads about 70 MB from GitHub. Every source
 is checked against its pinned SHA-256, and the output is deterministic, so
 the `diff` is empty unless a vendored file differs from what its sources
 give:

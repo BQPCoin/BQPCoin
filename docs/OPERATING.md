@@ -255,6 +255,12 @@ the old chain's outputs drop out.
 
 **Whether the old chain carries over depends on the change.**
 
+*Version 9 to 10* adds a block signature budget (at most 2,048
+signatures a block, docs/MAINNET.md). Blocks within it are valid under
+both, so the chain carries over through the same import as below; an
+import from a version 9 database refuses, by height, any block over the
+budget.
+
 *Version 8 to 9: the chain carries over, through an import.* Version 9
 changes only how BTC claim proofs are verified (the `proven-128` profile
 and a 1.5 MiB proof limit). Claims are disabled on mainnet and the

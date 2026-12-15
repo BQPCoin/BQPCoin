@@ -2,6 +2,9 @@
 
 How a BQPCoin release candidate is cut, built and signed off. Releases are
 for the public testnet only (docs/OPERATING.md); mainnet is not launched.
+Versions 0.x are testnet releases; 1.0.0 and later are mainnet releases,
+which qualification refuses until mainnet's genesis is final
+(docs/MAINNET.md).
 
 ## What CI does
 
@@ -37,6 +40,9 @@ automatically:
   the version;
 * each was built twice and compared, all from the tag's commit and
   version;
+* a mainnet release (version 1.0.0 or later, candidates included) has
+  mainnet's genesis final (`bqpcoin params`; docs/MAINNET.md, "Genesis"):
+  0.x releases are testnet releases and don't need it;
 * CI's jobs `test`, `msrv`, `parallel`, `arm64`, `reproducible` and
   `supply-chain` each ran on the commit and succeeded, and so did every
   other check run except the release job itself (anything unfinished

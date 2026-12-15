@@ -115,7 +115,9 @@ impl From<WalletError> for RpcError {
                 codes::WALLET_LOCKED,
                 "wallet locked: unlock it with walletpassphrase",
             ),
-            e @ WalletError::TooLarge { .. } => err(codes::WALLET, e.to_string()),
+            e @ (WalletError::TooLarge { .. } | WalletError::TooManyInputs { .. }) => {
+                err(codes::WALLET, e.to_string())
+            }
             e => err(codes::WALLET, format!("{e:?}")),
         }
     }
@@ -836,7 +838,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getrawmempool" => Ok(json!(node.with_state(|s| {
             let mut ids: Vec<String> = s
                 .mempool
-                .select(usize::MAX)
+                .select(usize::MAX, usize::MAX)
                 .iter()
                 .map(|t| t.txid().to_hex())
                 .collect();

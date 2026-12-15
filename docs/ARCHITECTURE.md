@@ -666,6 +666,20 @@ guarantee's test fails without it (checked by mutation).
 | 256s | 30.1 KB | ~550 | ~0.9 tx/s |
 | 192s | 16.5 KB | ~1,000 | ~1.7 tx/s |
 | 128s | 8.1 KB | ~2,050 | ~3.4 tx/s |
+| Hybrid, one-time (LMS) | ~1.2 KB | 2,048 signatures (budget) | ~3.4 tx/s |
+
+(128s is not spendable on mainnet; its row is for comparison.)
+
+**The signature budget** (consensus rules v10, `Params::max_block_signatures`
+= 2,048). One-time signatures are ~1 KB but verify about as slowly as
+SLH-DSA ones (~2–3 ms), so a 16 MiB block of them held ~15,700 and took
+30–46 s to verify on one core. A block may now carry at most 2,048
+signatures (one per key spend, plus each one a policy spend's clause
+carries), counted from the witnesses before anything is read. SLH-DSA
+spends never reach it; the worst case is now 4–6 s on one core
+(`tests/block_capacity.rs`, docs/MAINNET.md "Block capacity"). The
+mempool, the template and the wallet respect it
+(`tests/signature_budget.rs`).
 
 The structural fix is a **block-wide STARK proving that every SLH-DSA
 signature in the block verifies**, so blocks can drop the witnesses. The
@@ -1399,10 +1413,11 @@ now has mainnet's rule and floor, and regtest keeps the window.
 
 * **HQC is not ring-free.** It rests on *quasi-cyclic* syndrome decoding:
   its codes are ideals in F₂[x]/(xⁿ − 1), the code-based counterpart of
-  Ring-LWE. (Your parameter table does say "quasi-cyclic codes".) HQC is
-  still a reasonable *second, independent* component in a combiner. It
-  adds diversity of problem family, but it should not be described as
-  unstructured.
+  Ring-LWE. It was the hybrid's second component until P2P protocol 6,
+  which dropped it: its implementation couldn't be shown to match any
+  published HQC (docs/REVIEW.md §3.1), and mainnet's decision record
+  (docs/MAINNET.md) chose FrodoKEM alone over an unverified second
+  component.
 * **The genuinely unstructured KEMs** are FrodoKEM (plain LWE) and
   Classic McEliece. McEliece's binary Goppa codes are a hidden algebraic
   trapdoor, but one that has gone unbroken for decades.
@@ -1411,7 +1426,7 @@ now has mainnet's rule and floor, and regtest keeps the window.
 
 | Role | Primitive | Public key | Ciphertext / signature |
 |---|---|---|---|
-| Ephemeral KEM (forward secrecy) | FrodoKEM-976-SHAKE ⊕ HQC-192 | 15,632 B + 4,514 B | 15,792 B + 8,978 B |
+| Ephemeral KEM (forward secrecy) | FrodoKEM-976-SHAKE (P2P protocol 6; FrodoKEM ⊕ HQC-192 before) | 15,632 B | 15,792 B |
 | Peer identity (mainnet) | SLH-DSA-SHAKE-192s over the handshake transcript | 48 B | 16,224 B per handshake |
 | Peer identity (regtest) | SLH-DSA-SHAKE-128f, for fast local tests | 32 B | 17,088 B |
 | Record layer | ChaCha20-Poly1305, one key per direction, counter nonces | 32 B keys | +16 B per record |
@@ -1426,17 +1441,16 @@ Notes on the choices:
 * **Frodo ciphertext size.** FrodoKEM is the salted (non-ephemeral) variant:
   48 B larger than eFrodoKEM, but safe even if a key were accidentally
   reused.
-* **HQC sizes** are HQC v5.0.0's. They replace the round-4 figures this
-  document gave earlier. Whether the crate's algorithm is a published HQC
-  is unverified: it passes its own KAT, while v5.0.0's and v5.1.0's KATs
-  differ under our test harness (see "Implementation risks" below and
-  docs/REVIEW.md §3.1).
+* **Handshake size.** Dropping HQC saved 4,514 B of public key and 8,978 B
+  of ciphertext per handshake.
 * **ChaCha20-Poly1305** is a symmetric primitive with no algebraic trapdoor.
   256-bit keys leave 128-bit security against Grover.
 
-**Combiner.** `K = SHAKE256("BQPCOIN/p2p-kem/v1" ‖ lengths ‖ K₁ ‖ K₂ ‖ ct₁ ‖ ct₂ ‖ pk₁ ‖ pk₂)`.
-Binding both ciphertexts and both public keys keeps the session key secure
-under chosen-ciphertext attack as long as *either* KEM is secure.
+**Session secret.** `K = SHAKE256("BQPCOIN/p2p-kem/v2" ‖ lengths ‖ ss ‖ ct ‖ pk)`.
+FrodoKEM is IND-CCA on its own (Fujisaki–Okamoto with implicit rejection);
+hashing the ciphertext and public key in as well binds the key to this
+exchange. (Until protocol 6, `p2p-kem/v1` combined both KEMs' secrets,
+ciphertexts and public keys, secure while either held.)
 
 **Handshake** (`src/net/handshake.rs`):
 
@@ -1503,34 +1517,26 @@ signatures. That is acceptable for long-lived peer connections.
 
 **Implementation risks** (your open problem 4):
 
-* **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10 and HQC from
-  `hqc-kem` **0.1.0-rc.0** (pinned exactly). Both are pure Rust, by the same
-  author. **Neither has had an independent audit**, and I have not verified
-  their constant-time behaviour. The Fujisaki–Okamoto implicit-rejection
+* **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10, pure Rust.
+  **It has not had an independent audit**, and I have not verified its
+  constant-time behaviour. (`hqc-kem` 0.1.0-rc.0 is no longer a
+  dependency.) The Fujisaki–Okamoto implicit-rejection
   paths in particular need dudect-style testing before mainnet. **[open]**
-* **Known answers** (`tests/known_answers.rs`, docs/REVIEW.md §3.1).
-  FrodoKEM-976-SHAKE matches all 100 cases of the FrodoKEM team's KAT.
-  **HQC-192 is unverified against any published HQC:** it passes the KAT
-  the crate ships (from a reference commit that isn't public), while the
-  HQC team's v5.0.0 and v5.1.0 KATs differ in every output under our
-  harness. That may be a different algorithm or only a different way of
-  turning a KAT seed into randomness; interoperability with another
-  implementation hasn't been tested. The session key stays secure while
-  either KEM is, and a transport failure costs privacy, not funds; but
-  before mainnet HQC should be shown to match a published release (or move
-  to an implementation that does, or the transport rely on FrodoKEM
-  alone). **[open]**
-* **Constant-time behaviour at source level.** Both crates' FO checks are
-  written to be constant-time: `hqc-kem` compares the re-encryption with
-  `ctutils::CtEq` and selects the implicit-rejection key with `CtSelect`;
-  `frodo-kem-rs` uses `subtle`-style `ct_eq`. Whether optimised builds
+* **Known answers** (`tests/known_answers.rs`). FrodoKEM-976-SHAKE
+  matches all 100 cases of the FrodoKEM team's KAT. HQC-192, the hybrid's
+  other half until P2P protocol 6, couldn't be shown to match any
+  published HQC (docs/REVIEW.md §3.1), so it was dropped rather than
+  verified (docs/MAINNET.md). **[resolved: protocol 6]**
+* **Constant-time behaviour at source level.** FrodoKEM's FO check is
+  written to be constant-time: `frodo-kem-rs` uses `subtle`-style
+  `ct_eq`. Whether optimised builds
   preserve that is what dudect-style testing of the compiled binary must
   establish. **[open]**
 * **This layer can fail without costing coins.** A complete transport break
   costs privacy and eclipse resistance, never funds, because blocks and
   transactions are validated independently of who relayed them.
-  Authentication can't provide integrity *after* the handshake if both KEMs
-  fall. Node identities are signature keys, which give two peers no shared
+  Authentication can't provide integrity *after* the handshake if the KEM
+  falls. Node identities are signature keys, which give two peers no shared
   secret to mix into the key schedule, so an attacker holding the session
   key could forge records. Per-record signatures would cost about 16 KB
   each. That is why the design relies on consensus validation, not on the
@@ -3266,7 +3272,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
 | Difficulty | ASERT (aserti3-2d), 12-hour half-life, anchored at block 1; floor 16 evaluations a block (mainnet and testnet; regtest: 10-block window) | — | — | — | built (consensus rules version 8) |
 | BTC claims | ZK FRI-STARK (Plonky3, hiding FRI, `proven-128`), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.12 MB (compressed-key P2PKH / P2WPKH), ~1.43 MB (P2SH-P2WPKH), ~1.29 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); 128 bits by the proven estimate since v9; fixed-width (constant-time) secp256k1 witness arithmetic, with timing tests |
-| P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
+| P2P ephemeral KEM | FrodoKEM-976-SHAKE | 15.6 KB | 15.8 KB | Plain LWE | built (protocol 6; HQC-192 dropped) |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
 
@@ -3310,8 +3316,9 @@ path. That is a policy outcome for the snapshot **[decision]**.
    from the address index's random writes).
 9. **Independent review of the cryptography,** prepared in docs/REVIEW.md
    (an inventory, known-answer tests for every primitive, findings, and
-   what hasn't been checked): above all HQC-192, not yet shown to match a
-   published HQC (§5), and constant-time testing of the KEMs (§5).
+   what hasn't been checked): above all constant-time testing of the KEM
+   (§5). (HQC-192, which couldn't be shown to match a published HQC, was
+   dropped from the transport.)
 10. **Side-channel hardening of the claim prover** (§6). Partly
     resolved (PR #42): the secp256k1 witness arithmetic (range check,
     public key, the claim witness) runs on fixed-width constant-time

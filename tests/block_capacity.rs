@@ -1,0 +1,187 @@
+//! Worst-case cost of a full mainnet block (docs/MAINNET.md, "Block
+//! capacity"): for each way to spend, how many inputs a 16 MiB block holds,
+//! how long their signatures take to verify, what relaying and storing full
+//! blocks costs. Ignored by default (it signs with every scheme and times
+//! verification): run it on the hardware being qualified, in release mode.
+//!
+//! ```bash
+//! cargo test --release --test block_capacity -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! A block's signatures are verified on all cores (`chain::verify_signatures`
+//! splits them into one chunk per core), so the projection divides by the
+//! core count; the single-core figure is the bound for a one-core node.
+//! Inputs per block are the fewer of what fits the bytes and the signature
+//! budget (`Params::max_block_signatures`, consensus rules v10); the
+//! "without the budget" column shows what the budget prevents.
+
+use bqpcoin::Address;
+use bqpcoin::crypto::{KeyPair, SigScheme};
+use bqpcoin::hash::Hash512;
+use bqpcoin::miner::{TEMPLATE_RESERVE, template_budget};
+use bqpcoin::params::{MAINNET_POW_EVAL_MS, Params};
+use bqpcoin::tx::{OutPoint, Transaction, TxIn, TxOut, Witness};
+
+/// One spend path: its public key, a real signature, and how it verifies.
+struct Path {
+    name: &'static str,
+    key: KeyPair,
+    sig: Vec<u8>,
+}
+
+fn tx_with(path: &Path, inputs: u32) -> Transaction {
+    Transaction {
+        version: 1,
+        claim: None,
+        lock_time: 0,
+        inputs: (0..inputs)
+            .map(|index| TxIn {
+                prev: OutPoint {
+                    txid: Hash512::ZERO,
+                    index,
+                },
+                witness: Witness::Key {
+                    public_key: path.key.public_key().clone(),
+                    signature: path.sig.clone(),
+                },
+            })
+            .collect(),
+        outputs: vec![
+            TxOut {
+                value: 1,
+                address: Address(Hash512::ZERO),
+            };
+            2
+        ],
+    }
+}
+
+/// The most inputs one two-output transaction can spend within the block
+/// template budget, and the exact bytes each input adds.
+fn capacity(path: &Path, budget: usize) -> (u32, usize) {
+    let per_input = tx_with(path, 2).serialized_size() - tx_with(path, 1).serialized_size();
+    let mut n = ((budget - tx_with(path, 0).serialized_size()) / per_input) as u32;
+    while tx_with(path, n + 1).serialized_size() <= budget {
+        n += 1;
+    }
+    while tx_with(path, n).serialized_size() > budget {
+        n -= 1;
+    }
+    (n, per_input)
+}
+
+/// Median time of one verification, in microseconds.
+fn verify_us(path: &Path, msg: &[u8]) -> f64 {
+    let pk = path.key.public_key();
+    assert!(
+        pk.verify(msg, &path.sig),
+        "{}: the signature must verify",
+        path.name
+    );
+    let mut t: Vec<f64> = (0..41)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            assert!(std::hint::black_box(pk.verify(msg, &path.sig)));
+            start.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    t[t.len() / 2]
+}
+
+#[test]
+#[ignore = "benchmark: run on the hardware being qualified, --release --ignored --nocapture"]
+fn full_mainnet_blocks_by_spend_path() {
+    let params = Params::mainnet();
+    let budget = template_budget(&params);
+    assert_eq!(budget, params.max_block_bytes - TEMPLATE_RESERVE);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let msg = [7u8; 64];
+    let hybrid = KeyPair::from_seed(SigScheme::LmsShake192Hybrid, b"capacity hybrid");
+    let paths = [
+        Path {
+            name: "SLH-DSA-SHAKE-256s",
+            key: KeyPair::from_seed(SigScheme::SlhDsaShake256s, b"capacity 256s"),
+            sig: vec![],
+        },
+        Path {
+            name: "SLH-DSA-SHAKE-192s",
+            key: KeyPair::from_seed(SigScheme::SlhDsaShake192s, b"capacity 192s"),
+            sig: vec![],
+        },
+        Path {
+            name: "hybrid, fallback (192s)",
+            key: KeyPair::from_seed(SigScheme::LmsShake192Hybrid, b"capacity hybrid"),
+            sig: vec![],
+        },
+        Path {
+            name: "hybrid, one-time (LMS)",
+            sig: hybrid.sign_one_time(0, &msg).unwrap(),
+            key: hybrid,
+        },
+    ]
+    .map(|mut p| {
+        if p.sig.is_empty() {
+            p.sig = p.key.sign(&msg);
+        }
+        p
+    });
+    println!(
+        "mainnet, {budget} B template budget, {cores} core(s); PoW check {MAINNET_POW_EVAL_MS} ms a block"
+    );
+    println!(
+        "| Spend path | Bytes per input | Inputs per block (without the budget) | Verify, one | Block, 1 core (without) | Block, {cores} cores |"
+    );
+    println!("|---|---|---|---|---|---|");
+    let mut worst_1 = 0.0f64;
+    for p in &paths {
+        let (by_size, per_input) = capacity(p, budget);
+        let inputs = by_size.min(params.max_block_signatures as u32);
+        let us = verify_us(p, &msg);
+        let pow = MAINNET_POW_EVAL_MS as f64 / 1e3;
+        let one_core = inputs as f64 * us / 1e6 + pow;
+        let unbounded = by_size as f64 * us / 1e6 + pow;
+        let all_cores = inputs as f64 * us / 1e6 / cores as f64 + pow;
+        worst_1 = worst_1.max(one_core);
+        let without = |a: String, b: String| {
+            if inputs < by_size {
+                format!("{a} ({b})")
+            } else {
+                a
+            }
+        };
+        println!(
+            "| {} | {per_input} | {} | {:.0} µs | {} | {all_cores:.1} s |",
+            p.name,
+            without(inputs.to_string(), by_size.to_string()),
+            us,
+            without(format!("{one_core:.1} s"), format!("{unbounded:.1} s")),
+        );
+    }
+    // Relay and storage of full blocks, whatever fills them.
+    let mib = params.max_block_bytes as f64 / (1024.0 * 1024.0);
+    let per_day = 86_400 / params.target_spacing_secs;
+    println!(
+        "full blocks: {mib:.0} MiB each, {per_day} a day: {:.2} GiB a day, {:.0} GiB a year",
+        mib * per_day as f64 / 1024.0,
+        mib * per_day as f64 * 365.0 / 1024.0
+    );
+    for mbit in [10.0, 100.0, 1000.0] {
+        println!(
+            "  one hop at {mbit:.0} Mbit/s: {:.2} s",
+            params.max_block_bytes as f64 * 8.0 / (mbit * 1e6)
+        );
+    }
+    println!(
+        "worst case on one core: {worst_1:.1} s a block (signature budget {})",
+        params.max_block_signatures
+    );
+    // The launch gate (docs/MAINNET.md): a full block of the slowest
+    // spends verifies within a tenth of the block interval on one core.
+    assert!(
+        worst_1 <= params.target_spacing_secs as f64 / 10.0,
+        "{worst_1:.1} s on one core: over a tenth of the block interval"
+    );
+}

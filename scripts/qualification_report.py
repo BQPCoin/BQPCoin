@@ -327,6 +327,26 @@ def seeds_by_network(params_text):
     return seeds
 
 
+def mainnet_genesis(params_text):
+    """Mainnet's genesis status from `bqpcoin params`: "final",
+    "provisional", or None if it isn't stated."""
+    network = None
+    for line in (params_text or "").splitlines():
+        if line and not line.startswith(" "):
+            network = line.strip()
+        m = re.match(r"\s+genesis:\s+(\w+)", line)
+        if m and network == "bqpcoin-main":
+            return m.group(1)
+    return None
+
+
+def is_mainnet_release(version):
+    """Versions 1.0.0 and later (candidates included) are mainnet releases;
+    0.x releases are for the testnet (docs/RELEASE.md)."""
+    m = re.match(r"(\d+)\.", version or "")
+    return bool(m) and int(m.group(1)) >= 1
+
+
 def build_report(
     dist,
     checks=None,
@@ -371,6 +391,14 @@ def build_report(
         one = False
     ci_ok, ci_lines, ci_problems = check_ci(checks, commit, required, ignore) if commit else (False, [], ["no single commit to check CI for"])
     failures += ci_problems
+    genesis = mainnet_genesis(params_text)
+    mainnet = is_mainnet_release(version)
+    genesis_ok = not mainnet or genesis == "final"
+    if not genesis_ok:
+        failures.append(
+            f"version {version} is a mainnet release (1.0.0 or later), but mainnet's genesis is "
+            f"{genesis or 'not stated (params not read)'}: set its launch-day values first (docs/MAINNET.md)"
+        )
 
     files_ok = bool(bins) and not missing and all(b["files_ok"] for b in bins.values())
     reproduced = bool(bins) and all(b["reproduced"] for b in bins.values())
@@ -423,6 +451,11 @@ def build_report(
            if expect_version else ""),
     )
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
+    item(
+        genesis_ok,
+        f"Mainnet genesis: {genesis or 'not stated'}"
+        + ("; a mainnet release needs it final" if mainnet else "; this is a testnet release (0.x), which doesn't need it"),
+    )
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
     test_seeds = seeds_by_network(params_text).get("bqpcoin-testnet-1")
@@ -436,8 +469,8 @@ def build_report(
         + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if test_seeds == 0 else ".")
     )
     lines.append(
-        "- [ ] **Scope**: a testnet release. Mainnet is not launched (its genesis target, the launch difficulty, is open, "
-        "ARCHITECTURE §4 and §8), and BTC claims stay disabled."
+        "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
+        "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
     )
     lines.append("- [ ] **Open problems** (ARCHITECTURE §8) reviewed for anything this release changes.")
     if failures:
@@ -475,13 +508,32 @@ def selftest():
         }
 
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
-    params = "bqpcoin-main\n  default seeds:     0\nbqpcoin-testnet-1\n  default seeds:     2\n"
+    params = (
+        "bqpcoin-main\n  default seeds:     0\n  genesis:           provisional (launch-day value not set)\n"
+        "bqpcoin-testnet-1\n  default seeds:     2\n  genesis:           fixed\n"
+    )
     arm = "bqpcoin-0.1.0-aarch64-linux"
     with tempfile.TemporaryDirectory() as t:
         good = make(os.path.join(t, "good"))
         md, fails = build_report(good, green, params)
         assert fails == [], fails
-        assert md.count("- [x]") == 4 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert md.count("- [x]") == 5 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert "Mainnet genesis: provisional; this is a testnet release" in md, md
+        # A mainnet release (1.0.0 or later, candidates too) needs a final
+        # mainnet genesis.
+        assert mainnet_genesis(params) == "provisional" and mainnet_genesis("") is None
+        assert [is_mainnet_release(v) for v in ("0.9.9", "1.0.0", "1.0.0-rc.1", "2.3.0", None)] == [False, True, True, True, False]
+        for version, stated, ok in (
+            ("1.0.0", params, False),
+            ("1.0.0-rc.1", params, False),
+            ("1.0.0", params.replace("provisional (launch-day value not set)", "final"), True),
+            ("1.0.0", "", False),
+        ):
+            d = make(os.path.join(t, f"main-{version}-{ok}"), version=version)
+            md_m, fails_m = build_report(d, green, stated)
+            mainnet_fail = [f for f in fails_m if "mainnet release" in f]
+            assert bool(mainnet_fail) != ok, (version, fails_m)
+            assert ("- [x] Mainnet genesis: final" in md_m) == ok, md_m
         assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 

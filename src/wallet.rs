@@ -65,6 +65,13 @@ pub enum WalletError {
         inputs: usize,
     },
     Partial(PartialError),
+    /// The payment would carry more signatures (one per input) than a
+    /// block may (consensus, [`crate::params::Params::max_block_signatures`]),
+    /// found before anything is signed: consolidate first.
+    TooManyInputs {
+        inputs: usize,
+        limit: usize,
+    },
 }
 
 impl From<crate::store::StoreError> for WalletError {
@@ -85,6 +92,11 @@ impl std::fmt::Display for WalletError {
                 f,
                 "a payment from {inputs} inputs would be up to {bytes} bytes, more than a block \
                  template's {limit}: consolidate smaller coins first (pay yourself in parts)"
+            ),
+            WalletError::TooManyInputs { inputs, limit } => write!(
+                f,
+                "a payment from {inputs} inputs would carry {inputs} signatures, more than a \
+                 block's {limit}: consolidate smaller coins first (pay yourself in parts)"
             ),
             e => write!(f, "{e:?}"),
         }
@@ -125,6 +137,8 @@ pub(crate) struct ChainSnapshot {
     wallet: crate::hash::Hash512,
     chain_id: crate::hash::Hash512,
     budget: usize,
+    /// The block signature budget (one signature per key input).
+    max_signatures: usize,
     /// Per stateful key (by one-time key ID): the leaves read, `from..to`,
     /// starting at the signing state's next leaf, just enough to find as
     /// many unrecorded leaves as the signing could use.
@@ -1153,6 +1167,7 @@ impl Wallet {
             wallet: self.id(),
             chain_id: *chain.chain_id(),
             budget: crate::miner::template_budget(chain.params()),
+            max_signatures: chain.params().max_block_signatures,
             windows: HashMap::new(),
             used: HashSet::new(),
             hook: None,
@@ -1630,6 +1645,14 @@ impl Wallet {
             || !tx.inputs.iter().zip(&idxs).all(own)
         {
             return Err(WalletError::DraftMismatch);
+        }
+        // One signature per input: over the block budget, it could never be
+        // mined. Refused before any leaf is planned or reserved.
+        if idxs.len() > snap.max_signatures {
+            return Err(WalletError::TooManyInputs {
+                inputs: idxs.len(),
+                limit: snap.max_signatures,
+            });
         }
         let scheme = |idx: &u32| self.pubs[idx].scheme;
         // The fast path: every signature at its scheme's longest (a hybrid
