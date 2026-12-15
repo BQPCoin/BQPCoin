@@ -98,8 +98,12 @@ the draft:
   (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse
   and are pinned). With none, the release notes must tell operators to pass
   `--seed`.
-* **Scope.** A testnet release: mainnet's genesis target (launch
-  difficulty) is open (ARCHITECTURE §4; §8), and BTC claims stay disabled.
+* **Scope.** A testnet release (0.x): mainnet's parameters are frozen but
+  its genesis time and message are launch-day values (docs/MAINNET.md),
+  and BTC claims stay disabled. A mainnet release (1.0.0 and later) asks
+  for mainnet seeds instead; the launch release (1.0.0 and its
+  candidates) also asks for its publication sign-offs (docs/MAINNET.md,
+  "Launch gates").
 * **Open problems** (ARCHITECTURE §8) reviewed for anything the release
   changes.
 

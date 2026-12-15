@@ -203,11 +203,35 @@ fn full_mainnet_blocks_by_spend_path() {
     let pow = MAINNET_POW_EVAL_MS as f64 / 1e3;
     let mix_1 = worst_mix.0 + pow;
     println!(
-        "worst mix within both limits: {} — {mix_1:.1} s on one core, {:.1} s on {cores}",
+        "worst pairwise mix (integer input counts): {} — {mix_1:.1} s on one core, {:.1} s on {cores}",
         worst_mix.1,
         worst_mix.0 / cores as f64 + pow
     );
-    worst_1 = worst_1.max(mix_1);
+    // An upper bound over any mix of any number of paths: the linear
+    // relaxation (fractional input counts) is maximised at a vertex where
+    // at most two paths are used, so checking each single path and each
+    // pair with both limits binding bounds every integer mix too.
+    let room = (budget - base) as f64;
+    let cap = limit as f64;
+    let mut bound = 0.0f64;
+    for (i, &(bi, ti)) in costs.iter().enumerate() {
+        bound = bound.max(ti * cap.min(room / bi as f64));
+        for &(bj, tj) in costs.iter().skip(i + 1) {
+            if bi != bj {
+                let ni = (room - bj as f64 * cap) / (bi as f64 - bj as f64);
+                let nj = cap - ni;
+                if (0.0..=cap).contains(&ni) && nj >= 0.0 {
+                    bound = bound.max(ni * ti + nj * tj);
+                }
+            }
+        }
+    }
+    let bound_1 = bound + pow;
+    println!(
+        "upper bound, any mix (fractional input counts): {bound_1:.1} s on one core, {:.1} s on {cores}",
+        bound / cores as f64 + pow
+    );
+    worst_1 = worst_1.max(mix_1).max(bound_1);
     // Relay and storage of full blocks, whatever fills them.
     let mib = params.max_block_bytes as f64 / (1024.0 * 1024.0);
     let per_day = 86_400 / params.target_spacing_secs;
@@ -223,7 +247,7 @@ fn full_mainnet_blocks_by_spend_path() {
         );
     }
     println!(
-        "projected worst case on one core: {worst_1:.1} s a block (signature budget {})",
+        "projected bound on one core: {worst_1:.1} s a block (signature budget {})",
         params.max_block_signatures
     );
     // A projection, not the launch gate itself: signature checks (one

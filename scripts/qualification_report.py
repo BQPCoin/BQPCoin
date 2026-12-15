@@ -349,6 +349,12 @@ def is_mainnet_release(version):
     return bool(m) and int(m.group(1)) >= 1
 
 
+def is_launch_release(version):
+    """The mainnet launch release itself: 1.0.0 and its candidates. Later
+    mainnet releases (1.0.1, 1.1.0, 2.0.0) keep the launched genesis."""
+    return bool(re.fullmatch(r"1\.0\.0(-[0-9A-Za-z.-]+)?", version or ""))
+
+
 def build_report(
     dist,
     checks=None,
@@ -395,6 +401,7 @@ def build_report(
     failures += ci_problems
     genesis, genesis_time = mainnet_genesis(params_text)
     mainnet = is_mainnet_release(version)
+    launch = is_launch_release(version)
     # The release's own commit time (every binary records it): a launch
     # whose genesis isn't after it is stale, whenever this report runs.
     epochs = {b.get("source_date_epoch") for b in bins.values()}
@@ -405,7 +412,7 @@ def build_report(
             f"version {version} is a mainnet release (1.0.0 or later), but mainnet's genesis is "
             f"{genesis or 'not stated (params not read)'}: set its launch-day values first (docs/MAINNET.md)"
         )
-    elif mainnet and (genesis_time is None or commit_time is None or genesis_time <= commit_time):
+    elif launch and (genesis_time is None or commit_time is None or genesis_time <= commit_time):
         genesis_ok = False
         failures.append(
             f"mainnet's final genesis time ({genesis_time}) must be after the release commit's time "
@@ -467,7 +474,8 @@ def build_report(
         genesis_ok,
         f"Mainnet genesis: {genesis or 'not stated'}"
         + (f" (time {genesis_time})" if genesis_time else "")
-        + ("; a mainnet release needs it final and after its commit's time" if mainnet
+        + ("; the launch release needs it final and after its commit's time" if launch
+           else "; a mainnet release needs it final (the launched genesis)" if mainnet
            else "; this is a testnet release (0.x), which doesn't need it"),
     )
     lines += ci_lines
@@ -487,11 +495,17 @@ def build_report(
         "`scripts/evidence.py report` passes on the collected evidence. Link the report here."
     )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
-    if mainnet:
+    if launch:
         lines.append(seed_line("Mainnet", main_seeds))
         lines.append(
-            "- [ ] **Scope**: the mainnet launch release. Its launch gates (docs/MAINNET.md, \"Launch gates\") are "
-            "signed off, the genesis was disclosed as the launch procedure says, and BTC claims stay disabled."
+            "- [ ] **Scope**: the mainnet launch release. Its publication sign-offs (docs/MAINNET.md, \"Launch "
+            "gates\") are done, the public disclosure interval is announced, and BTC claims stay disabled."
+        )
+    elif mainnet:
+        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(
+            "- [ ] **Scope**: a mainnet release after launch. The launched genesis is unchanged "
+            "(`LAUNCHED_GENESIS` in tests/mainnet.rs), and any consensus change is a documented upgrade."
         )
     else:
         lines.append(seed_line("Testnet", test_seeds))
@@ -550,6 +564,8 @@ def selftest():
         # mainnet genesis.
         assert mainnet_genesis(params) == ("provisional", None) and mainnet_genesis("") == (None, None)
         assert [is_mainnet_release(v) for v in ("0.9.9", "1.0.0", "1.0.0-rc.1", "2.3.0", None)] == [False, True, True, True, False]
+        assert [is_launch_release(v) for v in ("1.0.0", "1.0.0-rc.2", "1.0.1", "1.1.0-rc.1", "10.0.0", None)] == [
+            True, True, False, False, False, False]
         # The release commit's time is 1,800,000,000; a final genesis must
         # come after it, whenever the report runs.
         final = lambda t: params.replace("provisional (launch-day value not set)", f"final (time {t})").replace(
@@ -561,18 +577,28 @@ def selftest():
             ("1.0.0", final(1_800_000_000), False),  # not after the commit
             ("1.0.0", final(1_700_000_000), False),  # a stale launch
             ("1.0.0", "", False),
+            # After launch: committed after the genesis, same identity.
+            ("1.0.1", final(1_800_000_100), True),
+            ("1.1.0-rc.1", final(1_800_000_100), True),
+            ("2.0.0", final(1_800_000_100), True),
+            ("1.0.1", params, False),  # still needs a final genesis
         ):
-            d = make(os.path.join(t, f"main-{version}-{ok}-{len(stated)}-{stated[-40:].count('1')}"), version=version, epoch=1_800_000_000)
+            launch_release = is_launch_release(version)
+            epoch = 1_800_000_000 if launch_release else 1_800_000_200
+            d = make(os.path.join(t, f"main-{version}-{ok}-{len(stated)}-{stated[-40:].count('1')}"), version=version, epoch=epoch)
             md_m, fails_m = build_report(d, green, stated)
             genesis_fail = [f for f in fails_m if "mainnet release" in f or "genesis time" in f]
             assert bool(genesis_fail) != ok, (version, stated, fails_m)
             assert ("- [x] Mainnet genesis: final" in md_m) == ok, md_m
             if ok:
-                # A mainnet release asks for mainnet's seeds and launch scope,
-                # and still the hosted rehearsal; never the testnet's sign-off.
+                # A mainnet release asks for mainnet's seeds and still the
+                # hosted rehearsal, never the testnet's sign-off; only the
+                # launch release asks for the launch scope.
                 assert "**Mainnet seeds**: 3 default seed(s)" in md_m, md_m
-                assert "the mainnet launch release" in md_m and "a testnet release" not in md_m, md_m
+                assert "a testnet release" not in md_m, md_m
                 assert "**Testnet seeds**" not in md_m and "Hosted testnet rehearsal" in md_m, md_m
+                assert ("the mainnet launch release" in md_m) == launch_release, md_m
+                assert ("a mainnet release after launch" in md_m) == (not launch_release), md_m
         # A testnet release keeps the testnet sign-off.
         assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
         assert hashlib.sha256(b"binary for x86_64").hexdigest() in md

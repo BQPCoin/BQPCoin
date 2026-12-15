@@ -85,9 +85,11 @@ projection**.
   time to verify one signature.
 * **What it projects.** Full-block verification on one core and on all
   cores (a block's signatures are verified in parallel chunks, one per
-  core). It also searches every mix of two spend paths for the worst block
-  that fits both limits. Each figure includes the block's PoW check
-  (~176 ms, an estimate).
+  core). It searches every pair of spend paths for the worst block that
+  fits both limits with whole input counts, and computes an upper bound
+  over any mix of paths, with fractional counts allowed. The projected
+  bound it asserts is the larger. Each figure includes the block's PoW
+  check (~176 ms, an estimate).
 * **What it leaves out.** It times one signature repeatedly; transaction
   hashing, UTXO work and a cold signature cache aren't in it. The launch
   gate below is an end-to-end run.
@@ -101,7 +103,10 @@ shared, so times vary by about 1.7×):
 | SLH-DSA-192s | 16,345 | 1,026 | 1.3–2.3 ms | 1.5–2.5 s | 0.5–0.8 s |
 | Hybrid, fallback | 16,394 | 1,023 | 1.3–2.3 ms | 1.5–2.5 s | 0.5–0.8 s |
 | Hybrid, one-time | 1,070 | **2,048** (15,675 without the budget) | 1.9–2.9 ms | **4.0–6.1 s** (29.5–46 s without) | 1.1–1.7 s |
-| Worst mix: 505 × 256s + 1,543 × one-time | — | 2,048 | — | **4.1–6.4 s** | 1.1–1.8 s |
+| Worst pairwise mix: 505 × 256s + 1,543 × one-time | — | 2,048 | — | **3.9–6.4 s** | 1.1–1.8 s |
+
+The upper bound over any mix matched the worst pairwise mix to within 0.1 s
+in each run.
 
 **The signature budget.** Without it, a block filled with one-time spends
 held 15,675 signatures: 30–46 s to verify on one core, 7–12 s on four, paid
@@ -135,7 +140,7 @@ by every node before it relays the block. Rules version 10 caps a block at
 for launch nodes, an end-to-end run must show that validating a full block
 takes at most a tenth of the block interval (60 s) on one core. The run
 uses real, distinct, valid inputs, a cold signature cache, real PoW
-verification, and mixed spends including the worst mix above.
+verification, and mixed spends including the worst pairwise mix above.
 * The projection asserts the same bound for signature checks alone, and
   its figures are about a tenth of it.
 * The projection doesn't qualify launch hardware by itself.
@@ -190,36 +195,54 @@ At launch, in one change (the *launch commit*):
    hash, chain ID, consensus digest and network ID all change, and so does
    the signing domain.
 5. Add the launch nodes to `default_seeds`.
-6. Tag 1.0.0 once the launch gates below are signed off.
+6. Tag 1.0.0 once the pre-tag gates below are done. The tag push builds
+   the release, qualifies it and opens a draft; the publication sign-offs
+   follow on that draft (see "Launch gates").
+
+Later mainnet releases (1.0.1, 1.1.0, …) keep the launched genesis: they
+need it final and pinned, and qualification doesn't compare it with their
+commit time (only the launch release, 1.0.0 and its candidates, must be
+committed before its genesis).
 
 ### What the launch does and doesn't guarantee
 
-* **When the genesis becomes knowable.** As soon as the launch commit is
-  public: before the release is built, qualified and tagged, since the
-  release workflow runs from it. From then on anyone can compute the
-  genesis hash and mine on it.
-* **What the dated message guarantees.** Only an earliest time: no work
-  on this genesis can predate the message's date.
-* **What the genesis time doesn't guarantee.** An equal start.
-  * Nodes refuse a header more than 2 hours ahead of their clock
-    (`MAX_FUTURE_BLOCK_TIME`), so blocks timestamped far ahead can't be
-    published early.
-  * But a miner can mine a private chain during the disclosure window,
-    with timestamps from the genesis time on, and publish it at the start.
-    Each block's timestamp only has to exceed the median of the last
-    eleven, and templates use `max(now, next allowed time)`.
+* **The public disclosure interval.** The genesis becomes publicly
+  knowable when the launch commit is pushed: before the release is built,
+  qualified and tagged, since the release workflow runs from it. From then
+  on anyone can compute the genesis hash and mine on it.
+* **Earlier access is a trust assumption.** Whoever chooses the final time
+  and message can know them before the push, and a Git commit's timestamp
+  doesn't attest when anyone first saw them. To keep that window short,
+  take the message from a public event as close to the push as practical
+  (a headline of the day, a beacon value). Those who choose it are trusted
+  not to mine before disclosing it.
+* **What the dated message guarantees.** Only an earliest time: no work on
+  this genesis can predate the message's date.
+* **What the genesis time doesn't guarantee.** An equal start, or even a
+  start at that time.
+  * Nodes accept a header up to 2 hours ahead of their clock
+    (`MAX_FUTURE_BLOCK_TIME`). So block 1 can be accepted up to 2 hours
+    before the announced start: at T − 1 h, a block timestamped T + 1 s
+    passes both time checks for a genesis at T.
+  * A miner can also mine a private chain during the disclosure interval,
+    with timestamps from the genesis time on, and publish it then. Each
+    block's timestamp only has to exceed the median of the last eleven,
+    and templates use `max(now, next allowed time)`.
   * ASERT, anchored at block 1, makes blocks that get ahead of the
     schedule harder (the target halves for every 12 hours ahead). That
     raises the cost of a long private chain but doesn't prevent a head
     start.
-* **The guarantee, then.** A head start bounded by the disclosure window:
-  the time from the launch commit's publication to the announced start,
-  and whatever work the miners present had during it.
-  * The release pipeline sets the window's floor: CI, the reproducible
-    builds and qualification take about 1–2 hours, plus the people
-    signing off.
-  * Keep it as short as the gates allow, state its length in the launch
-    announcement, and publish the release at the announced start.
+* **The guarantee, then.**
+  * For everyone who learns the inputs at disclosure: a head start bounded
+    by the public disclosure interval plus the 2-hour tolerance, and the
+    work the miners present had during it.
+  * For whoever chose the inputs: only what the trust assumption above
+    says.
+  * The release pipeline sets the interval's floor: CI, the reproducible
+    builds and qualification take about 1–2 hours.
+* **Two separate announcements.** When the inputs became public (the
+  launch commit's push, with the commit), and when the binaries are
+  published. Keep the interval as short as the gates allow.
 * **Not built: an equal start at one instant.** That would need a genesis
   input that is unknowable until the start and that every node obtains
   independently. Two possible sources:
@@ -230,18 +253,27 @@ At launch, in one change (the *launch commit*):
   into the release. That is a code change with its own review, not part of
   this freeze.
 
-The testnet and regtest keep their own genesis (`ORIGINAL_GENESIS_MESSAGE`),
-whatever mainnet's becomes.
-
 ## Launch gates (roadmap PR #44)
 
+The release workflow qualifies a release only from a pushed tag, so the
+gates come in two groups.
+
+**Before tagging `v1.0.0`:**
 * The end-to-end full-block validation run on the launch reference
-  hardware, within its gate (see "Block capacity"); the signature-cost
+  hardware, within its gate (see "Block capacity"). The signature-cost
   projection alone doesn't qualify it.
-* The hosted testnet rehearsal (ARCHITECTURE §5c) on the release
-  candidate, with `scripts/evidence.py report` passing.
 * Independent review of the cryptography (docs/REVIEW.md), including
   constant-time testing of the KEM, and of consensus.
-* An independent rebuild of the release binaries.
-* The genesis values set as above, the disclosure window stated in the
-  launch announcement, and the release qualified as 1.0.0.
+* The hosted testnet rehearsal (ARCHITECTURE §5c) on the release
+  candidate's code, with `scripts/evidence.py report` passing.
+* The launch commit: the genesis values set as above, launch seeds added,
+  and the commit pushed. Its push starts the public disclosure interval,
+  so announce it.
+
+**After the tag push, before publishing the draft:**
+* The draft's qualification report passes. That covers both binaries,
+  reproducible, from the tag's commit; CI green; and mainnet's genesis
+  final and after the commit's time.
+* An independent rebuild of the release binaries matches.
+* The report's manual sign-offs, then publication, announced with its
+  time.
