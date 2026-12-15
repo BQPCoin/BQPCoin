@@ -29,11 +29,11 @@
 //!
 //! The public values are the HASH160's five little-endian words. Like the
 //! other claims, the relation is over a 256-bit integer `K` (with `K mod n`
-//! the key), and proving is **not constant-time** in `k`.
+//! the key). The witness is computed in constant time, as for
+//! [`super::claim`].
 
 use std::borrow::Cow;
 
-use num_bigint::BigUint;
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
@@ -75,9 +75,9 @@ const PAD_2: Padding = Padding::Final {
 
 /// HASH160 of the uncompressed public key of `k`, if `k` is a private key.
 pub fn key_hash(k: &[u8; 32]) -> Option<[u8; 20]> {
-    let q = secp256k1::mul(&secp256k1::scalar(k)?, secp256k1::generator())?;
+    let q = secp256k1::public_point(k)?;
     Some(ripemd160::ripemd160_short(&sha256::sha256(
-        &secp256k1::uncompress(&q),
+        &q.uncompressed(),
     )))
 }
 
@@ -203,12 +203,12 @@ fn block_words(bytes: &[u8]) -> [u32; 16] {
 /// HASH160. `h1_override` (tests only) replaces the chaining value block 2
 /// starts from (and the `h1` columns).
 fn trace(
-    k: &BigUint,
+    k: &crypto_bigint::U256,
     h1_override: Option<[u32; 8]>,
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
     let q = secp256k1::fill(&mut v, WIDTH, EC, k, false)?;
-    let enc = secp256k1::uncompress(&q);
+    let enc = q.uncompressed();
     let mut second = [0u8; 64];
     second[0] = enc[64];
     second[1] = 0x80;
@@ -240,7 +240,7 @@ fn trace(
 /// The trace proving knowledge of the private key `k` (0 < k < n).
 pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, None).map(|(t, _)| t)
+    trace(k.as_uint(), None).map(|(t, _)| t)
 }
 
 /// For tests: a trace whose block 2 starts from (and whose `h1` columns
@@ -252,14 +252,14 @@ pub fn trace_with_chaining_value(
     h1: [u32; 8],
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, Some(h1))
+    trace(k.as_uint(), Some(h1))
 }
 
 const STATEMENT: &str = "keyhash/uncompressed";
 
 /// Prove knowledge of a private key whose uncompressed public key has the
 /// HASH160 [`key_hash`]`(k)`, revealing only that hash, bound to `context`,
-/// under the default profile. **Not constant-time** in `k`.
+/// under the default profile. The witness is computed in constant time.
 pub fn prove(k: &[u8; 32], context: &[u8]) -> Result<StarkProof, StarkError> {
     prove_with(&DEFAULT_PROFILE, k, context)
 }
@@ -275,7 +275,7 @@ pub fn prove_with(
         ScalarError::Exceptional => StarkError::Witness("exceptional scalar"),
     };
     let k = secp256k1::scalar(k).ok_or(witness_error(ScalarError::OutOfRange))?;
-    let (trace, hash) = trace(&k, None).map_err(witness_error)?;
+    let (trace, hash) = trace(k.as_uint(), None).map_err(witness_error)?;
     prove_air(
         profile,
         STATEMENT,

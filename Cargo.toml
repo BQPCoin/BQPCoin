@@ -46,6 +46,9 @@ rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Witness generation for the secp256k1 gadget (prover-side big integers).
 num-bigint = "0.4"
+# Constant-time fixed-width integers for the claim prover's secret-dependent
+# secp256k1 arithmetic (src/stark/secp256k1.rs).
+crypto-bigint = { version = "0.7.12", default-features = false }
 # The wallet RPC (JSON over HTTP on loopback) and the wallet file's
 # passphrase key derivation. See src/rpc.rs and src/wallet_file.rs.
 serde_json = "1"

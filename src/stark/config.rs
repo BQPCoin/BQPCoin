@@ -17,9 +17,10 @@
 //!   operating system: a prover whose randomness is predictable leaks its
 //!   witness.
 //! * **Soundness:** FRI parameters come as a [`FriProfile`]. The default,
-//!   [`CONJECTURED_128`], reaches [`TARGET_SECURITY_BITS`] by Plonky3's
-//!   *conjectured* estimate; [`PROVEN_128`] reaches it by the *proven*
-//!   (list-decoding) estimate, with no grinding. Both figures are Plonky3
+//!   [`PROVEN_128`], reaches [`TARGET_SECURITY_BITS`] by Plonky3's *proven*
+//!   (list-decoding) estimate, with no grinding; [`CONJECTURED_128`], the
+//!   default until consensus rules v9, reaches it only by the *conjectured*
+//!   estimate (65 bits proven). Both figures are Plonky3
 //!   estimator results for the FRI-based IOP, with the commitment hash
 //!   credited its post-quantum collision resistance. They are not an
 //!   end-to-end bound against a quantum adversary: the soundness of
@@ -75,7 +76,8 @@ pub struct FriProfile {
 }
 
 /// 128 bits by the conjectured estimate: rate 1/64, 22 queries, **no
-/// grinding**. The default.
+/// grinding** (65 bits by the proven estimate). The default until consensus
+/// rules v9, kept for comparison.
 ///
 /// A proof is almost all trace openings (one row per query, plus two
 /// out-of-domain rows), so its size is close to `width × (8·queries + 80)`
@@ -96,11 +98,11 @@ pub const CONJECTURED_128: FriProfile = FriProfile {
 };
 
 /// 128 bits by the proven (list-decoding) estimate, with no grinding
-/// credited: rate 1/64, 43 queries. A candidate replacement for the
-/// default, tested end to end. It needs 106 hiding mask rows, so it fits a
-/// 128-row trace (see [`FriProfile::max_queries`]). Its claim proofs
-/// (about 1.1-1.4 MB) exceed the default `max_claim_proof_bytes` (1 MiB):
-/// adopting it means raising that limit in the same activation.
+/// credited: rate 1/64, 43 queries. The default since consensus rules v9.
+/// It needs 106 hiding mask rows, so it fits a 128-row trace (see
+/// [`FriProfile::max_queries`]). Its claim proofs are about twice the
+/// size of [`CONJECTURED_128`]'s, so v9 raised `max_claim_proof_bytes` in
+/// the same change.
 pub const PROVEN_128: FriProfile = FriProfile {
     name: "proven-128",
     log_blowup: 6,
@@ -110,7 +112,7 @@ pub const PROVEN_128: FriProfile = FriProfile {
 };
 
 /// The profile claim proofs use unless told otherwise.
-pub const DEFAULT_PROFILE: FriProfile = CONJECTURED_128;
+pub const DEFAULT_PROFILE: FriProfile = PROVEN_128;
 
 impl FriProfile {
     /// The FRI parameters, given the commitment scheme for its layers.

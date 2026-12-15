@@ -739,56 +739,67 @@ fn every_variant_is_claimed_in_one_block() {
     }
 }
 
-/// Every default-profile claim proof fits the consensus size limit. The
-/// candidate `proven-128` profile's proofs don't: at admission they are
-/// refused as too large, before any verification. Raising the limit alone
-/// isn't enough either, since consensus verifies under the default profile
-/// only. Adopting the candidate needs both changes, in one activation.
+/// Consensus rules v9: claims are proven under `proven-128`, and every such
+/// proof fits the raised limit, while the old 1 MiB limit would refuse all
+/// of them before verification. The limit is inclusive. Proofs under the previous default,
+/// `conjectured-128`, are smaller but don't verify: consensus checks
+/// claims under the default profile only, so the profile and the limit had
+/// to change together.
 #[test]
 fn proof_sizes_against_the_consensus_limit() {
     use bqpcoin::params::DEFAULT_MAX_CLAIM_PROOF_BYTES as LIMIT;
-    use bqpcoin::stark::config::PROVEN_128;
+    use bqpcoin::stark::config::{CONJECTURED_128, DEFAULT_PROFILE, PROVEN_128};
+    const OLD_LIMIT: usize = 1024 * 1024;
+    assert_eq!(DEFAULT_PROFILE, PROVEN_128);
     let f = fixture();
     let mut chain = Chain::new(params());
-    let mut raised = params();
-    raised.max_claim_proof_bytes = 2 * LIMIT;
-    let mut raised = Chain::new(raised);
+    let mut old = params();
+    old.max_claim_proof_bytes = OLD_LIMIT;
+    let mut old = Chain::new(old);
     for (i, case) in [(0, f.p2wpkh), (2, f.p2sh), (3, f.p2pkh_uncompressed)] {
         let honest = &claims()[i];
         let len = honest.claim.as_ref().unwrap().proof.len();
+        println!("{:?}: proven-128 {len} bytes", case.variant);
         assert!(len <= LIMIT, "{:?}: {len} > {LIMIT}", case.variant);
-        assert_eq!(raised.check_transaction(honest), Ok(1000));
+        assert!(len > OLD_LIMIT, "{:?}: {len} bytes", case.variant);
+        assert_eq!(chain.check_transaction(honest), Ok(1000));
+        assert_eq!(
+            old.check_transaction(honest),
+            Err(ChainError::ClaimProofTooLarge)
+        );
+        // The limit is inclusive: a proof of exactly the limit is admitted,
+        // one byte over is not.
+        for (limit, expect) in [
+            (len, Ok(1000)),
+            (len - 1, Err(ChainError::ClaimProofTooLarge)),
+        ] {
+            let mut p = params();
+            p.max_claim_proof_bytes = limit;
+            assert_eq!(
+                Chain::new(p).check_transaction(honest),
+                expect,
+                "{:?}: limit {limit}",
+                case.variant
+            );
+        }
 
         let ctx = honest.claim_context(&params().chain_id(), &f.root);
         let ctx = ctx.as_bytes();
         let proof = match case.variant {
-            ClaimVariant::CompressedKey => claim::prove_with(&PROVEN_128, &case.key, ctx),
-            ClaimVariant::NestedP2wpkh => p2sh_p2wpkh::prove_with(&PROVEN_128, &case.key, ctx),
+            ClaimVariant::CompressedKey => claim::prove_with(&CONJECTURED_128, &case.key, ctx),
+            ClaimVariant::NestedP2wpkh => p2sh_p2wpkh::prove_with(&CONJECTURED_128, &case.key, ctx),
             ClaimVariant::UncompressedKey => {
-                p2pkh_uncompressed::prove_with(&PROVEN_128, &case.key, ctx)
+                p2pkh_uncompressed::prove_with(&CONJECTURED_128, &case.key, ctx)
             }
         }
         .unwrap()
         .to_bytes();
-        println!(
-            "{:?}: default {len} bytes, proven-128 {} bytes",
-            case.variant,
-            proof.len()
-        );
-        assert!(
-            proof.len() > LIMIT,
-            "{:?}: {} bytes",
-            case.variant,
-            proof.len()
-        );
-        let mut candidate = honest.clone();
-        candidate.claim.as_mut().unwrap().proof = proof;
-        assert_eq!(
-            chain.check_transaction(&candidate),
-            Err(ChainError::ClaimProofTooLarge)
-        );
+        println!("{:?}: conjectured-128 {} bytes", case.variant, proof.len());
+        assert!(proof.len() < len);
+        let mut previous = honest.clone();
+        previous.claim.as_mut().unwrap().proof = proof;
         assert!(matches!(
-            raised.check_transaction(&candidate),
+            chain.check_transaction(&previous),
             Err(ChainError::BadClaimProof { .. })
         ));
     }

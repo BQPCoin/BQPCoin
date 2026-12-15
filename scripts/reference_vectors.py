@@ -65,7 +65,7 @@ def network(name, time, limit_bits, period, half_life):
               + (bytes([0]) if half_life is None else bytes([1]) + le(half_life, 8))
               + limit + target + le(time, 8)
               + le(16 * 2**20, 8) + le(11, 8) + le(m, 4) * 2
-              + bytes([0]) + le(2**20, 8) + le(8, 4))
+              + bytes([0]) + le(3 * 2**19, 8) + le(9, 4))
     rules = digest('consensus-params/v2', params)
     nid = digest('network-id/v1', cid, rules)
     return {'genesis': genesis.hex(), 'chain_id': cid.hex(),

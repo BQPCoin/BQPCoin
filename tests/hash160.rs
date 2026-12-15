@@ -328,7 +328,7 @@ fn hash160_proof_is_bound_to_hash_context_profile_and_height() {
         "context"
     );
     assert!(
-        hash160::verify_with(&PROVEN_128, &hash, CONTEXT, &proof).is_err(),
+        hash160::verify_with(&CONJECTURED_128, &hash, CONTEXT, &proof).is_err(),
         "profile"
     );
     // A SHA-256 preimage proof is a different statement.
@@ -364,7 +364,7 @@ fn estimate(profile: &FriProfile, degree_bits: usize) -> (usize, usize) {
 /// and checked under each. Sizes and times are printed for the record.
 #[test]
 fn hash160_meets_the_security_targets_under_both_profiles() {
-    assert_eq!(DEFAULT_PROFILE, CONJECTURED_128);
+    assert_eq!(DEFAULT_PROFILE, PROVEN_128);
     let k = preimage(4);
     let hash = hash160::hash160(&k);
     for profile in [CONJECTURED_128, PROVEN_128] {

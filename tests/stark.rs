@@ -241,17 +241,18 @@ fn estimate(profile: &FriProfile, degree_bits: usize, grinding_credit: f64) -> (
     )
 }
 
-/// The default profile reaches the target by the conjectured estimate.
+/// The previous default (until consensus rules v9) reaches the target by
+/// the conjectured estimate, with no grinding to discount.
 #[test]
-fn default_profile_meets_the_conjectured_target() {
-    assert_eq!(DEFAULT_PROFILE, CONJECTURED_128);
-    let proof = prove_preimage(&msg(33, 8), CONTEXT).unwrap();
-    let (conjectured, proven) = estimate(&DEFAULT_PROFILE, proof.0.degree_bits, 1.0);
-    let (grover, _) = estimate(&DEFAULT_PROFILE, proof.0.degree_bits, 0.5);
+fn previous_default_meets_the_conjectured_target() {
+    let profile = CONJECTURED_128;
+    let proof = prove_preimage_with(&profile, &msg(33, 8), CONTEXT).unwrap();
+    let (conjectured, proven) = estimate(&profile, proof.0.degree_bits, 1.0);
+    let (grover, _) = estimate(&profile, proof.0.degree_bits, 0.5);
     println!(
         "{}: Plonky3 estimator: conjectured {conjectured} bits, proven {proven} bits \
          (conjectured {grover} with grinding at half credit)",
-        DEFAULT_PROFILE.name
+        profile.name
     );
     assert!(
         conjectured >= TARGET_SECURITY_BITS,
@@ -286,16 +287,20 @@ fn proven_profile_generates_verifies_and_meets_the_proven_target() {
         proven >= TARGET_SECURITY_BITS,
         "{proven} < {TARGET_SECURITY_BITS}"
     );
+    // The default since consensus rules v9.
+    assert_eq!(bqpcoin::stark::config::DEFAULT_PROFILE, PROVEN_128);
+    verify_preimage(&digest, 33, CONTEXT, &proof).unwrap();
     // A proof only verifies under the profile it was made with.
-    assert!(verify_preimage(&digest, 33, CONTEXT, &proof).is_err());
-    let default = prove_preimage(&m, CONTEXT).unwrap();
-    assert!(verify_preimage_with(&PROVEN_128, &digest, 33, CONTEXT, &default).is_err());
+    let previous = prove_preimage_with(&CONJECTURED_128, &m, CONTEXT).unwrap();
+    assert!(verify_preimage(&digest, 33, CONTEXT, &previous).is_err());
+    assert!(verify_preimage_with(&CONJECTURED_128, &digest, 33, CONTEXT, &proof).is_err());
 }
 
 /// `FriProfile::max_queries` is exactly the pinned hiding PCS's budget: for
 /// this 128-row trace, opened at two points, 54 queries prove and 55 are
-/// refused by Plonky3 itself. The default's 22 queries leave room to double
-/// them (44).
+/// refused by Plonky3 itself. The previous default's 22 queries leave room
+/// to double them (44); `proven-128`, the default since consensus rules v9,
+/// uses 43.
 #[test]
 fn max_queries_matches_the_pinned_hiding_budget() {
     assert_eq!(FriProfile::max_queries(TRACE_HEIGHT, 2), 54);
@@ -430,7 +435,7 @@ fn the_profile_name_alone_separates_proofs() {
     let m = msg(33, 12);
     let digest = sha256_short(&m);
     let renamed = FriProfile {
-        name: "conjectured-128-r64-renamed",
+        name: "proven-128-renamed",
         ..DEFAULT_PROFILE
     };
     let ours = prove_preimage(&m, CONTEXT).unwrap();

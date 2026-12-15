@@ -34,7 +34,8 @@ pub fn verify_claim_proof(
 /// Build a claim transaction for `entry` (with its inclusion `path` in the
 /// snapshot with root `snapshot_root`), proving `variant` for the private
 /// key `k` and paying `outputs`. The fee is `entry.value` minus the
-/// outputs. **Not constant-time** in `k`.
+/// outputs. The proof's witness is computed in constant time
+/// ([`crate::stark::secp256k1`], "Side channels").
 #[allow(clippy::too_many_arguments)]
 pub fn build_claim_tx(
     chain_id: &Hash512,

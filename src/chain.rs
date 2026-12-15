@@ -348,7 +348,27 @@ impl Chain {
     }
 
     /// Construct a chain on any store. Parameters are validated first.
-    pub fn with_store(params: Params, mut store: Box<dyn Store>) -> Result<Self, OpenError> {
+    pub fn with_store(params: Params, store: Box<dyn Store>) -> Result<Self, OpenError> {
+        Self::with_store_rules(params, store, true)
+    }
+
+    /// Open a chain database written under *other* consensus rules (an
+    /// earlier release's): [`import_chain`]'s source, which it only reads.
+    /// Network, genesis and storage format must still match; the rules
+    /// aren't checked, so this stays private. Opening a store can write to
+    /// it (missing tables are created), so `import_chain` only ever opens a
+    /// working copy of the source.
+    fn open_for_import(params: Params, path: &Path) -> Result<Self, OpenError> {
+        params.validate()?;
+        let store = DiskStore::open(path)?;
+        Self::with_store_rules(params, Box::new(store), false)
+    }
+
+    fn with_store_rules(
+        params: Params,
+        mut store: Box<dyn Store>,
+        check_rules: bool,
+    ) -> Result<Self, OpenError> {
         params.validate()?;
         let chain_id = params.chain_id();
         let snapshot = store.load(&chain_id)?;
@@ -395,18 +415,24 @@ impl Chain {
                 chain.active = snap.active;
                 chain.utxo_count = snap.utxo_count;
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
-                if snap.consensus != chain.params.consensus_digest() {
+                if check_rules && snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
                         "chain database was created under different consensus rules or parameters \
                          (for example before a consensus upgrade): move chain.redb aside and \
-                         resync from peers on the same rules; the wallet, its signing state and \
-                         the node identity are separate files and are kept (docs/OPERATING.md, \
-                         \"Consensus upgrades\")"
+                         resync from peers on the same rules, or, when the new rules still accept \
+                         the old chain, rebuild it from the old file with `bqpcoin import-chain`; \
+                         the wallet, its signing state and the node identity are separate files \
+                         and are kept (docs/OPERATING.md, \"Consensus upgrades\")"
                             .into(),
                     )
                     .into());
                 }
                 chain.check_loaded(&ghash)?;
+            }
+            None if !check_rules => {
+                return Err(
+                    StoreError("no chain to import: the source database is empty".into()).into(),
+                );
             }
             None => {
                 // Network, format and consensus commitment are committed
@@ -2016,6 +2042,169 @@ fn verify_signatures(
         cache.insert(k);
     }
     Ok(())
+}
+
+/// What [`import_chain`] rebuilt, checked equal in source and result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportReport {
+    pub height: u32,
+    pub tip: Hash512,
+    pub utxo_digest: Hash512,
+    pub utxos: usize,
+    /// Claimed snapshot entries and used one-time leaves.
+    pub nullifiers: usize,
+}
+
+/// Rebuild a chain database written under earlier consensus rules into a
+/// fresh one under `params`' rules, for an upgrade whose rules still accept
+/// the old chain (docs/OPERATING.md, "Consensus upgrades").
+///
+/// Every block of the source's active chain is submitted to the new
+/// database in order and fully validated under the current rules; a block
+/// they refuse stops the import with its height and the error. At the end
+/// the new tip, height, UTXO digest and count, and nullifier set must equal
+/// the source's.
+///
+/// * **The source is only read.** It is copied to a working file next to
+///   `to`, and only the copy is opened (opening a store can write to it).
+/// * **`to` appears only on success.** The new database is built in a
+///   hidden sibling file, closed, and published with a hard link, which
+///   refuses to replace anything: on a refused block, a mismatch, an error
+///   or an interruption there is no `to` (a crash can leave hidden
+///   `.NAME.import-*` files, which nothing reads), and a retry starts over.
+///   `to` must not exist beforehand.
+///
+/// `progress` is called after each block with (height, source height).
+pub fn import_chain(
+    params: Params,
+    from: &Path,
+    to: &Path,
+    progress: impl FnMut(u32, u32),
+) -> Result<ImportReport, String> {
+    if !from.is_file() {
+        return Err(format!("{}: no such database", from.display()));
+    }
+    if to.exists() {
+        return Err(format!(
+            "{} already exists: import into a new path",
+            to.display()
+        ));
+    }
+    let dir = match to.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = to
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file path", to.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| format!("randomness: {e}"))?;
+    let tag = format!("{}-{:016x}", std::process::id(), u64::from_le_bytes(rnd));
+    /// Removes the working files however the import ends.
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let source = dir.join(format!(".{name}.import-{tag}.source"));
+    let building = dir.join(format!(".{name}.import-{tag}.new"));
+    let _cleanup = Cleanup(vec![source.clone(), building.clone()]);
+    copy_to_private(from, &source)
+        .map_err(|e| format!("copying {} to {}: {e}", from.display(), source.display()))?;
+    // Both stores are closed when this returns.
+    let report = replay(params, from, &source, &building, progress)?;
+    // Publish: a hard link never replaces an existing file.
+    std::fs::hard_link(&building, to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("{} appeared during the import: not replaced", to.display())
+        }
+        _ => format!("publishing {}: {e}", to.display()),
+    })?;
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(report)
+}
+
+/// Copy `from`'s bytes into a new file `to`, created owner read-write
+/// (0600 on Unix) whatever `from`'s permissions are (`fs::copy` would copy
+/// a read-only bit along, and the store can't open a read-only file), and
+/// never over an existing file. Both handles are closed on return.
+fn copy_to_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst = opts.open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
+}
+
+/// [`import_chain`]'s replay, from the working copy `source` of `from`
+/// into `building`.
+fn replay(
+    params: Params,
+    from: &Path,
+    source: &Path,
+    building: &Path,
+    mut progress: impl FnMut(u32, u32),
+) -> Result<ImportReport, String> {
+    let old = Chain::open_for_import(params.clone(), source).map_err(|e| {
+        format!(
+            "opening {} (through its working copy {}): {e}",
+            from.display(),
+            source.display()
+        )
+    })?;
+    let mut new =
+        Chain::open(params, building).map_err(|e| format!("creating the new database: {e}"))?;
+    let top = old.height();
+    for h in 1..=top {
+        let block = old
+            .block_at(h)
+            .ok_or_else(|| format!("the source has no block at height {h}"))?;
+        match new.submit_block(block, None) {
+            Ok(Accepted::NewTip { .. }) => {}
+            Ok(other) => return Err(format!("block {h}: not a new tip ({other:?})")),
+            Err(e) => {
+                return Err(format!("block {h} is invalid under the current rules: {e}"));
+            }
+        }
+        progress(h, top);
+    }
+    let digest = |c: &Chain| {
+        c.try_utxo_digest()
+            .map_err(|e| format!("reading the UTXO set: {e}"))
+    };
+    let report = ImportReport {
+        height: new.height(),
+        tip: new.tip(),
+        utxo_digest: digest(&new)?,
+        utxos: new.utxo_count(),
+        nullifiers: new.nullifiers.len(),
+    };
+    let expected = ImportReport {
+        height: top,
+        tip: old.tip(),
+        utxo_digest: digest(&old)?,
+        utxos: old.utxo_count(),
+        nullifiers: old.nullifiers.len(),
+    };
+    if report != expected || new.nullifiers != old.nullifiers {
+        return Err(format!(
+            "the rebuilt chain differs from the source: rebuilt {report:?}, source {expected:?}"
+        ));
+    }
+    Ok(report)
 }
 
 /// The genesis block. Its single zero-value output pays to an address

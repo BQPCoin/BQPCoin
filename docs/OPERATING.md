@@ -221,8 +221,7 @@ under (the consensus digest), so a binary with other rules refuses it at
 start ("chain database was created under different consensus rules"). And
 nodes on different rules don't connect: the handshake binds the network
 ID, which commits to the rules. So an upgrade such as consensus rules
-version 7 to 8 (ASERT difficulty) is a switch every operator makes
-together.
+version 8 to 9 is a switch every operator makes together.
 
 A database written in an older storage format is refused the same way
 ("unsupported database format"), and moving it aside and resyncing is the
@@ -239,11 +238,13 @@ For a consensus upgrade:
    rollback:
 
    ```bash
-   mv /var/lib/bqpcoin/chain.redb /var/lib/bqpcoin/chain.redb.v7
+   mv /var/lib/bqpcoin/chain.redb /var/lib/bqpcoin/chain.redb.v8
    ```
 
 3. Install the new binary and start it with the same options and the
-   new seeds. It starts a fresh database and syncs the new chain.
+   new seeds. It starts a fresh database and syncs the chain from them:
+   for an upgrade that keeps the chain, the old history comes from a seed
+   that imported it (below).
 
 Everything else in the data directory stays and still works: the wallet
 (`wallet.dat`), its one-time signing state (`wallet.signing-state` and its
@@ -252,21 +253,75 @@ Everything else in the data directory stays and still works: the wallet
 checked again on load, transaction by transaction, so payments spending
 the old chain's outputs drop out.
 
-**Whether the old chain carries over depends on the change.** Version 8
-does not: blocks mined under the window rule don't have ASERT's targets,
-so the new rules start a new chain from the same genesis, and balances on
-the old chain don't exist on the new one (wallet keys do). Because the
-network name and genesis are unchanged, so is the signing domain: a
-payment signed on the old chain could be replayed on the new one where
-the same outputs exist (the same coinbase address at the same height, for
-instance). No network has run version 7 publicly, so version 8 needs no
-more than this; a network that has should pair a chain-restarting
-upgrade with a reset (a new name and genesis, ARCHITECTURE §5c), which
-also changes the signing domain.
+**Whether the old chain carries over depends on the change.**
 
-**Rollback:** stop the node, move the new `chain.redb` aside, put
-`chain.redb.v7` back as `chain.redb`, and start the old binary (with peers
-still on the old rules).
+*Version 8 to 9: the chain carries over, through an import.* Version 9
+changes only how BTC claim proofs are verified (the `proven-128` profile
+and a 1.5 MiB proof limit). Claims are disabled on mainnet and the
+testnet, so every block valid under version 8 is valid under version 9.
+But the old database is refused (it records the version 8 rules), and
+version 8 and 9 nodes don't connect, so a version 9 node that only
+resyncs has nobody to get the old blocks from. At least one operator
+therefore imports the chain before the others resync:
+
+1. On the importing node, stop it and move the database aside (it is the
+   import's source, and the rollback):
+
+   ```bash
+   mv /var/lib/bqpcoin/chain.redb /var/lib/bqpcoin/chain.redb.v8
+   ```
+
+2. Install the version 9 binary and rebuild the database:
+
+   ```bash
+   bqpcoin import-chain --network test --from /var/lib/bqpcoin/chain.redb.v8 --datadir /var/lib/bqpcoin
+   ```
+
+   It submits every block of the old active chain, fully validated under
+   version 9's rules, and stops at the first block they refuse. At the end
+   it checks that the new tip, height, UTXO set (digest and count) and
+   nullifier set equal the old database's, and prints the tip and UTXO
+   digest.
+   * The old database is only read: the import copies it into the data
+     directory and opens only the copy, so a read-only file (or a backup)
+     works, and its bytes don't change. The data directory needs room for
+     the copy and the new database.
+   * `chain.redb` appears only when everything succeeded: the new
+     database is built in a hidden file and published at the end, never
+     over an existing one. A refused block, a mismatch or an interruption
+     leaves no `chain.redb`, so a node can't start on a partial chain,
+     and the import can simply be run again. (A crash can leave hidden
+     `.chain.redb.import-*` files; nothing reads them, and they can be
+     deleted.)
+   * Expect about the PoW check's time per block (some 0.2 s each on
+     mainnet's and the testnet's parameters), plus signatures.
+3. Compare the printed tip and UTXO digest with `bqpcoin rpc
+   gettxoutsetinfo` from before the upgrade (or another importer's), then
+   start the node with its usual options: it is the first version 9 seed.
+4. Every other operator follows the general steps above, with the
+   importing node among their seeds, and syncs the old history from it.
+   Wallets keep their balances; `bqpcoin wallet balances` shows them once
+   the node has caught up.
+
+`tests/import.rs` runs this procedure: it imports an old-rules database
+with `bqpcoin import-chain`, then has a fresh node sync from the imported
+one and checks the balances. Rollback is as below, with `chain.redb.v8`.
+
+*Version 7 to 8: a new chain.* Blocks mined under the window rule don't
+have ASERT's targets, so version 8 started a new chain from the same
+genesis, and
+balances on the old chain don't exist on the new one (wallet keys do).
+Because the network name and genesis are unchanged, so is the signing
+domain: a payment signed on the old chain could be replayed on the new
+one where the same outputs exist (the same coinbase address at the same
+height, for instance). No network has run version 7 publicly, so version
+8 needed no more than this; a network that has should pair a
+chain-restarting upgrade with a reset (a new name and genesis,
+ARCHITECTURE §5c), which also changes the signing domain.
+
+**Rollback:** stop the node, move the new `chain.redb` aside, put the old
+database (`chain.redb.v8`, for instance) back as `chain.redb`, and start
+the old binary (with peers still on the old rules).
 
 ## Hosted testnet rehearsal
 

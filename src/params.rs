@@ -19,7 +19,10 @@ use crate::tx::{Amount, COIN};
 /// v8: a retarget rule per network ([`Retarget`]): ASERT for mainnet and
 ///     the testnet, the window rule for regtest; mainnet's floor 16 times
 ///     below launch difficulty.
-pub const CONSENSUS_RULES_VERSION: u32 = 8;
+/// v9: claim proofs under the `proven-128` FRI profile (128 bits by the
+///     proven estimate), with [`DEFAULT_MAX_CLAIM_PROOF_BYTES`] raised for
+///     their size in the same change.
+pub const CONSENSUS_RULES_VERSION: u32 = 9;
 
 /// How each block's target is set. Committed in
 /// [`Params::consensus_digest`].
@@ -40,12 +43,13 @@ pub enum Retarget {
 /// Mainnet's ASERT half-life: 12 hours (ARCHITECTURE §4, "ASERT").
 pub const MAINNET_ASERT_HALF_LIFE_SECS: u64 = 12 * 3600;
 
-/// The default ceiling on a claim's proof. The default-profile claim
-/// proofs measure about 0.66-0.85 MB, so this leaves room without letting
-/// one transaction take a block. A profile with larger proofs (such as
-/// `proven-128`, about 1.1-1.4 MB) needs this raised in the same
-/// activation, or every claim under it is refused before verification.
-pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 1024 * 1024;
+/// The default ceiling on a claim's proof: 1.5 MiB. Claim proofs under the
+/// `proven-128` profile (consensus rules v9) measure 1.12-1.43 MB (the
+/// largest, P2SH-P2WPKH, up to 1,427,224 bytes), so this leaves about 10%
+/// headroom without letting one transaction take a block: a 16 MiB block
+/// holds about 11 of the largest. It was 1 MiB under `conjectured-128`
+/// (0.66-0.85 MB proofs); the profile and the limit changed together.
+pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 3 * 512 * 1024;
 
 /// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.
 /// Saturates at `u128::MAX`. Panics if `c == 0`.

@@ -23,11 +23,11 @@
 //!
 //! The public values are the script hash's five little-endian words. Like
 //! [`super::claim`], the relation is over a 256-bit integer `K` (with
-//! `K mod n` the key), and proving is **not constant-time** in `k`.
+//! `K mod n` the key). The witness is computed in constant time, as for
+//! [`super::claim`].
 
 use std::borrow::Cow;
 
-use num_bigint::BigUint;
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
@@ -157,7 +157,7 @@ impl<AB: AirBuilder> Air<AB> for ScriptHashAir {
 /// script hash. `key_hash_override` (tests only) replaces the key hash
 /// written to the link and the script.
 fn trace(
-    k: &BigUint,
+    k: &crypto_bigint::U256,
     key_hash_override: Option<[u8; 20]>,
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
@@ -177,7 +177,7 @@ fn trace(
 /// The trace proving knowledge of the private key `k` (0 < k < n).
 pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, None).map(|(t, _)| t)
+    trace(k.as_uint(), None).map(|(t, _)| t)
 }
 
 /// For tests: a trace whose link and script carry `key_hash` instead of the
@@ -189,14 +189,14 @@ pub fn trace_with_key_hash(
     key_hash: [u8; 20],
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, Some(key_hash))
+    trace(k.as_uint(), Some(key_hash))
 }
 
 const STATEMENT: &str = "scripthash/p2sh-p2wpkh";
 
 /// Prove knowledge of a private key whose P2SH-P2WPKH script hash is
 /// [`script_hash`]`(k)`, revealing only that hash, bound to `context`, under
-/// the default profile. **Not constant-time** in `k`.
+/// the default profile. The witness is computed in constant time.
 pub fn prove(k: &[u8; 32], context: &[u8]) -> Result<StarkProof, StarkError> {
     prove_with(&DEFAULT_PROFILE, k, context)
 }
@@ -212,7 +212,7 @@ pub fn prove_with(
         ScalarError::Exceptional => StarkError::Witness("exceptional scalar"),
     };
     let k = secp256k1::scalar(k).ok_or(witness_error(ScalarError::OutOfRange))?;
-    let (trace, hash) = trace(&k, None).map_err(witness_error)?;
+    let (trace, hash) = trace(k.as_uint(), None).map_err(witness_error)?;
     prove_air(
         profile,
         STATEMENT,

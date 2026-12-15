@@ -108,9 +108,7 @@ fn honest_traces_satisfy_every_constraint() {
 fn the_chaining_value_binds_the_two_blocks() {
     let k = key(4);
     // Block 1's real output, then one bit changed.
-    let enc = secp256k1::uncompress(
-        &secp256k1::mul(&secp256k1::scalar(&k).unwrap(), secp256k1::generator()).unwrap(),
-    );
+    let enc = secp256k1::public_point(&k).unwrap().uncompressed();
     let block1: [u32; 16] =
         std::array::from_fn(|j| u32::from_be_bytes(enc[4 * j..4 * j + 4].try_into().unwrap()));
     let mut h1 = bqpcoin::stark::sha256::compress_block(&block1, &bqpcoin::stark::sha256::IV);
@@ -165,11 +163,7 @@ fn the_last_byte_of_y_is_bound_on_its_own() {
     use p2pkh_uncompressed::cols::{EC, H1, RMD, SHA2};
     let one = scalar_bytes(&BigUint::from(1u32));
     let thirty_two = scalar_bytes(&BigUint::from(32u32));
-    let enc = |k: &[u8; 32]| {
-        secp256k1::uncompress(
-            &secp256k1::mul(&secp256k1::scalar(k).unwrap(), secp256k1::generator()).unwrap(),
-        )
-    };
+    let enc = |k: &[u8; 32]| secp256k1::public_point(k).unwrap().uncompressed();
     let (e1, e32) = (enc(&one), enc(&thirty_two));
     assert_eq!((e1[64], e32[64]), (0xb8, 0xb9));
     let block1: [u32; 16] =
@@ -257,8 +251,7 @@ fn proves_and_verifies_and_is_bound_to_its_statement() {
     let mut proof = StarkProof::from_bytes(bytes).unwrap();
     p2pkh_uncompressed::verify(hash, CONTEXT, &proof).unwrap();
     assert!(!bytes.windows(32).any(|w| w == k));
-    let pt = secp256k1::mul(&secp256k1::scalar(k).unwrap(), secp256k1::generator()).unwrap();
-    let enc = secp256k1::uncompress(&pt);
+    let enc = secp256k1::public_point(k).unwrap().uncompressed();
     assert!(!bytes.windows(32).any(|w| w == &enc[1..33]), "x appears");
     let mut wrong = *hash;
     wrong[9] ^= 1;
@@ -271,7 +264,7 @@ fn proves_and_verifies_and_is_bound_to_its_statement() {
         "context"
     );
     assert!(
-        p2pkh_uncompressed::verify_with(&PROVEN_128, hash, CONTEXT, &proof).is_err(),
+        p2pkh_uncompressed::verify_with(&CONJECTURED_128, hash, CONTEXT, &proof).is_err(),
         "profile"
     );
     // The compressed-key claim is a different statement, both ways.

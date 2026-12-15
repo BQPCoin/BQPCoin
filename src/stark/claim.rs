@@ -41,9 +41,10 @@
 //!
 //! # Side channels
 //!
-//! Proving is **not constant-time** in the private key (see
-//! [`super::secp256k1`]). Side-channel hardening is a prerequisite before
-//! real wallet keys are used.
+//! The witness behind a proof (the key's scalar multiplication, its
+//! encoding and the HASH160 trace) is computed in constant time; see
+//! [`super::secp256k1`], "Side channels", for what that covers and what it
+//! doesn't (the STARK prover's own field arithmetic).
 
 use std::borrow::Cow;
 
@@ -157,7 +158,7 @@ pub(crate) fn eval<AB: AirBuilder>(
 /// The trace proving knowledge of the private key `k` (0 < k < n).
 pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, false).map(|(t, _)| t)
+    trace(k.as_uint(), false).map(|(t, _)| t)
 }
 
 /// For tests: like [`generate_trace`], but an addition of two equal points
@@ -166,7 +167,7 @@ pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> 
 #[doc(hidden)]
 pub fn trace_with_forced_doublings(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
     let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
-    trace(&k, true).map(|(t, _)| t)
+    trace(k.as_uint(), true).map(|(t, _)| t)
 }
 
 /// For tests: the trace for any 256-bit integer, without the private-key
@@ -176,12 +177,12 @@ pub fn trace_with_forced_doublings(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, 
 pub fn trace_without_range_check(
     k: &[u8; 32],
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
-    trace(&num_bigint::BigUint::from_bytes_be(k), false)
+    trace(&crypto_bigint::U256::from_be_slice(k), false)
 }
 
 /// The trace and the HASH160 of `k·G`, from a single scalar multiplication.
 fn trace(
-    k: &num_bigint::BigUint,
+    k: &crypto_bigint::U256,
     force_doublings: bool,
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
@@ -196,11 +197,11 @@ pub(crate) fn fill(
     values: &mut [Val],
     stride: usize,
     offset: usize,
-    k: &num_bigint::BigUint,
+    k: &crypto_bigint::U256,
     force_doublings: bool,
 ) -> Result<[u8; 20], ScalarError> {
     let q = secp256k1::fill(values, stride, offset + EC, k, force_doublings)?;
-    let key = secp256k1::compress(&q);
+    let key = q.compressed();
     hash160::fill(values, stride, offset + HASH, &key);
     Ok(hash160::hash160(&key))
 }
@@ -209,8 +210,8 @@ const STATEMENT: &str = "keyhash/compressed";
 
 /// Prove knowledge of a private key whose compressed public key has the
 /// HASH160 [`key_hash`]`(k)`, revealing only that hash, bound to `context`,
-/// under the default profile. **Not constant-time** in `k` (see the module
-/// docs).
+/// under the default profile. The witness is computed in constant time
+/// (see the module docs).
 pub fn prove(k: &[u8; 32], context: &[u8]) -> Result<StarkProof, StarkError> {
     prove_with(&DEFAULT_PROFILE, k, context)
 }
@@ -227,7 +228,7 @@ pub fn prove_with(
     };
     let k = secp256k1::scalar(k).ok_or(witness_error(ScalarError::OutOfRange))?;
     // One scalar multiplication gives both the trace and the hash.
-    let (trace, hash) = trace(&k, false).map_err(witness_error)?;
+    let (trace, hash) = trace(k.as_uint(), false).map_err(witness_error)?;
     prove_air(
         profile,
         STATEMENT,

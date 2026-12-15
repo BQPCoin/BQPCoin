@@ -32,6 +32,10 @@ USAGE:
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
+    bqpcoin import-chain --from OLD_DB --datadir DIR [--network regtest|test|test-rehearsal|main]
+                   (after a consensus upgrade whose rules still accept the old chain:
+                   rebuild DIR/chain.redb from a database the previous release wrote,
+                   validating every block; docs/OPERATING.md, \"Consensus upgrades\")
 
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
@@ -108,6 +112,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("node") => return run_node(&args[1..]),
+        Some("import-chain") => return import_chain(&args[1..]),
         Some(c @ ("rpc" | "wallet" | "send" | "descriptor" | "partial" | "claim")) => {
             return client::run(c, &args[1..]);
         }
@@ -1456,6 +1461,57 @@ fn install_stop_signals() {
 /// Elsewhere, only the `stop` RPC stops a node cleanly.
 #[cfg(not(target_os = "linux"))]
 fn install_stop_signals() {}
+
+/// `bqpcoin import-chain`: rebuild a chain database written under the
+/// previous consensus rules (see [`bqpcoin::chain::import_chain`]).
+fn import_chain(args: &[String]) {
+    let mut params = Params::regtest();
+    let (mut from, mut datadir) = (None, None);
+    let mut seen = std::collections::HashSet::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !seen.insert(a.clone()) {
+            arg_error(format!("import-chain: {a} given twice"));
+        }
+        let mut val = || it.next().cloned().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--network" => params = Params::by_name(&val()).unwrap_or_else(|| usage()),
+            "--from" => from = Some(std::path::PathBuf::from(val())),
+            "--datadir" => datadir = Some(std::path::PathBuf::from(val())),
+            other => arg_error(format!("import-chain: unknown option {other}")),
+        }
+    }
+    let from = from.unwrap_or_else(|| arg_error("import-chain: --from OLD_DB is required"));
+    let datadir = datadir.unwrap_or_else(|| arg_error("import-chain: --datadir DIR is required"));
+    let to = datadir.join(bqpcoin::net::node::CHAIN_DB_FILE);
+    if let Err(e) = std::fs::create_dir_all(&datadir) {
+        eprintln!("import-chain: {}: {e}", datadir.display());
+        std::process::exit(1);
+    }
+    let started = std::time::Instant::now();
+    let mut last = std::time::Instant::now();
+    let result = bqpcoin::chain::import_chain(params, &from, &to, |h, top| {
+        if h == top || last.elapsed().as_secs() >= 10 {
+            eprintln!("import-chain: block {h} of {top}");
+            last = std::time::Instant::now();
+        }
+    });
+    match result {
+        Ok(r) => println!(
+            "imported {} blocks in {:.0} s\ntip {}\nutxo digest {} ({} outputs)\nnullifiers {}",
+            r.height,
+            started.elapsed().as_secs_f64(),
+            r.tip.to_hex(),
+            r.utxo_digest.to_hex(),
+            r.utxos,
+            r.nullifiers
+        ),
+        Err(e) => {
+            eprintln!("import-chain: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 
 fn run_node(args: &[String]) {
     use bqpcoin::net::node::{Node, NodeConfig};
