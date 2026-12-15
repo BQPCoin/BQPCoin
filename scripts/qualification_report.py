@@ -345,14 +345,16 @@ def mainnet_genesis(params_text):
 def is_mainnet_release(version):
     """Versions 1.0.0 and later (candidates included) are mainnet releases;
     0.x releases are for the testnet (docs/RELEASE.md)."""
-    m = re.match(r"(\d+)\.", version or "")
+    m = re.match(r"(\d+)\.", (version or "").partition("+")[0])
     return bool(m) and int(m.group(1)) >= 1
 
 
 def is_launch_release(version):
     """The mainnet launch release itself: 1.0.0 and its candidates. Later
     mainnet releases (1.0.1, 1.1.0, 2.0.0) keep the launched genesis."""
-    return bool(re.fullmatch(r"1\.0\.0(-[0-9A-Za-z.-]+)?", version or ""))
+    # Build metadata (`+…`) doesn't change which release it is; only the
+    # classification ignores it (tag and artifact names stay exact).
+    return bool(re.fullmatch(r"1\.0\.0(-[0-9A-Za-z.-]+)?", (version or "").partition("+")[0]))
 
 
 def build_report(
@@ -566,6 +568,8 @@ def selftest():
         assert [is_mainnet_release(v) for v in ("0.9.9", "1.0.0", "1.0.0-rc.1", "2.3.0", None)] == [False, True, True, True, False]
         assert [is_launch_release(v) for v in ("1.0.0", "1.0.0-rc.2", "1.0.1", "1.1.0-rc.1", "10.0.0", None)] == [
             True, True, False, False, False, False]
+        assert [is_launch_release(v) for v in ("1.0.0+build.1", "1.0.0-rc.1+build.1", "1.0.1+build.1")] == [True, True, False]
+        assert is_mainnet_release("1.0.1+build.1") and not is_mainnet_release("0.9.0+build.1")
         # The release commit's time is 1,800,000,000; a final genesis must
         # come after it, whenever the report runs.
         final = lambda t: params.replace("provisional (launch-day value not set)", f"final (time {t})").replace(
@@ -582,6 +586,11 @@ def selftest():
             ("1.1.0-rc.1", final(1_800_000_100), True),
             ("2.0.0", final(1_800_000_100), True),
             ("1.0.1", params, False),  # still needs a final genesis
+            # Build metadata doesn't change the kind of release.
+            ("1.0.0+build.1", final(1_800_000_000), False),
+            ("1.0.0-rc.1+build.1", final(1_700_000_000), False),
+            ("1.0.0+build.1", final(1_800_000_100), True),
+            ("1.0.1+build.1", final(1_800_000_100), True),
         ):
             launch_release = is_launch_release(version)
             epoch = 1_800_000_000 if launch_release else 1_800_000_200
