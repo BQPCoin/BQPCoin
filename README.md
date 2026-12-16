@@ -84,6 +84,10 @@ an output can never be reinterpreted under a different parameter set.
   consensus parameter, frozen, with its reason, plus the signature
   schemes, block capacity, BTC claims (disabled at launch), the transport,
   and the genesis values left for launch day.
+* **[docs/LAUNCH.md](docs/LAUNCH.md)**: the launch runbook. Every gate
+  between the frozen parameters and a published v1.0.0, with its
+  evidence, who provides it and where it stands; the candidate and launch
+  commits; announcement templates.
 
 ## Quick start
 
@@ -248,6 +252,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/pow_quantum.rs` | Grover mining cost model and block race (`bqpcoin pow-quantum`; not consensus) |
+| `src/qualify.rs` | The launch-hardware gate (`bqpcoin qualify-block`): full blocks of real, distinct inputs under mainnet's rules, each validated cold in a fresh process on all cores and on one; not consensus |
 | `src/difficulty.rs` | Retarget simulation under a changing network: ASERT (the network's rule) and the window rules (`bqpcoin difficulty-sim`, `--compare`; not consensus) |
 | `src/asert.rs` | ASERT (aserti3-2d) target arithmetic in integers, 128- and 256-bit; checked against Bitcoin Cash's vectors; mainnet's and the testnet's retarget rule since consensus rules version 8 |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
@@ -294,7 +299,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/mainnet.rs` | Mainnet's parameters, frozen: every value as a literal, the exact issuance (20,999,949.9769 BQP), and the genesis as the only launch-day value |
 | `tests/signature_budget.rs` | The block signature budget: counted from witnesses, refused in blocks before inputs are read and in loose transactions, kept by the template and by the wallet before signing |
-| `tests/block_capacity.rs` | Full mainnet blocks by spend path: bytes and inputs per block, verification time on one core and all cores, relay and storage; the launch gate (ignored by default) |
+| `tests/block_capacity.rs` | A signature-cost projection of full mainnet blocks by spend path: bytes and inputs per block, verification time on one core and all cores, relay and storage (ignored by default; the end-to-end gate is `bqpcoin qualify-block`) |
+| `tests/qualify.rs` | `bqpcoin qualify-block`: each spend path's full block and the worst mix at both limits, the verdict (pass only with every full block measured on one core), and a small run of the command (every signature checked cold, one PoW check, the one-core run pinned) |
 | `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
 | `tests/signing_lock.rs` | Signing without the chain lock: `send`, `partialsign` and `sweeppolicy` paused at their first signature while the lock is free, a block is mined and `getblockcount` answers; a payment whose input is spent meanwhile refused on submission, and a hybrid one keeping its reserved leaf consumed; a busy signing state never holding up the chain; a measurement of lock waits (ignored) |
 | `tests/asert.rs` | ASERT arithmetic: all 14,000 rows of Bitcoin Cash's aserti3-2d test vectors (`tests/data/aserti3-2d`), and 70 128-bit vectors from an independent Python implementation (`scripts/asert_reference.py`, which CI also runs against the Bitcoin Cash vectors and with `--check`) |
@@ -335,7 +341,10 @@ rehearsals run in CI: `scripts/rehearsal.sh` on regtest, and
 maturity, ASERT difficulty) with a cheap PoW
 (`--network test-rehearsal`), as the hosted runbook runs them, recording
 and checking its evidence with `scripts/evidence.py`, the hosted run's
-tool.
+tool. The hosted run's commands come from `scripts/hosted_plan.py`. The
+mainnet launch is scripted (`scripts/launch_commit.py`) and rehearsed in
+CI in a scratch worktree (`scripts/launch_dry_run.sh`); the gates still
+open are in [docs/LAUNCH.md](docs/LAUNCH.md).
 
 The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
 are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use

@@ -3,9 +3,11 @@
 //! how many inputs a 16 MiB block holds, how long their signatures take to
 //! verify, what relaying and storing full blocks costs. It times one
 //! signature repeatedly and adds a PoW estimate; transaction hashing, UTXO
-//! work and a cold cache aren't in it. The launch gate is an end-to-end run
-//! of real blocks on the reference hardware (outstanding, roadmap PR #44). Ignored by default (it signs with every scheme and times
-//! verification): run it on the hardware being qualified, in release mode.
+//! work and a cold cache aren't in it. The launch gate is the end-to-end
+//! run of real blocks, `bqpcoin qualify-block` (`bqpcoin::qualify`), on the
+//! reference hardware. Ignored by default (it signs with every scheme and
+//! times verification): run it on the hardware being qualified, in release
+//! mode.
 //!
 //! ```bash
 //! cargo test --release --test block_capacity -- --ignored --nocapture --test-threads=1

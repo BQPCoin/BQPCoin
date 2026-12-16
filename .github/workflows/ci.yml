@@ -23,6 +23,8 @@ jobs:
       - run: python3 scripts/asert_reference.py --check tests/asert.rs
       # The release qualification report on synthetic release directories.
       - run: python3 scripts/qualification_report.py selftest
+      - run: python3 scripts/launch_commit.py selftest
+      - run: python3 scripts/hosted_plan.py selftest
       - run: python3 scripts/extract_kats.py selftest
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
@@ -32,13 +34,29 @@ jobs:
       - run: cargo test --locked --release
       # The README's two-node quick start, end to end from empty data
       # directories (uses the release binary the step above built).
-      - run: cargo build --locked --release && scripts/quickstart.sh
+      # Built with its commit, which the strict hosted report checks.
+      - run: BQPCOIN_BUILD_COMMIT=$(git rev-parse HEAD) cargo build --locked --release && scripts/quickstart.sh
       # Five nodes: seed sync, a late joiner, losing the seed, a partition
       # and rejoining, converging with no confirmed balance lost.
       - run: scripts/rehearsal.sh
       # The hosted testnet runbook under the testnet's rules (100-block
-      # maturity, the retarget at block 144) with a cheap PoW.
+      # maturity, ASERT) with a cheap PoW, and the hosted gate's strict
+      # report on its evidence.
       - run: scripts/testnet_rehearsal.sh
+
+  # The mainnet launch procedure in a scratch worktree (docs/LAUNCH.md): on
+  # a provisional checkout, the launch commit made and checked (the tag
+  # check, a locked build, the whole release suite and the genesis-
+  # dependent CI entry points on the launch tree); on a launched one, the
+  # frozen values and a second launch refused.
+  launch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: scripts/launch_dry_run.sh --full
 
   # The oldest compiler Cargo.toml's rust-version promises, with the
   # committed lock file.

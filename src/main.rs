@@ -36,6 +36,12 @@ USAGE:
                    (after a consensus upgrade whose rules still accept the old chain:
                    rebuild DIR/chain.redb from a database the previous release wrote,
                    validating every block; docs/OPERATING.md, \"Consensus upgrades\")
+    bqpcoin qualify-block [--scenario 256s|192s|fallback|one-time|worst-mix]...
+                   [--dir DIR] [--keep] [--json FILE] [--max-inputs N]
+                   (the launch-hardware gate: build full blocks under mainnet's rules
+                   and time their validation on all cores and on one; docs/MAINNET.md,
+                   \"Block capacity\". Exits 0 if every full block validates within
+                   60 s on one core, 1 if one doesn't, 3 if there is no verdict)
 
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
@@ -113,6 +119,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("node") => return run_node(&args[1..]),
         Some("import-chain") => return import_chain(&args[1..]),
+        Some("qualify-block") => return qualify_block(&args[1..]),
         Some(c @ ("rpc" | "wallet" | "send" | "descriptor" | "partial" | "claim")) => {
             return client::run(c, &args[1..]);
         }
@@ -1520,6 +1527,157 @@ fn import_chain(args: &[String]) {
             std::process::exit(1);
         }
     }
+}
+
+/// `bqpcoin qualify-block`: the end-to-end full-block validation gate
+/// (`bqpcoin::qualify`). With `--measure`, the child process that times one
+/// block's validation.
+fn qualify_block(args: &[String]) {
+    use bqpcoin::qualify;
+    let mut only: Vec<String> = vec![];
+    let (mut dir, mut json, mut cap) = (None, None, None);
+    let mut keep = false;
+    let (mut measure, mut genesis_time, mut db, mut block) = (false, None, None, None);
+    let mut seen = std::collections::HashSet::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a != "--scenario" && !seen.insert(a.clone()) {
+            arg_error(format!("qualify-block: {a} given twice"));
+        }
+        let mut val = || it.next().cloned().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--scenario" => {
+                let v = val();
+                if !qualify::SCENARIO_NAMES.contains(&v.as_str()) {
+                    arg_error(format!(
+                        "qualify-block: unknown scenario {v} (one of {})",
+                        qualify::SCENARIO_NAMES.join(", ")
+                    ));
+                }
+                only.push(v);
+            }
+            "--dir" => dir = Some(std::path::PathBuf::from(val())),
+            "--json" => json = Some(std::path::PathBuf::from(val())),
+            "--keep" => keep = true,
+            "--max-inputs" => {
+                cap = Some(
+                    val()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .unwrap_or_else(|| {
+                            arg_error("qualify-block: --max-inputs takes a positive number")
+                        }),
+                )
+            }
+            "--measure" => measure = true,
+            "--genesis-time" => {
+                genesis_time = Some(val().parse::<u64>().unwrap_or_else(|_| usage()));
+            }
+            "--db" => db = Some(std::path::PathBuf::from(val())),
+            "--block" => block = Some(std::path::PathBuf::from(val())),
+            other => arg_error(format!("qualify-block: unknown option {other}")),
+        }
+    }
+    if measure {
+        let (Some(t), Some(db), Some(block)) = (genesis_time, db, block) else {
+            arg_error("qualify-block --measure needs --genesis-time, --db and --block");
+        };
+        match qualify::measure(t, &db, &block) {
+            Ok(m) => println!("{}", m.to_json()),
+            Err(e) => {
+                eprintln!("qualify-block: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| {
+        eprintln!("qualify-block: can't find this program's path: {e}");
+        std::process::exit(1);
+    });
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work = dir
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("bqpcoin-qualify-{}-{stamp}", std::process::id()));
+    let started = Instant::now();
+    eprintln!("qualify-block: measuring signature verification on this machine");
+    let verify_us = qualify::measure_verify(15);
+    for (s, us) in qualify::SPENDS.iter().zip(verify_us) {
+        eprintln!("  verify one {}: {:.2} ms", s.label(), us / 1e3);
+    }
+    let params = qualify::qualification_params(0);
+    let scenarios = qualify::scenarios(&params, verify_us, cap, &only);
+    if scenarios.is_empty() {
+        arg_error("qualify-block: no scenario selected");
+    }
+    for s in &scenarios {
+        eprintln!("  block {}: {}", s.name, s.mix.label());
+    }
+    let full = cap.is_none() && only.is_empty();
+    let result = qualify::run(qualify::Options {
+        exe,
+        dir: work.clone(),
+        scenarios,
+        progress: Box::new(|m| eprintln!("qualify-block: {m}")),
+    });
+    if keep {
+        eprintln!("qualify-block: kept {}", work.display());
+    } else {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let outcomes = result.unwrap_or_else(|e| {
+        eprintln!("qualify-block: {e}");
+        std::process::exit(1);
+    });
+    let verdict = qualify::verdict(&outcomes, full);
+    let cores = outcomes.first().map_or(0, |o| o.all_cores.cores);
+    println!(
+        "bqpcoin {} ({}), {cores} core(s), {:.0} s in all\n",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("BQPCOIN_BUILD_COMMIT").unwrap_or("commit unknown"),
+        started.elapsed().as_secs_f64()
+    );
+    print!("{}", qualify::table(&outcomes));
+    let gate = qualify::GATE_SECS;
+    let line = match verdict {
+        qualify::Verdict::Pass => {
+            format!("\nPASS: every full block validated within {gate:.0} s on one core.")
+        }
+        qualify::Verdict::Fail => {
+            format!("\nFAIL: a full block took longer than {gate:.0} s on one core.")
+        }
+        qualify::Verdict::Incomplete if !full => {
+            "\nNO VERDICT: not every full block was measured (--scenario or --max-inputs).".into()
+        }
+        qualify::Verdict::Incomplete => {
+            "\nNO VERDICT: the one-core figures need Linux (a process pinned to one CPU).".into()
+        }
+    };
+    println!("{line}");
+    if let Some(path) = json {
+        let doc = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_commit": option_env!("BQPCOIN_BUILD_COMMIT").unwrap_or("unknown"),
+            "cores": cores,
+            "gate_secs": gate,
+            "full": full,
+            "verify_one_us": qualify::SPENDS.iter().zip(verify_us).map(|(s, us)| (s.label().to_string(), serde_json::json!(us))).collect::<serde_json::Map<_, _>>(),
+            "blocks": outcomes.iter().map(qualify::Outcome::to_json).collect::<Vec<_>>(),
+            "verdict": format!("{verdict:?}").to_lowercase(),
+        });
+        if let Err(e) = std::fs::write(&path, format!("{doc:#}\n")) {
+            eprintln!("qualify-block: {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(match verdict {
+        qualify::Verdict::Pass => 0,
+        qualify::Verdict::Fail => 1,
+        qualify::Verdict::Incomplete => 3,
+    });
 }
 
 fn run_node(args: &[String]) {

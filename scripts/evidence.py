@@ -16,13 +16,44 @@ talks to the node through `bqpcoin rpc` (the RPC listens on loopback only).
       turns these into propagation latency: when each node first saw each
       block.
 
+  evidence.py checkpoint --datadir D --network N --name A --label L
+      --out A.checkpoints.jsonl [--pid P]
+      Append one checkpoint record: the label, local clock, height, tip and
+      UTXO digest (read together, retried until the tip holds still: pause
+      the miners first), the tip's target and the next block's, the
+      verification caches and memory. Run on every node at each checkpoint
+      of the runbook, with the same label.
+
   evidence.py report A.json B.json ... [--tips *.tips.jsonl]
-      [--expect NAME=BASE_UNITS ...] [--out report.md]
+      [--checkpoints *.checkpoints.jsonl] [--expect NAME=BASE_UNITS ...]
+      [--expect-commit SHA] [--expect-same LABEL=LABEL ...]
+      [--late-joiner NAME] [--expect-network NAME] [--expect-network-id ID]
+      [--expect-names A,B,...] [--hosted [--hosted-network NAME]]
+      [--out report.md]
       Check the nodes agree (network, IDs, build commit, final height, tip and
       UTXO digest, headers), verify every retarget from the recorded header
       timestamps, reconcile each wallet's balances (and any expected
-      confirmed totals), and tabulate memory, caches and propagation. Exits
-      non-zero if any check fails.
+      confirmed totals), and tabulate memory, caches and propagation. With
+      checkpoints: every node recorded at a label agrees on height, tip and
+      UTXO digest; a checkpoint on the final chain recorded the targets its
+      headers have; and each --expect-same pair of labels recorded the same
+      state. --expect-commit: every node runs that build commit (the release
+      candidate's). --late-joiner: that node's sync time, from its tips.
+      --expect-network / --expect-network-id / --expect-names: every node
+      on that network (and network ID), and the captures exactly those
+      nodes.
+      --hosted: the hosted rehearsal's gate (ARCHITECTURE §5c), strict. On
+      top of everything above, it requires: the public testnet
+      (bqpcoin-testnet-1; --hosted-network names another only for the
+      local CI rehearsal, never for the gate); --expect-commit with a full
+      commit; final captures of exactly A, B, C and D; every checkpoint
+      label of the runbook (HOSTED_LABELS) recorded by exactly its nodes;
+      the heights the runbook gives them (maturity at 100 or more, tip-143
+      at 143, tip-145 at 145, each step after the one before); every
+      checkpoint on the final chain except partition-ab, which must be
+      the losing branch, lower than partition-cd; rejoin equal to
+      partition-cd; and final equal to the state the captures recorded.
+      Exits non-zero if any check fails.
 
   evidence.py retarget A.json
       Only the retarget verification, for one node's headers.
@@ -56,6 +87,25 @@ import sys
 import time
 
 MAX = 2**128 - 1
+
+# The hosted rehearsal's gate (report --hosted): its network, its nodes at
+# the end, and each checkpoint label with exactly the nodes that record it,
+# in the runbook's order (scripts/hosted_plan.py writes the same).
+HOSTED_NETWORK = 'bqpcoin-testnet-1'
+HOSTED_FINAL = ('A', 'B', 'C', 'D')
+HOSTED_LABELS = (
+    ('maturity', 'SABC'),
+    ('late-joiner', 'SABCD'),
+    ('payment-1', 'SABCD'),
+    ('tip-143', 'SABCD'),
+    ('tip-145', 'SABCD'),
+    ('seed-loss', 'ABCD'),
+    ('partition-ab', 'AB'),
+    ('partition-cd', 'CD'),
+    ('rejoin', 'ABCD'),
+    ('final', 'ABCD'),
+)
+COINBASE_MATURITY = 100
 
 # Per network, from the consensus parameters (docs/ARCHITECTURE.md, §4 and
 # §5c): the retarget rule (ASERT with its half-life, or the window with its
@@ -137,6 +187,35 @@ def collect(a):
     with open(a.out, 'w') as f:
         json.dump(ev, f, indent=1)
     print(f'{a.name}: height {txout["height"]}, {len(headers)} headers -> {a.out}')
+
+
+def checkpoint(a):
+    """Append one checkpoint record (see the module docstring)."""
+    for _ in range(5):
+        info = rpc(a, 'getinfo')
+        txout = rpc(a, 'gettxoutsetinfo')
+        again = rpc(a, 'getinfo')
+        if info['tip'] == txout['tip'] == again['tip']:
+            break
+        time.sleep(1)
+    else:
+        sys.exit(f'{a.name}: the tip kept moving; pause every miner before a checkpoint')
+    rec = {
+        'name': a.name,
+        'label': a.label,
+        't': time.time(),
+        'height': txout['height'],
+        'tip': txout['tip'],
+        'utxo_digest': txout['utxo_digest'],
+        'target': info.get('target'),
+        'next_target': info.get('next_target'),
+        'mining_paused': info.get('mining_paused'),
+        'verification_caches': info.get('verification_caches'),
+        'memory': memory(a.pid) if a.pid else None,
+    }
+    with open(a.out, 'a') as f:
+        f.write(json.dumps(rec) + '\n')
+    print(f'{a.name} at {a.label}: height {rec["height"]}, tip {rec["tip"][:16]}…, digest {rec["utxo_digest"][:16]}…')
 
 
 def watch(a):
@@ -293,7 +372,14 @@ def retarget(a):
 def report(a):
     evs = [json.load(open(p)) for p in a.evidence]
     tips = [json.loads(line) for path in a.tips for line in open(path)]
-    lines, fails = build_report(evs, tips, dict(x.split('=', 1) for x in a.expect))
+    cps = [json.loads(line) for path in a.checkpoints for line in open(path) if line.strip()]
+    lines, fails = build_report(evs, tips, dict(x.split('=', 1) for x in a.expect),
+                                checkpoints=cps, expect_commit=a.expect_commit,
+                                expect_same=[tuple(x.split('=', 1)) for x in a.expect_same],
+                                late_joiner=a.late_joiner, expect_network=a.expect_network,
+                                expect_network_id=a.expect_network_id,
+                                expect_names=a.expect_names.split(',') if a.expect_names else None,
+                                hosted=(a.hosted_network or HOSTED_NETWORK) if a.hosted else None)
     text = '\n'.join(lines) + '\n'
     if a.out:
         open(a.out, 'w').write(text)
@@ -318,10 +404,127 @@ def wallet_recorded(w):
             and all(amount(w['balances'].get(k)) for k in BALANCE_FIELDS))
 
 
-def build_report(evs, tips, expect):
+def same_target(a, b):
+    """Whether two recorded targets (hex strings) are the same number."""
+    try:
+        return a is not None and b is not None and int(a, 16) == int(b, 16)
+    except (TypeError, ValueError):
+        return False
+
+
+def sync_time(tips, name):
+    """A late joiner's sync time from tip records: from its first recorded
+    tip to the first at the height any other node had reached by then. None
+    if it can't be told."""
+    mine = sorted((t for t in tips if t.get('name') == name), key=lambda t: t['t'])
+    if not mine:
+        return None
+    start = mine[0]['t']
+    others = [t['height'] for t in tips if t.get('name') != name and t['t'] <= start]
+    if not others:
+        return None
+    goal = max(others)
+    done = next((t['t'] for t in mine if t['height'] >= goal), None)
+    return None if done is None else (done - start, goal)
+
+
+def checkpoint_report(cps, headers, expect_same, check, lines):
+    """Checks on checkpoint records `cps` against the final chain's
+    `headers` (see the module docstring)."""
+    by_label = {}
+    for c in cps:
+        by_label.setdefault(c.get('label'), []).append(c)
+    on_chain = {h['height']: h for h in headers}
+    lines.append('| Checkpoint | Nodes | Height | Tip | UTXO digest |')
+    lines.append('|---|---|---:|---|---|')
+    states = {}
+    for label, recs in by_label.items():
+        names = [r.get('name') for r in recs]
+        st = {(r.get('height'), r.get('tip'), r.get('utxo_digest')) for r in recs}
+        h, tip, digest = sorted(st, key=str)[0]
+        states[label] = st
+        lines.append(f'| {label} | {", ".join(map(str, names))} | {h} | `{str(tip)[:16]}…` | `{str(digest)[:16]}…` |')
+        check(bool(label) and len(set(names)) == len(names), f'{label}: one record per node')
+        check(len(st) == 1, f'{label}: every node on one height, tip and UTXO digest')
+        for r in recs:
+            hd = on_chain.get(r.get('height'))
+            if hd is None or hd.get('hash') != r.get('tip'):
+                continue  # a branch the final chain doesn't have (a partition's losing side)
+            ok = same_target(r.get('target'), hd.get('target'))
+            nxt = on_chain.get(r['height'] + 1)
+            if nxt is not None:
+                ok = ok and same_target(r.get('next_target'), nxt.get('target'))
+            check(ok, f'{label}: {r.get("name")} recorded the targets the final chain has '
+                      f'(blocks {r["height"]} and {r["height"] + 1})')
+    for a_label, b_label in expect_same:
+        sa, sb = states.get(a_label), states.get(b_label)
+        check(sa is not None and sb is not None and len(sa) == 1 and sa == sb,
+              f'{a_label} and {b_label} recorded the same height, tip and UTXO digest')
+
+
+def hosted_problems(evs, cps, network, expect_commit):
+    """The hosted gate's own checks (see the module docstring): a list of
+    (ok, what)."""
+    out = []
+    add = lambda ok, what: out.append((bool(ok), what))
+    add(all(e['info'].get('network') == network for e in evs), f'every node on `{network}`')
+    add(isinstance(expect_commit, str) and len(expect_commit) == 40
+        and all(c in '0123456789abcdef' for c in expect_commit),
+        'the candidate\'s full commit given (--expect-commit)')
+    add(sorted(e.get('name') for e in evs) == list(HOSTED_FINAL),
+        f'final captures of exactly {", ".join(HOSTED_FINAL)}')
+    # Every record complete before any comparison: a missing tip or digest
+    # would otherwise read as "another branch".
+    complete = lambda c: (type(c.get('height')) is int and c['height'] >= 0
+                          and all(isinstance(c.get(k), str) and c[k] for k in ('tip', 'utxo_digest')))
+    bad = [f'{c.get("name")}@{c.get("label")}' for c in cps if not complete(c)]
+    add(not bad, 'every checkpoint record has a height, a tip and a UTXO digest'
+        + (f' (incomplete: {", ".join(bad[:5])})' if bad else ''))
+    cps = [c for c in cps if complete(c)]
+    chain = {h['height']: h.get('hash') for h in evs[0]['headers']} if evs else {}
+    on_chain = lambda st: st is not None and chain.get(st[0]) == st[1]
+    state = {}
+    for label, nodes in HOSTED_LABELS:
+        recs = [c for c in cps if c.get('label') == label]
+        names = sorted(c.get('name') for c in recs)
+        sts = {(c.get('height'), c.get('tip'), c.get('utxo_digest')) for c in recs}
+        add(names == sorted(nodes), f'{label}: recorded by exactly {", ".join(nodes)} (got {", ".join(map(str, names)) or "none"})')
+        state[label] = next(iter(sts)) if len(sts) == 1 else None
+    h = {k: (v[0] if v else None) for k, v in state.items()}
+    known = lambda *ks: all(isinstance(h[k], int) for k in ks)
+    add(known('maturity') and h['maturity'] >= COINBASE_MATURITY, f'maturity at height {COINBASE_MATURITY} or more')
+    add(known('tip-143') and h['tip-143'] == 143, 'tip-143 at height 143')
+    add(known('tip-145') and h['tip-145'] == 145, 'tip-145 at height 145')
+    add(known('maturity', 'late-joiner', 'payment-1', 'tip-143') and
+        h['maturity'] <= h['late-joiner'] < h['payment-1'] < h['tip-143'],
+        'maturity ≤ late-joiner < payment-1 < tip-143 (payment 1 mined after the late joiner synced)')
+    add(known('tip-145', 'seed-loss', 'partition-ab', 'partition-cd') and
+        h['tip-145'] < h['seed-loss'] < min(h['partition-ab'], h['partition-cd']),
+        'tip-145 < seed-loss < both partition sides (each side mined after the seed was lost)')
+    add(known('partition-ab', 'partition-cd') and h['partition-ab'] < h['partition-cd'],
+        'partition-cd higher than partition-ab (the heavier side)')
+    for label in ('maturity', 'late-joiner', 'payment-1', 'tip-143', 'tip-145', 'seed-loss',
+                  'partition-cd', 'rejoin', 'final'):
+        add(on_chain(state[label]), f'{label}: on the final chain')
+    add(state['partition-ab'] is not None and not on_chain(state['partition-ab']),
+        'partition-ab: a branch the final chain doesn\'t have (the losing side)')
+    add(state['rejoin'] is not None and state['rejoin'] == state['partition-cd'],
+        'rejoin equal to partition-cd (converged on the heavier side, nothing mined between)')
+    add(known('rejoin', 'final') and h['final'] > h['rejoin'], 'final above rejoin (a block mined after rejoining)')
+    finals = {(e['txout']['height'], e['txout']['tip'], e['txout']['utxo_digest']) for e in evs}
+    add(state['final'] is not None and finals == {state['final']},
+        'the final checkpoint is the state every capture recorded')
+    return out
+
+
+def build_report(evs, tips, expect, checkpoints=(), expect_commit=None, expect_same=(), late_joiner=None,
+                 expect_network=None, expect_network_id=None, expect_names=None, hosted=None):
     """The report's lines and its failed checks, for evidence `evs`, tip
-    records `tips` and expected confirmed totals `expect` (name -> base
-    units)."""
+    records `tips`, expected confirmed totals `expect` (name -> base
+    units), checkpoint records, the release candidate's commit, pairs of
+    checkpoint labels that must match, the late joiner's name, the
+    expected network, network ID and node names, and with `hosted` (the
+    network name) the hosted gate's strict checks."""
     fails, lines = [], []
     check = lambda ok, what: (lines.append(f'- {"ok" if ok else "**FAIL**"}: {what}'),
                               None if ok else fails.append(what))
@@ -337,6 +540,17 @@ def build_report(evs, tips, expect):
         vals = {e['info'].get(key) for e in evs}
         shown = next(iter(vals)) if len(vals) == 1 else ', '.join(sorted(map(str, vals)))
         check(len(vals) == 1, f'{key} the same on every node: `{shown}`')
+    if expect_commit is not None:
+        check(all(e['info'].get('build_commit') == expect_commit for e in evs),
+              f'every node runs the release candidate\'s build commit `{expect_commit}`')
+    if expect_network is not None:
+        check(all(e['info'].get('network') == expect_network for e in evs),
+              f'every node on `{expect_network}`')
+    if expect_network_id is not None:
+        check(all(e['info'].get('network_id') == expect_network_id for e in evs),
+              f'every node on network ID `{expect_network_id[:16]}…`')
+    if expect_names is not None:
+        check(sorted(names) == sorted(expect_names), f'captures of exactly {", ".join(expect_names)}')
     if {e['info'].get('build_commit') for e in evs} == {'unknown'}:
         lines.append('- note: build commit unknown (build with `BQPCOIN_BUILD_COMMIT=$(git rev-parse HEAD)`)')
 
@@ -406,6 +620,31 @@ def build_report(evs, tips, expect):
         kb = lambda k: f'{m[k] / 1024:.1f} MiB' if m.get(k) else 'n/a'
         lines.append(f'| {e["name"]} | {kb("peak_kb")} | {kb("rss_kb")} | '
                      f'{e["info"].get("verification_caches")} |')
+
+    if checkpoints or expect_same:
+        lines.append('\n## Checkpoints\n')
+        checkpoint_report(list(checkpoints), evs[0]['headers'], expect_same, check, lines)
+        # One block, one UTXO set: every record of a (height, tip), at any
+        # label, and every capture at it, must give the same digest.
+        seen = {}
+        for c in list(checkpoints) + [e['txout'] for e in evs]:
+            seen.setdefault((c.get('height'), c.get('tip')), set()).add(c.get('utxo_digest'))
+        split = sorted(f'{h} `{str(t)[:16]}…`' for (h, t), d in seen.items() if len(d) > 1)
+        check(not split, 'one UTXO digest for each (height, tip) across checkpoints and captures'
+              + (f' (several at {", ".join(split[:3])})' if split else ''))
+
+    if hosted is not None:
+        lines.append(f'\n## Hosted rehearsal gate (strict, `{hosted}`)\n')
+        if hosted != HOSTED_NETWORK:
+            lines.append(f'- note: checked as the local rehearsal on `{hosted}`, not the hosted gate')
+        for ok, what in hosted_problems(evs, list(checkpoints), hosted, expect_commit):
+            check(ok, what)
+
+    if late_joiner is not None:
+        lines.append('\n## Late joiner\n')
+        st = sync_time(tips, late_joiner)
+        check(st is not None, f'{late_joiner}: sync time from its recorded tips'
+              + (f': {st[0]:.1f} s to height {st[1]}' if st else ' (not enough tip records)'))
 
     if tips:
         lines.append('\n## Propagation (first seen, from synchronised clocks)\n')
@@ -561,6 +800,100 @@ def selftest(_):
     tips = [{'tip': 'x', 'name': 'A', 't': 0}, {'tip': 'x', 'name': 'B', 't': 1},
             {'tip': 'y', 'name': 'A', 't': 0}, {'tip': 'y', 'name': 'B', 't': 9}]
     assert any('median spread 5.000 s' in line for line in build_report(good, tips, {})[0])
+
+    # The release candidate's commit.
+    assert not build_report(good, [], {}, expect_commit='x')[1]
+    assert build_report(good, [], {}, expect_commit='y')[1]
+
+    # Checkpoints: agreement at each label, the targets the final chain
+    # has, and pairs of labels that must match.
+    def cp(name, label, h, tip=None, digest='d', target=None, nxt=None):
+        return {'name': name, 'label': label, 'height': h, 'tip': tip or full[h]['hash'],
+                'utxo_digest': digest, 'target': target or full[h]['target'],
+                'next_target': nxt or (full[h + 1]['target'] if h + 1 < len(full) else None)}
+    rep = lambda cps, same=(): build_report(good, [], {}, checkpoints=cps, expect_same=list(same))[1]
+    fine = [cp('A', 'tip-143', 143), cp('B', 'tip-143', 143), cp('A', 'ab', 7, tip='side', digest='e'),
+            cp('B', 'ab', 7, tip='side', digest='e'), cp('A', 'cd', 9), cp('A', 'rejoin', 9)]
+    assert not rep(fine, [('cd', 'rejoin')]), rep(fine, [('cd', 'rejoin')])
+    assert rep(fine + [cp('B', 'tip-143', 143, digest='other')]), 'one name twice at a label'
+    assert rep([cp('A', 'x', 5), cp('B', 'x', 5, digest='other')]), 'digests disagree'
+    assert rep([cp('A', 'x', 5), cp('B', 'x', 6)]), 'heights disagree'
+    assert rep([cp('A', 'x', 143, nxt=full[143]['target'])]), 'a next target the chain does not have'
+    assert rep([cp('A', 'x', 143, target='00' * 16)]), 'a tip target the chain does not have'
+    assert rep(fine, [('cd', 'tip-143')]), 'labels that must match but do not'
+    assert rep(fine, [('cd', 'missing')]), 'a label that must match but was not recorded'
+
+    # Late joiner: from its first tip to the height others had by then.
+    joins = [{'name': 'A', 't': 0, 'height': 100, 'tip': 'a'}, {'name': 'D', 't': 10, 'height': 0, 'tip': 'g'},
+             {'name': 'D', 't': 15, 'height': 50, 'tip': 'm'}, {'name': 'D', 't': 22.5, 'height': 100, 'tip': 'a'}]
+    assert sync_time(joins, 'D') == (12.5, 100), sync_time(joins, 'D')
+    assert sync_time(joins[:3], 'D') is None and sync_time(joins, 'X') is None
+    assert not build_report(good, joins, {}, late_joiner='D')[1]
+    assert build_report(good, joins[:3], {}, late_joiner='D')[1]
+
+    # The hosted gate (--hosted): a whole run as the plan records it passes;
+    # missing hosts, labels or phases, the wrong heights or branches, and
+    # the cheaper rehearsal network don't.
+    def hosted_run(network):
+        chain = synthetic(network, [t0 + 600 * k for k in range(151)])
+        heights = {'maturity': 100, 'late-joiner': 100, 'payment-1': 101, 'tip-143': 143, 'tip-145': 145,
+                   'seed-loss': 146, 'partition-ab': 147, 'partition-cd': 149, 'rejoin': 149, 'final': 150}
+        cps = []
+        for label, nodes in HOSTED_LABELS:
+            h = heights[label]
+            side = label == 'partition-ab'
+            for n in nodes:
+                cps.append({'name': n, 'label': label, 'height': h,
+                            'tip': 'side-ab' if side else chain[h]['hash'], 'utxo_digest': f'u{h}{side}',
+                            'target': chain[h]['target'] if not side else 'ff',
+                            'next_target': chain[h + 1]['target'] if h + 1 < len(chain) and not side else None})
+        top = {'height': 150, 'tip': chain[150]['hash'], 'utxo_digest': 'u150False'}
+        evs = [{'name': n, 'txout': top, 'headers': chain, 'wallet': None,
+                'info': {'network': network, 'chain_id': 'c', 'network_id': 'n', 'build_commit': 'c' * 40,
+                         'version': 'v', 'node_id': n.lower(), 'wallet': None}} for n in HOSTED_FINAL]
+        return evs, cps
+    def hosted(evs, cps, network=HOSTED_NETWORK, commit='c' * 40):
+        return build_report(evs, [], {}, checkpoints=cps, expect_commit=commit,
+                            expect_same=[('partition-cd', 'rejoin')], hosted=network)[1]
+    evs, cps = hosted_run(HOSTED_NETWORK)
+    assert len(cps) == 40 and not hosted(evs, cps), hosted(evs, cps)
+    drop = lambda keep: [c for c in cps if keep(c)]
+    assert hosted(evs, drop(lambda c: not (c['label'] == 'rejoin' and c['name'] == 'B'))), 'a rejoin host missing'
+    assert hosted(evs, drop(lambda c: c['label'] != 'tip-143')), 'a whole label missing'
+    assert hosted(evs, drop(lambda c: c['name'] == 'D' and c['label'] in ('partition-cd', 'rejoin'))), \
+        'only the two D records'
+    assert hosted(evs, cps + [dict(cps[0], name='D')]), 'a node recording a label it is not part of'
+    assert hosted(evs[:3], cps), 'a final capture missing'
+    assert hosted(evs, cps, commit='unknown'), 'no full commit'
+    assert hosted(evs, cps, commit=None), 'no commit at all'
+    moved = [dict(c, height=142, tip='h142', target=evs[0]['headers'][142]['target'],
+                  next_target=evs[0]['headers'][143]['target']) if c['label'] == 'tip-143' else c for c in cps]
+    assert hosted(evs, moved), 'tip-143 not at 143'
+    on_chain_ab = [dict(c, tip='h147', target=evs[0]['headers'][147]['target'],
+                        next_target=evs[0]['headers'][148]['target']) if c['label'] == 'partition-ab' else c
+                   for c in cps]
+    assert hosted(evs, on_chain_ab), 'partition-ab on the final chain: no losing branch'
+    # The reviewer's two: partition-ab records without tip and digest (a
+    # missing tip is no losing branch), and late-joiner rows at maturity's
+    # block with another digest (one block, two UTXO sets).
+    bare = [{k: v for k, v in c.items() if k not in ('tip', 'utxo_digest')} if c['label'] == 'partition-ab' else c
+            for c in cps]
+    assert hosted(evs, bare), 'partition-ab without tip and digest'
+    assert any('incomplete' in f for f in hosted(evs, bare)), hosted(evs, bare)
+    twin = [dict(c, utxo_digest='another') if c['label'] == 'late-joiner' else c for c in cps]
+    assert any('one UTXO digest' in f for f in hosted(evs, twin)), hosted(evs, twin)
+    assert build_report(evs, [], {}, checkpoints=twin)[1], 'the generic report catches it too'
+    stale = [dict(c, utxo_digest='other') if c['label'] == 'final' else c for c in cps]
+    assert hosted(evs, stale), 'the final checkpoint isn\'t the captured state'
+    # The local rehearsal's network: valid evidence, but not the gate.
+    revs, rcps = hosted_run('bqpcoin-testnet-rehearsal')
+    assert any('bqpcoin-testnet-1' in f for f in hosted(revs, rcps)), 'the rehearsal network is not the testnet'
+    assert not hosted(revs, rcps, network='bqpcoin-testnet-rehearsal'), 'its structure is otherwise valid'
+    # The generic options.
+    assert build_report(evs, [], {}, expect_network='bqpcoin-testnet-rehearsal')[1]
+    assert not build_report(evs, [], {}, expect_network=HOSTED_NETWORK, expect_names=list('ABCD'))[1]
+    assert build_report(evs, [], {}, expect_names=list('SABCD'))[1]
+    assert build_report(evs, [], {}, expect_network_id='m')[1]
     print('selftest OK')
 
 
@@ -585,12 +918,25 @@ def main():
     r.add_argument('evidence', nargs='+')
     r.add_argument('--tips', nargs='*', default=[])
     r.add_argument('--expect', nargs='*', default=[])
+    r.add_argument('--checkpoints', nargs='*', default=[])
+    r.add_argument('--expect-commit')
+    r.add_argument('--expect-same', nargs='*', default=[])
+    r.add_argument('--late-joiner')
+    r.add_argument('--expect-network')
+    r.add_argument('--expect-network-id')
+    r.add_argument('--expect-names')
+    r.add_argument('--hosted', action='store_true')
+    r.add_argument('--hosted-network', help=argparse.SUPPRESS)
     r.add_argument('--out')
+    k = sub.add_parser('checkpoint')
+    node_args(k)
+    k.add_argument('--label', required=True)
+    k.add_argument('--pid', type=int)
     t = sub.add_parser('retarget')
     t.add_argument('evidence')
     sub.add_parser('selftest')
     a = ap.parse_args()
-    {'collect': collect, 'watch': watch, 'report': report,
+    {'collect': collect, 'watch': watch, 'report': report, 'checkpoint': checkpoint,
      'retarget': retarget, 'selftest': selftest}[a.cmd](a)
 
 

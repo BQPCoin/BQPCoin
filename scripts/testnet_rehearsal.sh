@@ -14,7 +14,12 @@
 # confirmed payment lost. It reports sync time, the targets, peak memory and
 # verification-cache sizes:
 #
-#   cargo build --release && scripts/testnet_rehearsal.sh
+#   BQPCOIN_BUILD_COMMIT=$(git rev-parse HEAD) cargo build --release && scripts/testnet_rehearsal.sh
+#
+# The build commit is needed for the hosted gate's strict report (`evidence.py
+# report --hosted`), which this run also passes, under an explicit override
+# for its own network: the gate itself requires the public testnet, and
+# refuses this run's evidence without the override.
 set -euo pipefail
 
 BIN=${BQPCOIN:-target/release/bqpcoin}
@@ -114,6 +119,16 @@ checkpoint() {
     echo "$first"
 }
 
+# The same checkpoint recorded by scripts/evidence.py on each node, as on
+# hosted nodes: the final report checks every label.
+mark() {
+    local label=$1; shift
+    for n in "$@"; do
+        BQPCOIN="$BIN" "${EVIDENCE[@]}" checkpoint --datadir "$(dir "$n")" "${NET[@]}" --name "$n" \
+            --label "$label" --out "$WORK/$n.checkpoints.jsonl" --pid "${PID[$n]}" >/dev/null
+    done
+}
+
 wait_balance() {
     local n=$1 want=$2 got=""
     for _ in $(seq 300); do
@@ -158,14 +173,16 @@ checkpoint S A B C >/dev/null
 [ "$(spendable A)" = 0 ] || fail "spendable at tip 99"
 mine A 1
 CP=$(checkpoint S A B C); echo "checkpoint: ${CP}"
+mark maturity S A B C
 [ "$(spendable A)" = $((50 * COIN)) ] || fail "A can't spend its first coinbase at tip 100"
 echo "A spendable at tip 100: $(spendable A) (wallet still locked: $(locked A))"
 
 say "a late joiner, D, syncs from the seed"
 t0=$(date +%s.%N)
+watch_tips D                   # before D starts, as on a hosted node
 start D --seed "$(pin S)"
-watch_tips D
 CP=$(checkpoint S A B C D)
+mark late-joiner S A B C D
 SYNC=$(python3 -c "print(f'{$(date +%s.%N) - $t0:.2f}')")
 echo "D synced ${CP%% *} blocks in ${SYNC}s"
 
@@ -175,6 +192,7 @@ PAY1=$(cli A send "$ADDR_C" 2.0 --fee "${FEE}base")
 wait_pool B "$PAY1"
 mine A 1
 CP=$(checkpoint S A B C D); echo "checkpoint: ${CP}"
+mark payment-1 S A B C D
 wait_balance C $((2 * COIN))
 
 say "ASERT: every block's target, at tip 143 and after"
@@ -197,6 +215,7 @@ H=$(info A height)
 [ "$H" -lt 143 ] || fail "already past block 143"
 mine A $((143 - H))
 checkpoint S A B C D >/dev/null
+mark tip-143 S A B C D
 NEXT=$(info A next_target)
 WANT=$(asert_next 143)
 [ "$NEXT" = "$WANT" ] || fail "next target at tip 143 is $NEXT, the evidence tool's ASERT gives $WANT"
@@ -204,6 +223,7 @@ python3 -c "import sys; sys.exit(int('$NEXT', 16) >= int('$T0', 16))" \
     || fail "far ahead of schedule, the target should be below genesis's"
 mine A 2
 CP=$(checkpoint S A B C D); echo "checkpoint: ${CP}"
+mark tip-145 S A B C D
 T145=$(cli A rpc getblockheaders 145 1 | json "d[0]['target']")
 [ "$T145" = "$(asert_next 144)" ] || fail "block 145's target isn't ASERT's"
 for n in S A B C D; do
@@ -223,6 +243,7 @@ done
 stop S
 mine A 1
 CP=$(checkpoint A B C D); echo "checkpoint: ${CP}"
+mark seed-loss A B C D
 
 say "partition: {A, B} and {C, D}, each side mining"
 for n in A B C D; do stop "$n"; done
@@ -237,12 +258,14 @@ PAY2=$(cli A send "$ADDR_C" 3.0 --fee "${FEE}base")
 wait_pool B "$PAY2"
 mine A 1                       # payment 2, confirmed on {A, B} only
 HA=$(checkpoint A B); HA=${HA%% *}
+mark partition-ab A B
 # Payment 2 really is confirmed there, not merely pending: gone from both
 # pools, and its change (output 1) an unspent output of A's wallet.
 for n in A B; do in_pool "$n" "$PAY2" && fail "payment 2 still pending on $n"; done
 cli A wallet unspent | grep -q "\"$PAY2:1\"" || fail "payment 2's change isn't confirmed on A"
 mine D 3                       # the heavier side
 CD=$(checkpoint C D); HD=${CD%% *}
+mark partition-cd C D
 [ "$(info A height)" = "$HA" ] || fail "the partition leaked"
 [ "$HD" -gt "$HA" ] || fail "{C, D} isn't the heavier side"
 wait_balance C $((2 * COIN))
@@ -251,6 +274,7 @@ say "rejoin: A connects to both sides"
 stop A
 start A --max-outbound 0 --connect "$(pin B)" --connect "$(pin C)"
 CP=$(checkpoint A B C D); echo "converged on ${CP}"
+mark rejoin A B C D
 [ "$CP" = "$CD" ] || fail "converged on ${CP}, not the heavier side's ${CD}"
 # Payment 2 was confirmed only on the losing side: the reorg returns it to
 # the pool, it is relayed, and mined again.
@@ -258,6 +282,7 @@ wait_pool D "$PAY2"
 echo "payment 2 ($PAY2) back in D's pool, unresubmitted"
 mine D 1
 CP=$(checkpoint A B C D); echo "checkpoint: ${CP}"
+mark final A B C D
 wait_balance C $((5 * COIN))
 echo "C's balance: $((5 * COIN)) (both payments confirmed, none lost)"
 
@@ -277,10 +302,11 @@ for n in A B C D; do
         --out "$WORK/$n.json" --pid "${PID[$n]}"
 done
 for n in "${!WATCH[@]}"; do kill "${WATCH[$n]}" 2>/dev/null || true; done
-"${EVIDENCE[@]}" report "$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl \
+CHECKS=(--checkpoints "$WORK"/*.checkpoints.jsonl --expect-same partition-cd=rejoin --late-joiner D)
+"${EVIDENCE[@]}" report "$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl "${CHECKS[@]}" \
     --expect C=$((5 * COIN)) --out "$WORK/report.md" >/dev/null \
     || { cat "$WORK/report.md"; fail "the evidence report found a problem"; }
-grep -E '^\| 144 |^- ok: every block|^No tip|tips seen|^\*\*' "$WORK/report.md"
+grep -E '^\| 144 |^- ok: every block|^No tip|tips seen|: every node on one|recorded the same|sync time|^\*\*' "$WORK/report.md"
 # The report fails when it should: another UTXO digest on one node, a
 # block-144 target ASERT doesn't give, a wrong expected balance.
 tampered() {
@@ -295,6 +321,42 @@ refuses "$WORK"/{A,B.bad,C,D}.json
 tampered A "e['headers'][144]['target'] = e['headers'][143]['target']"
 refuses "$WORK"/{A.bad,B,C,D}.json
 refuses "$WORK"/{A,B,C,D}.json --expect C=$((4 * COIN))
-echo "and refuses a changed digest, a wrong block-144 target and a wrong balance"
+# A checkpoint where one node recorded another UTXO digest.
+python3 -I -c "import json,sys
+lines = open(sys.argv[1]).read().splitlines()
+rec = json.loads(lines[-1]); rec['utxo_digest'] = '00' * 64; lines[-1] = json.dumps(rec)
+open(sys.argv[2], 'w').write('\n'.join(lines) + '\n')" "$WORK/B.checkpoints.jsonl" "$WORK/B.checkpoints.bad"
+refuses "$WORK"/{A,B,C,D}.json --checkpoints "$WORK"/{A,C,D,S}.checkpoints.jsonl "$WORK/B.checkpoints.bad"
+refuses "$WORK"/{A,B,C,D}.json "${CHECKS[@]}" --expect-commit "$(printf '0%.0s' {1..40})"
+echo "and refuses a changed digest, a wrong block-144 target, a wrong balance, a disagreeing"
+echo "checkpoint and another build commit"
+
+# The hosted gate's strict report, on this run's evidence: it passes under
+# the explicit override for the rehearsal network, and is refused without
+# it (the gate is the public testnet), or with a host, a label or a phase
+# missing.
+COMMIT=$(info A build_commit)
+[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "build commit '$COMMIT': build with BQPCOIN_BUILD_COMMIT=\$(git rev-parse HEAD)"
+STRICT=("$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl --checkpoints "$WORK/all.checkpoints.jsonl" --expect C=$((5 * COIN))
+        --expect-commit "$COMMIT" --expect-same partition-cd=rejoin --late-joiner D --hosted)
+cat "$WORK"/{S,A,B,C,D}.checkpoints.jsonl > "$WORK/all.checkpoints.jsonl"
+"${EVIDENCE[@]}" report "${STRICT[@]}" --hosted-network bqpcoin-testnet-rehearsal --out "$WORK/strict.md" >/dev/null \
+    || { cat "$WORK/strict.md"; fail "the strict hosted report refused this run's evidence"; }
+grep -E '^- ok: (final captures|tip-143 at|partition-ab: a branch|rejoin equal|the final checkpoint)' "$WORK/strict.md"
+refuses "${STRICT[@]}"
+keep() {  # The checkpoint records a Python condition on c keeps.
+    python3 -I -c "import json,sys
+recs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+open(sys.argv[2], 'w').write(''.join(json.dumps(c) + '\n' for c in recs if eval(sys.argv[3])))" \
+        "$WORK/all.checkpoints.jsonl" "$WORK/some.checkpoints.jsonl" "$1"
+    STRICT_SOME=("$WORK"/{A,B,C,D}.json --tips "$WORK"/*.tips.jsonl --checkpoints "$WORK/some.checkpoints.jsonl" --expect C=$((5 * COIN))
+                 --expect-commit "$COMMIT" --expect-same partition-cd=rejoin --late-joiner D --hosted
+                 --hosted-network bqpcoin-testnet-rehearsal)
+}
+keep "not (c['label'] == 'rejoin' and c['name'] == 'B')"; refuses "${STRICT_SOME[@]}"
+keep "c['label'] != 'tip-143'"; refuses "${STRICT_SOME[@]}"
+keep "c['name'] == 'D' and c['label'] in ('partition-cd', 'rejoin')"; refuses "${STRICT_SOME[@]}"
+echo "strict: passes under the rehearsal-network override; refused on the testnet's terms, without a"
+echo "rejoin host, without tip-143, and with only D's partition-cd and rejoin records"
 
 say "testnet rehearsal OK"

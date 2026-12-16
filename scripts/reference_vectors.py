@@ -20,6 +20,13 @@ import json
 import re
 import sys
 
+# The genesis message of the testnet and regtest, and mainnet's until launch.
+ORIGINAL_GENESIS_MESSAGE = b'2025-12-05 If P = BQP, every elliptic curve is already broken. Hashes remain.'
+# Mainnet's launch-day genesis inputs (docs/MAINNET.md, "Genesis"): set at
+# the launch by scripts/launch_commit.py, together with src/params.rs.
+MAINNET_GENESIS_TIME = 1764892800
+MAINNET_GENESIS_MESSAGE = ORIGINAL_GENESIS_MESSAGE
+
 
 def le(x, n):
     return x.to_bytes(n, 'little')
@@ -42,15 +49,15 @@ def digest(tag, *parts):
     return hashlib.shake_256(field(('BQPCOIN/' + tag).encode()) + b''.join(parts)).digest(64)
 
 
-def network(name, time, limit_bits, period, half_life):
+def network(name, time, limit_bits, period, half_life, msg=ORIGINAL_GENESIS_MESSAGE):
     """Genesis hash, chain ID, consensus digest and network ID. `half_life`
-    is ASERT's (seconds), or None for the window rule."""
+    is ASERT's (seconds), or None for the window rule; `msg` is the genesis
+    message."""
     reg = name == 'bqpcoin-regtest'
     schemes = bytes([1, 4, 2, 3, 5] if reg else [2, 5, 3])
     m = 64 if reg else 2**17
     target = le((2**128 - 1) >> (4 if reg else 12), 16)
     limit = le((2**128 - 1) >> limit_bits, 16)
-    msg = b'2025-12-05 If P = BQP, every elliptic curve is already broken. Hashes remain.'
     out = le(0, 8) + digest('genesis-message', msg)
     tx = le(1, 4) + compact(0) + compact(1) + out + le(0, 4)
     root = digest('merkle-leaf/v1', digest('wtxid/v1', digest('txid/v1', tx)))
@@ -98,7 +105,8 @@ def pow_digest(m):
 def values():
     return {
         'networks': {
-            'mainnet': network('bqpcoin-main', 1764892800, 4, 2016, 43200),
+            'mainnet': network('bqpcoin-main', MAINNET_GENESIS_TIME, 4, 2016, 43200,
+                               MAINNET_GENESIS_MESSAGE),
             'testnet': network('bqpcoin-testnet-1', 1796083200, 4, 2016, 43200),
             'regtest': network('bqpcoin-regtest', 1764892800, 1, 10, None),
         },
