@@ -14,7 +14,8 @@
 #    provisional.
 # 2. Makes the launch commit L exactly as docs/LAUNCH.md says:
 #    scripts/launch_commit.py (genesis three days ahead, a dated dry-run
-#    message, one seed with a fresh identity, version 1.0.0), committed.
+#    message, two seeds with fresh identities (one at a DNS name, one at a
+#    bracketed IPv6 address), version 1.0.0), committed.
 #    `launch_commit.py check-diff C L` must pass: the six files, and in the
 #    Cargo files only the version.
 # 3. On L, the release's and CI's own entry points: the real tag check for
@@ -121,9 +122,10 @@ genesis_time=$(( $(date +%s) + 3 * 86400 ))
 # Long enough that rustfmt wraps its declaration (a dated headline can be).
 msg="$(date -u +%F) launch dry run, a headline long enough to wrap: not a genesis"
 seed_id=$("$bin" keygen --scheme 192s | sed -n 's/^address: *//p')
-[[ $seed_id == bqp1* ]] || fail "couldn't make a seed identity (keygen printed no address)"
+seed_v6=$("$bin" keygen --scheme 192s | sed -n 's/^address: *//p')
+[[ $seed_id == bqp1* && $seed_v6 == bqp1* ]] || fail "couldn't make seed identities (keygen printed no address)"
 (cd "$tree" && python3 scripts/launch_commit.py --time "$genesis_time" \
-    --message "$msg" --seed "$seed_id@seed-1.example.invalid:9333") \
+    --message "$msg" --seed "$seed_id@seed-1.example.invalid:9333" --seed "$seed_v6@[2001:db8::1]:9333") \
     | grep -E '^(mainnet genesis|version|edited)'
 git_c commit --quiet -am "dry run: launch commit"
 launch=$(git -C "$tree" rev-parse HEAD)

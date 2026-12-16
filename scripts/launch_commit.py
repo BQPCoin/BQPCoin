@@ -216,18 +216,27 @@ def expected_launch(files, t, msg, seeds, version, fmt=None):
     return out, values
 
 
+def check_inputs(msg, seeds, version):
+    """The launch inputs' own rules, shared by the writer and check-diff:
+    raises Refused for a message, seed list or version the tool won't
+    write."""
+    why = check_message(msg)
+    if why:
+        raise Refused(why)
+    for s in seeds:
+        if not SEED.match(s):
+            raise Refused(f'seed {s!r} is not NODEID@HOST:PORT with a bqp1… identity')
+    if len(set(seeds)) != len(seeds):
+        raise Refused('a seed is given twice')
+    if not LAUNCH_VERSION.match(version):
+        raise Refused(f'version {version!r} is not the launch release\'s (1.0.0 or a 1.0.0-… candidate)')
+
+
 def launch(args, now, fmt=None):
     """The edits for `args`, as {file: new text}; raises Refused."""
     if args.time <= now:
         raise Refused(f'the genesis time {args.time} is not in the future (now {now})')
-    why = check_message(args.message)
-    if why:
-        raise Refused(why)
-    for s in args.seed:
-        if not SEED.match(s):
-            raise Refused(f'seed {s!r} is not NODEID@HOST:PORT with a bqp1… identity')
-    if len(set(args.seed)) != len(args.seed):
-        raise Refused('a seed is given twice')
+    check_inputs(args.message, args.seed, args.version)
     for f in LAUNCH_FILES:
         if not os.path.isfile(f):
             raise Refused(f'{f} not found: run from the repository root')
@@ -242,6 +251,33 @@ def git(repo, *args):
     return r.stdout
 
 
+def seed_list(text):
+    """The string literals of a Rust slice literal's body `text` (from just
+    after `&[`): quoted entries separated by commas, up to the first `]`
+    outside quotes (a bracketed IPv6 seed has its own). None if malformed."""
+    seeds, i = [], 0
+    while True:
+        while i < len(text) and text[i] in ' \t\n':
+            i += 1
+        if i < len(text) and text[i] == ']':
+            return seeds
+        if i >= len(text) or text[i] != '"':
+            return None
+        end = text.find('"', i + 1)
+        if end < 0:
+            return None
+        seeds.append(text[i + 1:end])
+        i = end + 1
+        while i < len(text) and text[i] in ' \t\n':
+            i += 1
+        if i < len(text) and text[i] == ',':
+            i += 1
+        elif i < len(text) and text[i] == ']':
+            return seeds
+        else:
+            return None
+
+
 def launched_inputs(read):
     """The launch inputs a launched checkout's files record (read(path) ->
     text): (time, message, seeds, version). Raises Refused if they aren't
@@ -250,13 +286,14 @@ def launched_inputs(read):
     t = re.search(r'pub const MAINNET_GENESIS_TIME: u64\s*=\s*([0-9_]+)\s*;', params)
     m = re.search(r'pub const MAINNET_GENESIS_MESSAGE: &\[u8\]\s*=\s*(' + BYTES + r')\s*;', params)
     start = params.find('pub fn mainnet() -> Self {')
-    seeds = re.search(r'default_seeds:\s*&\[(.*?)\]', params[start:], re.S) if start >= 0 else None
+    open_ = re.search(r'default_seeds:\s*&\[', params[start:]) if start >= 0 else None
+    seeds = seed_list(params[start + open_.end():]) if open_ else None
     v = TOML_VERSION.search(read(CARGO_TOML))
-    if not (t and m and seeds and v):
+    if not (t and m and seeds is not None and v):
         raise Refused('the launched genesis, mainnet\'s seeds or the version is not written out')
     msg = rust_unbytes(m.group(1))
     return (int(t.group(1).replace('_', '')), msg.decode('ascii'),
-            re.findall(r'"([^"]*)"', seeds.group(1)), v.group(2))
+            seeds, v.group(2))
 
 
 def check_diff(base, head, repo='.', fmt=None):
@@ -281,8 +318,10 @@ def check_diff(base, head, repo='.', fmt=None):
             problems.append(f'{head}: mainnet\'s genesis is not final at the launch commit')
             return problems
         t, msg, seeds, version = launched_inputs(launched.__getitem__)
-        if check_message(msg) or any(not SEED.match(x) for x in seeds) or not LAUNCH_VERSION.match(version):
-            problems.append(f'{head}: its launch inputs are not ones the tool accepts')
+        try:
+            check_inputs(msg, seeds, version)
+        except Refused as e:
+            problems.append(f'{head}: its launch inputs are not ones the tool accepts: {e}')
             return problems
         expected, _ = expected_launch(cand, t, msg, seeds, version, fmt)
     except Refused as e:
@@ -500,6 +539,32 @@ def selftest():
             open(CARGO_TOML, 'w').write(toml)
             g('commit', '-q', '-am', 'no version bump')
             assert any('unchanged: Cargo.lock, Cargo.toml' in p for p in check_diff('C', 'HEAD', d))
+
+        # Seed lists: bracketed IPv6 seeds alone and mixed with DNS ones read
+        # back and pass check-diff; a seed duplicated after generation (even
+        # formatted, the other five files untouched) doesn't.
+        v6 = 'bqp1' + 'r' * 30 + '@[2001:db8::1]:9333'
+        v6b = 'bqp1' + 's' * 30 + '@[2001:db8::2]:9333'
+        for seeds in ([v6], [seed, v6], [v6, seed, v6b]):
+            with tempfile.TemporaryDirectory() as d:
+                fixture(root, d)
+                os.chdir(d)
+                g = lambda *a: git(d, '-c', 'user.name=t', '-c', 'user.email=t@invalid', *a)
+                g('init', '-q')
+                g('add', '-A')
+                g('commit', '-q', '-m', 'candidate')
+                g('tag', 'C')
+                args = ['--time', str(now + 3600), '--message', msg, '--now', str(now)]
+                assert main(args + [x for s_ in seeds for x in ('--seed', s_)]) == 0
+                assert launched_inputs(lambda f: open(f).read())[2] == seeds, launched_inputs(lambda f: open(f).read())
+                g('commit', '-q', '-am', 'launch')
+                assert check_diff('C', 'HEAD', d) == [], (seeds, check_diff('C', 'HEAD', d))
+                text = open(PARAMS).read()
+                assert text.count(f'"{seeds[0]}"') == 1
+                open(PARAMS, 'w').write(FORMAT[0](text.replace(f'"{seeds[0]}"', f'"{seeds[0]}", "{seeds[0]}"')))
+                g('commit', '-q', '-am', 'a seed twice')
+                assert any('given twice' in p for p in check_diff('C', 'HEAD', d)), check_diff('C', 'HEAD', d)
+        assert seed_list(' "a]b", "c" ]') == ['a]b', 'c'] and seed_list(']') == [] and seed_list('"a" "b"]') is None
 
         # The checkout itself.
         with tempfile.TemporaryDirectory() as d:
