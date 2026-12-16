@@ -2537,7 +2537,11 @@ and checks these:
    than the one before, partition-cd above partition-ab). Every checkpoint
    must be on the final chain except partition-ab, which must not be (the
    losing branch). Rejoin must equal partition-cd, and final the state
-   the captures recorded. `--expect-network-id` (from the roster) pins the
+   the captures recorded. Every record must be complete (a height, a tip
+   and a UTXO digest) before any comparison, so a missing tip can't pass
+   for another branch; and any report with checkpoints requires one UTXO
+   digest per (height, tip) across every label and capture: one block,
+   one UTXO set. `--expect-network-id` (from the roster) pins the
    testnet's network ID too.
 
 Every block's target follows ASERT from block 1 (consensus rules version

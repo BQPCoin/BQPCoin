@@ -18,7 +18,8 @@
 #    `launch_commit.py check-diff C L` must pass: the six files, and in the
 #    Cargo files only the version.
 # 3. On L, the release's and CI's own entry points: the real tag check for
-#    v1.0.0; a --locked build; `bqpcoin params` with the final genesis; the
+#    v1.0.0; `cargo fmt --check` (the message is long enough that rustfmt
+#    wraps it); a --locked build; `bqpcoin params` with the final genesis; the
 #    independent reference values; `launch_commit.py selftest`; this script
 #    itself (which on L must report the launch done and refuse another); the
 #    freeze, vector and seed tests, or with --full the whole release suite.
@@ -117,10 +118,12 @@ echo "qualification refused, as it must be (genesis provisional)"
 
 step "launch commit L (scripts/launch_commit.py, as docs/LAUNCH.md says)"
 genesis_time=$(( $(date +%s) + 3 * 86400 ))
+# Long enough that rustfmt wraps its declaration (a dated headline can be).
+msg="$(date -u +%F) launch dry run, a headline long enough to wrap: not a genesis"
 seed_id=$("$bin" keygen --scheme 192s | sed -n 's/^address: *//p')
 [[ $seed_id == bqp1* ]] || fail "couldn't make a seed identity (keygen printed no address)"
 (cd "$tree" && python3 scripts/launch_commit.py --time "$genesis_time" \
-    --message "$(date -u +%F) launch dry run: not a genesis" --seed "$seed_id@seed-1.example.invalid:9333") \
+    --message "$msg" --seed "$seed_id@seed-1.example.invalid:9333") \
     | grep -E '^(mainnet genesis|version|edited)'
 git_c commit --quiet -am "dry run: launch commit"
 launch=$(git -C "$tree" rev-parse HEAD)
@@ -128,6 +131,8 @@ launch=$(git -C "$tree" rev-parse HEAD)
 
 step "on L: the tag check, a locked build, and CI's genesis-dependent entry points"
 (cd "$tree" && report tag v1.0.0) || fail "the v1.0.0 tag check failed on L"
+(cd "$tree" && cargo fmt --check) || fail "L isn't formatted as CI's cargo fmt --check requires"
+echo "cargo fmt --check passes on L"
 echo "tag v1.0.0 matches L's version"
 in_tree cargo build --release --locked --quiet
 mainnet_params | grep "genesis: *final (time $genesis_time)" >/dev/null \

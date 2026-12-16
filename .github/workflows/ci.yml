@@ -54,6 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - run: scripts/launch_dry_run.sh --full
 
   # The oldest compiler Cargo.toml's rust-version promises, with the

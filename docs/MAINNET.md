@@ -197,8 +197,11 @@ version to 1.0.0 (Cargo.toml and Cargo.lock: the `v1.0.0` tag must match
 it), refusing a time that isn't in the future, a message that isn't
 printable ASCII, a malformed seed, any other version or a genesis already
 final; it changes the working tree and never commits.
-`scripts/launch_commit.py check-diff C L` checks the launch commit is the
-candidate plus exactly those edits. `scripts/launch_dry_run.sh --full`
+The tool formats its Rust edits with rustfmt, so the launch commit passes
+CI's `cargo fmt --check` however long the message. `scripts/launch_commit.py
+check-diff C L` checks the launch commit is the candidate plus exactly
+those edits: it remakes them from C with L's inputs and compares all six
+files byte for byte. `scripts/launch_dry_run.sh --full`
 rehearses the whole procedure in a scratch worktree, including the tag
 check, a locked build and the release suite on the launch commit; CI's
 `launch` job runs it on every commit. The order of work

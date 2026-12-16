@@ -67,6 +67,8 @@ SEED = re.compile(r'^bqp1[0-9a-z]{20,}@[A-Za-z0-9.\-\[\]:]+:[0-9]{1,5}$')
 LAUNCH_VERSION = re.compile(r'^1\.0\.0(-[0-9A-Za-z.-]+)?$')
 FINAL = 'pub const MAINNET_GENESIS_FINAL: bool = true;'
 PROVISIONAL = 'pub const MAINNET_GENESIS_FINAL: bool = false;'
+# A Rust byte-string literal, as rust_bytes writes it.
+BYTES = r'b"(?:[^"\\]|\\.)*"'
 TOML_VERSION = re.compile(r'^(\[package\]\n(?:[^\[\n][^\n]*\n|\n)*?)version = "([^"]+)"', re.M)
 LOCK_VERSION = re.compile(r'(\[\[package\]\]\nname = "bqpcoin"\nversion = ")([^"]+)(")')
 
@@ -115,7 +117,7 @@ def edit_params(text, t, msg, seeds):
     text = sub_once(text, r'pub const MAINNET_GENESIS_TIME: u64 = [0-9_]+;[^\n]*',
                     f'pub const MAINNET_GENESIS_TIME: u64 = {t:_}; // {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}',
                     'MAINNET_GENESIS_TIME')
-    text = sub_once(text, r'pub const MAINNET_GENESIS_MESSAGE: &\[u8\] = [^;]+;',
+    text = sub_once(text, r'pub const MAINNET_GENESIS_MESSAGE: &\[u8\] =\s*(?:' + BYTES + r'|[A-Z_]+)\s*;',
                     f'pub const MAINNET_GENESIS_MESSAGE: &[u8] = {rust_bytes(msg)};',
                     'MAINNET_GENESIS_MESSAGE', re.S)
     text = sub_once(text, re.escape(PROVISIONAL), FINAL, 'MAINNET_GENESIS_FINAL')
@@ -175,7 +177,46 @@ def edit_vectors(text, values):
     return text[:m.start(1)] + body + text[m.end(1):]
 
 
-def launch(args, now):
+def rustfmt(text):
+    """`text` as `cargo fmt` leaves it (the crate's edition, rustfmt's
+    defaults: the repository has no rustfmt.toml). The launch commit must
+    pass CI's `cargo fmt --check`, so the edits are formatted as written."""
+    try:
+        r = subprocess.run(['rustfmt', '--edition', '2024'], input=text, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Refused('rustfmt not found: install the toolchain\'s rustfmt component')
+    if r.returncode != 0:
+        raise Refused(f'rustfmt: {r.stderr.strip()}')
+    return r.stdout
+
+
+# The formatter the edits go through: rustfmt, unless the selftest runs
+# where it isn't installed (then it says so, and checks the rest).
+FORMAT = [rustfmt]
+
+
+def expected_launch(files, t, msg, seeds, version, fmt=None):
+    """The six files of the launch commit made from a candidate's `files`
+    ({path: text}) with these inputs, Rust files formatted; and mainnet's
+    reference values. Raises Refused."""
+    fmt = fmt or FORMAT[0]
+    out = {
+        PARAMS: fmt(edit_params(files[PARAMS], t, msg, seeds)),
+        MAINNET_TEST: fmt(edit_mainnet_test(files[MAINNET_TEST], t, msg)),
+        REFERENCE: edit_reference(files[REFERENCE], t, msg),
+    }
+    out[CARGO_TOML], out[CARGO_LOCK] = edit_version(files[CARGO_TOML], files[CARGO_LOCK], version)
+    # Recompute mainnet's values with the edited reference script, run from
+    # memory, so nothing is written before every edit worked.
+    ref = load_reference(out[REFERENCE])
+    if (ref['MAINNET_GENESIS_TIME'], ref['MAINNET_GENESIS_MESSAGE']) != (t, msg.encode()):
+        raise Refused('the edited reference script reads back different inputs')
+    values = ref['values']()['networks']['mainnet']
+    out[VECTORS] = fmt(edit_vectors(files[VECTORS], values))
+    return out, values
+
+
+def launch(args, now, fmt=None):
     """The edits for `args`, as {file: new text}; raises Refused."""
     if args.time <= now:
         raise Refused(f'the genesis time {args.time} is not in the future (now {now})')
@@ -190,21 +231,8 @@ def launch(args, now):
     for f in LAUNCH_FILES:
         if not os.path.isfile(f):
             raise Refused(f'{f} not found: run from the repository root')
-    read = lambda f: open(f, encoding='utf-8').read()
-    out = {
-        PARAMS: edit_params(read(PARAMS), args.time, args.message, args.seed),
-        MAINNET_TEST: edit_mainnet_test(read(MAINNET_TEST), args.time, args.message),
-        REFERENCE: edit_reference(read(REFERENCE), args.time, args.message),
-    }
-    out[CARGO_TOML], out[CARGO_LOCK] = edit_version(read(CARGO_TOML), read(CARGO_LOCK), args.version)
-    # Recompute mainnet's values with the edited reference script, run from
-    # memory, so nothing is written before every edit worked.
-    ref = load_reference(out[REFERENCE])
-    if (ref['MAINNET_GENESIS_TIME'], ref['MAINNET_GENESIS_MESSAGE']) != (args.time, args.message.encode()):
-        raise Refused('the edited reference script reads back different inputs')
-    values = ref['values']()['networks']['mainnet']
-    out[VECTORS] = edit_vectors(read(VECTORS), values)
-    return out, values
+    files = {f: open(f, encoding='utf-8').read() for f in LAUNCH_FILES}
+    return expected_launch(files, args.time, args.message, args.seed, args.version, fmt)
 
 
 def git(repo, *args):
@@ -214,39 +242,57 @@ def git(repo, *args):
     return r.stdout
 
 
-def check_diff(base, head, repo='.'):
-    """Why `head` isn't `base` plus exactly the launch edits (empty if it is)."""
+def launched_inputs(read):
+    """The launch inputs a launched checkout's files record (read(path) ->
+    text): (time, message, seeds, version). Raises Refused if they aren't
+    written out. Whitespace as rustfmt may lay it out."""
+    params = read(PARAMS)
+    t = re.search(r'pub const MAINNET_GENESIS_TIME: u64\s*=\s*([0-9_]+)\s*;', params)
+    m = re.search(r'pub const MAINNET_GENESIS_MESSAGE: &\[u8\]\s*=\s*(' + BYTES + r')\s*;', params)
+    start = params.find('pub fn mainnet() -> Self {')
+    seeds = re.search(r'default_seeds:\s*&\[(.*?)\]', params[start:], re.S) if start >= 0 else None
+    v = TOML_VERSION.search(read(CARGO_TOML))
+    if not (t and m and seeds and v):
+        raise Refused('the launched genesis, mainnet\'s seeds or the version is not written out')
+    msg = rust_unbytes(m.group(1))
+    return (int(t.group(1).replace('_', '')), msg.decode('ascii'),
+            re.findall(r'"([^"]*)"', seeds.group(1)), v.group(2))
+
+
+def check_diff(base, head, repo='.', fmt=None):
+    """Why `head` isn't `base` plus exactly the launch edits (empty if it
+    is): the six files and no others, each exactly as the tool makes it
+    from `base`'s with the inputs `head` records, formatted; the genesis
+    provisional at `base` and final at `head`."""
     problems = []
     try:
         changed = sorted(f for f in git(repo, 'diff', '--name-only', base, head).splitlines() if f)
-    except Refused as e:
-        return [str(e)]
-    if changed != sorted(LAUNCH_FILES):
-        extra = sorted(set(changed) - set(LAUNCH_FILES))
-        missing = sorted(set(LAUNCH_FILES) - set(changed))
-        problems.append('the launch commit must change exactly ' + ', '.join(LAUNCH_FILES)
-                        + (f'; also changed: {", ".join(extra)}' if extra else '')
-                        + (f'; unchanged: {", ".join(missing)}' if missing else ''))
-    for f in (CARGO_TOML, CARGO_LOCK):
-        if f not in changed:
-            continue
-        lines = [ln for ln in git(repo, 'diff', '-U0', base, head, '--', f).splitlines()
-                 if ln[:1] in '+-' and not ln.startswith(('+++', '---'))]
-        removed = [ln[1:] for ln in lines if ln.startswith('-')]
-        added = [ln[1:] for ln in lines if ln.startswith('+')]
-        ok = (len(removed) == len(added) == 1 and removed[0].startswith('version = "')
-              and re.fullmatch(r'version = "([^"]+)"', added[0]) is not None
-              and LAUNCH_VERSION.match(re.fullmatch(r'version = "([^"]+)"', added[0]).group(1)))
-        if not ok:
-            problems.append(f'{f}: only the package\'s version may change, to a launch version '
-                            f'(changed: {lines})')
-    try:
-        if PROVISIONAL not in git(repo, 'show', f'{base}:{PARAMS}'):
+        if changed != sorted(LAUNCH_FILES):
+            extra = sorted(set(changed) - set(LAUNCH_FILES))
+            missing = sorted(set(LAUNCH_FILES) - set(changed))
+            problems.append('the launch commit must change exactly ' + ', '.join(LAUNCH_FILES)
+                            + (f'; also changed: {", ".join(extra)}' if extra else '')
+                            + (f'; unchanged: {", ".join(missing)}' if missing else ''))
+        cand = {f: git(repo, 'show', f'{base}:{f}') for f in LAUNCH_FILES}
+        launched = {f: git(repo, 'show', f'{head}:{f}') for f in LAUNCH_FILES}
+        if PROVISIONAL not in cand[PARAMS]:
             problems.append(f'{base}: mainnet\'s genesis is not provisional at the candidate')
-        if FINAL not in git(repo, 'show', f'{head}:{PARAMS}'):
+        if FINAL not in launched[PARAMS]:
             problems.append(f'{head}: mainnet\'s genesis is not final at the launch commit')
+            return problems
+        t, msg, seeds, version = launched_inputs(launched.__getitem__)
+        if check_message(msg) or any(not SEED.match(x) for x in seeds) or not LAUNCH_VERSION.match(version):
+            problems.append(f'{head}: its launch inputs are not ones the tool accepts')
+            return problems
+        expected, _ = expected_launch(cand, t, msg, seeds, version, fmt)
     except Refused as e:
-        problems.append(str(e))
+        return problems + [str(e)]
+    for f in LAUNCH_FILES:
+        if expected[f] != launched[f]:
+            a, b = expected[f].splitlines(), launched[f].splitlines()
+            k = next((i for i in range(max(len(a), len(b))) if (a[i:i + 1] != b[i:i + 1])), 0)
+            problems.append(f'{f}: not the launch edits of {base} (line {k + 1}: expected '
+                            f'{(a[k:k + 1] or ["<end>"])[0].strip()!r}, found {(b[k:k + 1] or ["<end>"])[0].strip()!r})')
     return problems
 
 
@@ -254,22 +300,21 @@ def frozen_problems(read):
     """On a launched checkout (read(file) -> text): the launch values the
     same in src/params.rs, tests/mainnet.rs and the reference script, and
     the version a mainnet one."""
+    try:
+        t, msg, _, version = launched_inputs(read)
+    except Refused as e:
+        return [str(e)]
     problems = []
-    params = read(PARAMS)
-    t = re.search(r'pub const MAINNET_GENESIS_TIME: u64 = ([0-9_]+);', params)
-    m = re.search(r'pub const MAINNET_GENESIS_MESSAGE: &\[u8\] = (b"(?:[^"\\]|\\.)*");', params)
-    pinned = re.search(r'const LAUNCHED_GENESIS: Option<\(u64, &\[u8\]\)> = Some\(\(\s*([0-9_]+),\s*(b"(?:[^"\\]|\\.)*"),\s*\)\);',
-                       read(MAINNET_TEST))
-    if not (t and m and pinned):
-        return ['the launched genesis is not written out in src/params.rs and tests/mainnet.rs']
-    time_, msg = int(t.group(1).replace('_', '')), rust_unbytes(m.group(1))
-    if (int(pinned.group(1).replace('_', '')), rust_unbytes(pinned.group(2))) != (time_, msg):
+    pinned = re.search(r'const LAUNCHED_GENESIS: Option<\(u64, &\[u8\]\)>\s*=\s*Some\(\(\s*([0-9_]+)\s*,\s*('
+                       + BYTES + r')\s*,?\s*\)\)\s*;', read(MAINNET_TEST))
+    if not pinned:
+        problems.append('tests/mainnet.rs: LAUNCHED_GENESIS is not written out')
+    elif (int(pinned.group(1).replace('_', '')), rust_unbytes(pinned.group(2))) != (t, msg.encode()):
         problems.append('tests/mainnet.rs pins another genesis than src/params.rs')
     ref = load_reference(read(REFERENCE))
-    if (ref['MAINNET_GENESIS_TIME'], ref['MAINNET_GENESIS_MESSAGE']) != (time_, msg):
+    if (ref['MAINNET_GENESIS_TIME'], ref['MAINNET_GENESIS_MESSAGE']) != (t, msg.encode()):
         problems.append('the reference script has another genesis than src/params.rs')
-    v = TOML_VERSION.search(read(CARGO_TOML))
-    if not v or not re.match(r'^[1-9][0-9]*\.', v.group(2)):
+    if not re.match(r'^[1-9][0-9]*\.', version):
         problems.append('a launched checkout\'s version must be 1.0.0 or later')
     return problems
 
@@ -300,7 +345,8 @@ def fixture(root, d):
                  'pub const MAINNET_GENESIS_MESSAGE: &[u8] = ORIGINAL_GENESIS_MESSAGE;\n'
                  f'{PROVISIONAL}\n'
                  'impl Params {\n    pub fn mainnet() -> Self {\n        Params {\n            default_seeds: &[],\n'
-                 '        }\n    }\n    pub fn testnet() -> Self {\n        Params {\n            default_seeds: &[],\n'
+                 '        }\n    }\n    pub fn testnet() -> Self {\n        Params {\n            default_port: 19333,\n'
+                 '            default_seeds: &[],\n'
                  '        }\n    }\n}\n'),
         MAINNET_TEST: 'const LAUNCHED_GENESIS: Option<(u64, &[u8])> = None;\n',
         REFERENCE: ref_src,
@@ -355,16 +401,29 @@ def selftest():
         assert f'MAINNET_GENESIS_TIME: u64 = {now + 3600:_};' in params
         assert 'b"2030-03-17 a \\"quoted\\" \\\\ headline"' in params, 'Rust escapes'
         if with_seed:
-            assert f'"{seed}",' in params and params.count(seed) == 1, 'mainnet only'
-        assert f'Some((\n    {now + 3600},' in test
+            assert f'"{seed}"' in params and params.count(seed) == 1, 'mainnet only'
+        assert f'{now + 3600}' in test
         ref = load_reference(open(REFERENCE).read())
         assert ref['MAINNET_GENESIS_MESSAGE'] == msg.encode()
         ref['check'](VECTORS)  # exits non-zero on any mismatch
         assert TOML_VERSION.search(open(CARGO_TOML).read()).group(2) == '1.0.0'
         assert LOCK_VERSION.search(open(CARGO_LOCK).read()).group(2) == '1.0.0'
         assert not frozen_problems(lambda f: open(f).read()), frozen_problems(lambda f: open(f).read())
+        formatted()
         refused(good, snap())  # already final
 
+    def formatted():
+        """The Rust files as `cargo fmt --check` wants them."""
+        if FORMAT[0] is rustfmt:
+            for f in (PARAMS, MAINNET_TEST, VECTORS):
+                text = open(f).read()
+                assert rustfmt(text) == text, f'{f}: not as rustfmt leaves it'
+
+    try:
+        rustfmt('fn f() {}\n')
+    except Refused:
+        FORMAT[0] = lambda text: text
+        print('rustfmt not found: formatting not checked (CI has it)')
     try:
         # The edits on a provisional fixture of the tool's own, whatever the
         # checkout's state.
@@ -378,6 +437,24 @@ def selftest():
             transition()
             assert 'name = "aaa"\nversion = "0.7.0"' in open(CARGO_LOCK).read()
             assert '[dependencies]\nversion = "x"' in open(CARGO_TOML).read()
+
+        # A long message (rustfmt wraps its declaration) and a short one
+        # (rustfmt joins the pinned tuple): both formatted, both read back.
+        # (76 bytes: too long for one line, short enough once wrapped; 200
+        # bytes: too long either way, so rustfmt leaves it.)
+        for long_msg in ('2030-03-17 Headline of the day, seventy-six bytes long, wrapped by rustfmt',
+                         '2030-03-17 ' + 'A long dated headline, wrapped by rustfmt. ' * 5,
+                         '2030-03-17 x'):
+            long_msg = long_msg[:MAX_MESSAGE].rstrip()
+            with tempfile.TemporaryDirectory() as d:
+                fixture(root, d)
+                os.chdir(d)
+                assert main(['--time', str(now + 3600), '--message', long_msg, '--now', str(now),
+                             '--seed', seed]) == 0
+                assert not frozen_problems(lambda f: open(f).read()), frozen_problems(lambda f: open(f).read())
+                assert launched_inputs(lambda f: open(f).read()) == (now + 3600, long_msg, [seed], '1.0.0')
+                formatted()
+                load_reference(open(REFERENCE).read())['check'](VECTORS)
 
         # check-diff, on commits in a scratch repository.
         with tempfile.TemporaryDirectory() as d:
@@ -399,6 +476,18 @@ def selftest():
             g('commit', '-q', '-m', 'extra')
             assert any('also changed: extra.txt' in p for p in check_diff('C', 'HEAD', d))
             g('reset', '-q', '--hard', 'L')
+            # A change inside an allowed file: the testnet's port, and a
+            # testnet reference value.
+            for f, a, b in ((PARAMS, 'default_port: 19333', 'default_port: 19334'),
+                            (VECTORS, load_reference(open(REFERENCE).read())['values']()['networks']['testnet']['genesis'],
+                             '0' * 128)):
+                text = open(f).read()
+                assert text.count(a) == 1, (f, a)
+                open(f, 'w').write(text.replace(a, b))
+                g('commit', '-q', '-am', f'unrelated change in {f}')
+                assert any(p.startswith(f'{f}: not the launch edits') for p in check_diff('C', 'HEAD', d)), \
+                    check_diff('C', 'HEAD', d)
+                g('reset', '-q', '--hard', 'L')
             text = open(CARGO_TOML).read().replace('edition = "2024"', 'edition = "2021"')
             open(CARGO_TOML, 'w').write(text)
             g('commit', '-q', '-am', 'edition')

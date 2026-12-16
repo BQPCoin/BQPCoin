@@ -43,9 +43,14 @@ tag; it's a **candidate commit**:
   It passes only if exactly six files differ: `src/params.rs`,
   `tests/mainnet.rs`, `scripts/reference_vectors.py` and
   `tests/vectors.rs` (mainnet's genesis and seeds, and the values computed
-  from them), and `Cargo.toml` and `Cargo.lock` with only the package's
-  version line changed, to `1.0.0` (the `v1.0.0` tag must match it). The
-  candidate's genesis must be provisional and the launch's final. The
+  from them), and `Cargo.toml` and `Cargo.lock` (the version, `1.0.0`:
+  the `v1.0.0` tag must match it). It checks their contents, not just
+  their names: it reads L's launch inputs (genesis time and message,
+  seeds, version), makes the launch edits to C's six files itself,
+  formatted as `cargo fmt` leaves them, and requires L's files to be
+  exactly those, byte for byte. A change to the testnet, or to anything
+  else in those files, fails it. The candidate's genesis must be
+  provisional and the launch's final. The
   testnet the rehearsal ran is untouched, and so is everything else the
   gates looked at.
 

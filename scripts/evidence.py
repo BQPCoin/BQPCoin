@@ -473,6 +473,14 @@ def hosted_problems(evs, cps, network, expect_commit):
         'the candidate\'s full commit given (--expect-commit)')
     add(sorted(e.get('name') for e in evs) == list(HOSTED_FINAL),
         f'final captures of exactly {", ".join(HOSTED_FINAL)}')
+    # Every record complete before any comparison: a missing tip or digest
+    # would otherwise read as "another branch".
+    complete = lambda c: (type(c.get('height')) is int and c['height'] >= 0
+                          and all(isinstance(c.get(k), str) and c[k] for k in ('tip', 'utxo_digest')))
+    bad = [f'{c.get("name")}@{c.get("label")}' for c in cps if not complete(c)]
+    add(not bad, 'every checkpoint record has a height, a tip and a UTXO digest'
+        + (f' (incomplete: {", ".join(bad[:5])})' if bad else ''))
+    cps = [c for c in cps if complete(c)]
     chain = {h['height']: h.get('hash') for h in evs[0]['headers']} if evs else {}
     on_chain = lambda st: st is not None and chain.get(st[0]) == st[1]
     state = {}
@@ -616,6 +624,14 @@ def build_report(evs, tips, expect, checkpoints=(), expect_commit=None, expect_s
     if checkpoints or expect_same:
         lines.append('\n## Checkpoints\n')
         checkpoint_report(list(checkpoints), evs[0]['headers'], expect_same, check, lines)
+        # One block, one UTXO set: every record of a (height, tip), at any
+        # label, and every capture at it, must give the same digest.
+        seen = {}
+        for c in list(checkpoints) + [e['txout'] for e in evs]:
+            seen.setdefault((c.get('height'), c.get('tip')), set()).add(c.get('utxo_digest'))
+        split = sorted(f'{h} `{str(t)[:16]}…`' for (h, t), d in seen.items() if len(d) > 1)
+        check(not split, 'one UTXO digest for each (height, tip) across checkpoints and captures'
+              + (f' (several at {", ".join(split[:3])})' if split else ''))
 
     if hosted is not None:
         lines.append(f'\n## Hosted rehearsal gate (strict, `{hosted}`)\n')
@@ -857,6 +873,16 @@ def selftest(_):
                         next_target=evs[0]['headers'][148]['target']) if c['label'] == 'partition-ab' else c
                    for c in cps]
     assert hosted(evs, on_chain_ab), 'partition-ab on the final chain: no losing branch'
+    # The reviewer's two: partition-ab records without tip and digest (a
+    # missing tip is no losing branch), and late-joiner rows at maturity's
+    # block with another digest (one block, two UTXO sets).
+    bare = [{k: v for k, v in c.items() if k not in ('tip', 'utxo_digest')} if c['label'] == 'partition-ab' else c
+            for c in cps]
+    assert hosted(evs, bare), 'partition-ab without tip and digest'
+    assert any('incomplete' in f for f in hosted(evs, bare)), hosted(evs, bare)
+    twin = [dict(c, utxo_digest='another') if c['label'] == 'late-joiner' else c for c in cps]
+    assert any('one UTXO digest' in f for f in hosted(evs, twin)), hosted(evs, twin)
+    assert build_report(evs, [], {}, checkpoints=twin)[1], 'the generic report catches it too'
     stale = [dict(c, utxo_digest='other') if c['label'] == 'final' else c for c in cps]
     assert hosted(evs, stale), 'the final checkpoint isn\'t the captured state'
     # The local rehearsal's network: valid evidence, but not the gate.
