@@ -346,14 +346,14 @@ mainnet launch is scripted (`scripts/launch_commit.py`) and rehearsed in
 CI in a scratch worktree (`scripts/launch_dry_run.sh`); the gates still
 open are in [docs/LAUNCH.md](docs/LAUNCH.md).
 
-The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
-are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use
-constant-time comparison and selection at the source level; constant-time
-behaviour of the compiled code is not yet verified.
+The P2P KEM crate (`frodo-kem-rs`, FrodoKEM-976-SHAKE, the transport's
+only KEM) is pure Rust and unaudited. Its Fujisaki–Okamoto re-encryption
+check uses constant-time comparison and selection at the source level;
+constant-time behaviour of the compiled code is not yet verified.
 
 Separately, `.cargo/config.toml` works around an LLVM miscompilation that
 rustc 1.97 produced in release builds of *our own* SLH-DSA wrapper
-(`PublicKey::verify_with_context`), not in the KEM crates. CI runs the full
+(`PublicKey::verify_with_context`), not in the KEM crate. CI runs the full
 suite in release mode for this reason. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
 

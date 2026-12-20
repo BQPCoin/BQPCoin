@@ -29,8 +29,8 @@ release's qualification report gives the exact version per binary.
    from branches.
 
    ```bash
-   gh attestation verify bqpcoin-VERSION-x86_64-linux --repo davidmdrpi/BQPCoin \
-     --signer-workflow davidmdrpi/BQPCoin/.github/workflows/release.yml \
+   gh attestation verify bqpcoin-VERSION-x86_64-linux --repo BQPCoin/BQPCoin \
+     --signer-workflow BQPCoin/BQPCoin/.github/workflows/release.yml \
      --source-digest COMMIT --source-ref refs/tags/vVERSION
    ```
 
@@ -45,7 +45,7 @@ reproducible: the same commit, Rust toolchain (the report names it) and
 architecture give the same bytes. On Ubuntu 24.04 with that toolchain:
 
 ```bash
-git clone https://github.com/davidmdrpi/BQPCoin && cd BQPCoin && git checkout COMMIT
+git clone https://github.com/BQPCoin/BQPCoin && cd BQPCoin && git checkout COMMIT
 ```
 
 ```bash
