@@ -2159,7 +2159,7 @@ impl io::Read for Counted<'_> {
 /// Whether `stream` has something to read (or has ended) within `wait`.
 /// Reads nothing, so a record is never left half read.
 fn readable_within(stream: &TcpStream, wait: Duration) -> io::Result<bool> {
-    stream.set_read_timeout(Some(wait))?;
+    stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
     let r = stream.peek(&mut [0]);
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     match r {
@@ -2318,17 +2318,23 @@ fn run_peer(
         };
         let mut first = version;
         let mut last_heard = Instant::now();
+        let mut next_look = Instant::now();
         loop {
             // Standing by, it looks between messages whether its blocks have
             // arrived from the peer fetching them, or are its to fetch.
             if ctx.standby && first.is_none() {
-                match readable_within(&rstream, STANDBY_TICK) {
+                // By the clock, not when the link is quiet: a peer with
+                // other things to say must still get to take over.
+                let now = Instant::now();
+                if now >= next_look {
+                    next_look = now + STANDBY_TICK;
+                    ctx.pump();
+                    ctx.flush_announced();
+                    continue;
+                }
+                match readable_within(&rstream, next_look - now) {
                     Ok(true) => {}
-                    Ok(false) if last_heard.elapsed() < IDLE_TIMEOUT => {
-                        ctx.pump();
-                        ctx.flush_announced();
-                        continue;
-                    }
+                    Ok(false) if last_heard.elapsed() < IDLE_TIMEOUT => continue,
                     Ok(false) => {
                         log!(sh, "peer {} closed: idle", info2.id);
                         break;

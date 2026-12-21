@@ -178,6 +178,41 @@ fn a_silent_peer_delays_a_block_once() {
     assert!(reaches(&n, 3));
 }
 
+/// A peer standing by takes over just the same while it keeps sending other
+/// messages: from a silent fetcher, once overdue, and from one that left.
+#[test]
+fn a_busy_standby_peer_takes_over() {
+    let p = Params::regtest();
+    let blocks = chain(&p, "busy-miner", 2);
+    for (leaves, wait) in [(false, Duration::from_secs(1)), (true, NEVER)] {
+        let n = node(&p, &format!("busy-{leaves}"), wait);
+        let mut first = Raw::connect(&n, &p, "busy-0", &blocks);
+        first.send(&headers(&blocks));
+        assert_eq!(first.asked(WAIT), Some(hashes(&blocks)));
+        let mut busy = Raw::connect(&n, &p, "busy-1", &blocks);
+        busy.send(&headers(&blocks));
+        let mut first = Some(first);
+        let t = Instant::now();
+        let mut nonce = 0;
+        let got = loop {
+            // Never quiet for a whole look.
+            busy.send(&Message::Ping(nonce));
+            nonce += 1;
+            if let Some(hs) = busy.asked(Duration::from_millis(20)) {
+                break hs;
+            }
+            if leaves && nonce == 20 {
+                first = None;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "never asked");
+        };
+        assert_eq!(got, hashes(&blocks));
+        assert!(nonce > 20 && first.is_none() == leaves);
+        busy.deliver(&got);
+        assert!(reaches(&n, 2));
+    }
+}
+
 /// A peer that disconnects frees its blocks at once, and for everyone: the next one asked can't keep them either.
 #[test]
 fn a_peer_that_leaves_frees_its_blocks() {

@@ -268,6 +268,9 @@ impl Downloads {
 pub(crate) struct PowChecks {
     busy: Mutex<HashSet<Hash512>>,
     done: Condvar,
+    /// Headers looked at when choosing what to take.
+    #[cfg(test)]
+    visits: AtomicU64,
 }
 
 /// Headers taken for evaluation, given back when dropped.
@@ -306,30 +309,45 @@ impl PowChecks {
         verify: impl Fn(&[BlockHeader]) -> Result<(), E>,
         record: impl Fn(&[Hash512]),
     ) -> Result<(), E> {
-        let mut todo: Vec<(Hash512, &BlockHeader)> =
-            headers.iter().map(|h| (h.hash(), h)).collect();
+        let hashes: Vec<Hash512> = headers.iter().map(|h| h.hash()).collect();
+        let mut todo: VecDeque<(Hash512, &BlockHeader)> = hashes
+            .iter()
+            .zip(known(&hashes))
+            .zip(headers)
+            .filter(|((_, known), _)| !known)
+            .map(|((h, _), header)| (*h, header))
+            .collect();
+        // Busy when their turn came: looked at again after all the others,
+        // so that a long run is walked through, not rescanned per batch.
+        let mut deferred = VecDeque::new();
         loop {
             // Take what is free first and ask what is known second: a
             // header is given back only after it is recorded, so one that is
             // neither busy nor known is really unverified.
-            let taken: Vec<(Hash512, &BlockHeader)> = {
+            let mut taken: Vec<(Hash512, &BlockHeader)> = vec![];
+            {
                 let mut busy = self.lock();
-                let free: Vec<_> = todo
-                    .iter()
-                    .filter(|(h, _)| !busy.contains(h))
-                    .take(batch.max(1))
-                    .copied()
-                    .collect();
-                if free.is_empty() {
-                    if todo.is_empty() {
-                        return Ok(());
+                while taken.len() < batch.max(1) {
+                    let Some(next) = todo.pop_front() else { break };
+                    #[cfg(test)]
+                    self.visits.fetch_add(1, Ordering::Relaxed);
+                    if busy.insert(next.0) {
+                        taken.push(next);
+                    } else {
+                        deferred.push_back(next);
                     }
-                    drop(self.done.wait(busy).unwrap_or_else(|e| e.into_inner()));
+                }
+                if taken.is_empty() {
+                    let Some((first, _)) = deferred.front() else {
+                        return Ok(());
+                    };
+                    while busy.contains(first) {
+                        busy = self.done.wait(busy).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::swap(&mut todo, &mut deferred);
                     continue;
                 }
-                busy.extend(free.iter().map(|(h, _)| *h));
-                free
-            };
+            }
             let hashes: Vec<Hash512> = taken.iter().map(|(h, _)| *h).collect();
             let given_back = Taken {
                 checks: self,
@@ -346,8 +364,6 @@ impl PowChecks {
                 record(&need.iter().map(|h| h.hash()).collect::<Vec<_>>());
             }
             drop(given_back);
-            let settled: HashSet<Hash512> = hashes.into_iter().collect();
-            todo.retain(|(h, _)| !settled.contains(h));
         }
     }
 }
@@ -549,6 +565,42 @@ mod tests {
         });
         assert_eq!(evaluated.into_inner(), 40);
         assert!(checks.lock().is_empty());
+    }
+
+    /// The bookkeeping is linear in the run: each header is looked at once,
+    /// or, already known, not at all; a few times under contention.
+    #[test]
+    fn long_runs_are_walked_through_once() {
+        for n in [2_000u64, 12_000] {
+            let hs = headers(n);
+            let checks = PowChecks::default();
+            let lookups = AtomicU64::new(0);
+            let run = |known: bool| {
+                checks
+                    .check(
+                        &hs,
+                        4,
+                        |ids| {
+                            lookups.fetch_add(1, Ordering::Relaxed);
+                            vec![known; ids.len()]
+                        },
+                        |_| Ok::<_, ()>(()),
+                        |_| {},
+                    )
+                    .unwrap()
+            };
+            run(true);
+            assert_eq!(checks.visits.load(Ordering::Relaxed), 0);
+            assert_eq!(lookups.load(Ordering::Relaxed), 1);
+            run(false);
+            assert_eq!(checks.visits.swap(0, Ordering::Relaxed), n);
+            thread::scope(|s| {
+                s.spawn(|| run(false));
+                run(false);
+            });
+            let visits = checks.visits.load(Ordering::Relaxed);
+            assert!(visits <= 10 * n, "{visits} visits for {n} headers");
+        }
     }
 
     /// Every caller finds the bad header itself, and nothing stays taken.
