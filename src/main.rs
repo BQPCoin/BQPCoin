@@ -2,12 +2,39 @@ use bqpcoin::miner::{build_template, mine};
 use bqpcoin::*;
 use std::time::Instant;
 
+/// `println!` for the one-shot commands: a failed write follows the
+/// command's rule (`bqpcoin::cli_output`), never a panic.
+macro_rules! out {
+    () => {
+        bqpcoin::cli_output::write_fmt(format_args!("\n"))
+    };
+    ($($t:tt)*) => {
+        bqpcoin::cli_output::write_fmt(format_args!("{}\n", format_args!($($t)*)))
+    };
+}
+
+/// `print!`, the same way.
+macro_rules! out_raw {
+    ($($t:tt)*) => {
+        bqpcoin::cli_output::write_fmt(format_args!($($t)*))
+    };
+}
+
+/// Write to standard error and ignore a failure: for the usage and
+/// argument errors, which exit with their own code next whatever happens.
+macro_rules! note {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 fn parse_scheme(s: &str) -> Option<SigScheme> {
     SigScheme::from_short_name(s)
 }
 
 fn usage() -> ! {
-    eprintln!(
+    note!(
         "bqpcoin — a hash-based post-quantum blockchain (assumes P = BQP)
 
 USAGE:
@@ -110,20 +137,35 @@ USAGE:
 
 /// A command-line mistake: say what, and exit before doing anything.
 fn arg_error(m: impl std::fmt::Display) -> ! {
-    eprintln!("error: {m} (bqpcoin with no arguments shows the usage)");
+    note!("error: {m} (bqpcoin with no arguments shows the usage)");
     std::process::exit(2)
 }
 
 fn main() {
+    use bqpcoin::cli_output::{self, Closed};
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // What a failed write to standard output means (`cli_output`): output
+    // that must arrive whole fails with the command's failure code; for
+    // informational output, a reader that stopped early ends it quietly.
+    // The node writes with `say!`, which ignores a closed output.
     match args.first().map(String::as_str) {
         Some("node") => return run_node(&args[1..]),
-        Some("import-chain") => return import_chain(&args[1..]),
-        Some("qualify-block") => return qualify_block(&args[1..]),
+        Some("import-chain") => {
+            cli_output::set(Closed::Fail(1));
+            return import_chain(&args[1..]);
+        }
+        Some("qualify-block") => {
+            // 3: no verdict, as when the measurement itself fails.
+            cli_output::set(Closed::Fail(3));
+            return qualify_block(&args[1..]);
+        }
         Some(c @ ("rpc" | "wallet" | "send" | "descriptor" | "partial" | "claim")) => {
+            cli_output::set(Closed::Fail(1));
             return client::run(c, &args[1..]);
         }
-        _ => {}
+        // A seed.
+        Some("keygen") => cli_output::set(Closed::Fail(1)),
+        _ => cli_output::set(Closed::Stop),
     }
     let mut scheme = SigScheme::SlhDsaShake256s;
     let mut blocks = 5u32;
@@ -328,7 +370,7 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
     }
     let spacing = params.target_spacing_secs as f64;
     let day = 86_400.0;
-    println!(
+    out!(
         "difficulty-sim: {}, {}, {} s spacing",
         params.network,
         match rule {
@@ -347,10 +389,10 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         },
         params.target_spacing_secs
     );
-    println!(
+    out!(
         "  genesis expects {genesis_evals:.0} evaluations a block: {calibrated:.2} cores at {eval_ms} ms"
     );
-    println!(
+    out!(
         "  PoW floor:  {:.0} evaluations a block",
         difficulty::evals_per_block(params.pow_limit)
     );
@@ -358,7 +400,7 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         .iter()
         .map(|q| format!("{} cores from hour {}", q.cores, q.from_seconds / 3600.0))
         .collect();
-    println!(
+    out!(
         "  rule:       {}",
         match rule {
             difficulty::Rule::Window => format!(
@@ -386,13 +428,13 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         }
     );
     if launch_delay > 0 || jitter > 0 {
-        println!(
+        out!(
             "  mining starts {} after the genesis timestamp; clocks off by up to {jitter} s",
             human_secs(launch_delay as f64)
         );
     }
-    println!("  schedule:   {}", schedule.join(", "));
-    println!("  horizon:    {days} days, {runs} runs (seed {seed})\n");
+    out!("  schedule:   {}", schedule.join(", "));
+    out!("  horizon:    {days} days, {runs} runs (seed {seed})\n");
     let supply = difficulty::total_supply(&params) as f64;
     let last_change = phases.last().map_or(0.0, |q| q.from_seconds);
     let horizon = days * day;
@@ -426,18 +468,18 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         let run = difficulty::simulate(&cfg);
         if i == 0 {
             if window {
-                println!("run 1, by retarget period:");
+                out!("run 1, by retarget period:");
             } else {
-                println!(
+                out!(
                     "run 1, by reporting interval of {} blocks (ASERT moves the target at every block; each interval shows its first block's):",
                     params.retarget_interval
                 );
             }
-            println!("  period  first block    day  evals/block  mean interval");
+            out!("  period  first block    day  evals/block  mean interval");
             let n = run.periods.len();
             for (k, q) in run.periods.iter().enumerate() {
                 if k < 12 || k + 1 == n {
-                    println!(
+                    out!(
                         "  {:>6}  {:>11}  {:>5.1}  {:>11.0}  {:>13}{}",
                         k,
                         q.first_height,
@@ -447,10 +489,10 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
                         if q.complete { "" } else { "  (unfinished)" }
                     );
                 } else if k == 12 {
-                    println!("     ...");
+                    out!("     ...");
                 }
             }
-            println!();
+            out!();
         }
         let never = f64::INFINITY;
         first_retarget.push(
@@ -492,36 +534,36 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         lead = lead.max(run.max_lead);
     }
     let n_settled = settled_height.len();
-    println!(
+    out!(
         "over {runs} runs, median [5% to 95%]; a run that never got there counts as beyond the horizon:"
     );
     if window {
-        println!(
+        out!(
             "  first retarget after          {}",
             spread(&mut first_retarget, &human_secs)
         );
-        println!(
+        out!(
             "  settled ({:.0} to {:.0} s blocks)  {} after {since}; {n_settled} of {runs} runs settled",
             0.75 * spacing,
             spacing * 4.0 / 3.0,
             spread(&mut settled_after, &human_secs),
         );
     } else {
-        println!(
+        out!(
             "  first target change after     {}",
             spread(&mut first_change, &human_secs)
         );
     }
     if last_change > 0.0 {
-        println!(
+        out!(
             "  first block after {since}     {}",
             spread(&mut first_block, &human_secs)
         );
     }
     if gap.is_empty() {
-        println!("  longest wait for a block after {since}: no time observed after it");
+        out!("  longest wait for a block after {since}: no time observed after it");
     } else {
-        println!(
+        out!(
             "  longest wait for a block after {since}: {}",
             spread(&mut gap, &human_secs)
         );
@@ -531,24 +573,24 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
         // Periods, settling and their coins are the window rule's; ASERT's
         // recovery is in the expected-interval summary below.
     } else if finished == 0 {
-        println!("  longest finished period       none finished");
+        out!("  longest finished period       none finished");
     } else {
-        println!(
+        out!(
             "  longest finished period       {}, among the {finished} of {runs} runs that finished one",
             spread(&mut longest, &human_secs)
         );
     }
     if window {
-        println!("among the {n_settled} runs that settled:");
-        println!(
+        out!("among the {n_settled} runs that settled:");
+        out!(
             "  settled at block              {}",
             spread(&mut settled_height, &|x| format!("{x:.0}"))
         );
-        println!(
+        out!(
             "  blocks mined until settled    {}",
             spread(&mut settled_blocks, &|x| format!("{x:.0}"))
         );
-        println!(
+        out!(
             "  coins mined until settled     {}",
             spread(&mut settled_coins, &|x| format!(
                 "{:.0} BQP ({:.3}% of supply)",
@@ -557,11 +599,11 @@ fn difficulty_sim(values: &std::collections::HashMap<String, String>) {
             ))
         );
     }
-    println!(
+    out!(
         "timestamps ahead of real time up to {}; {held} blocks held for being over 2 h ahead",
         human_secs(lead)
     );
-    println!("stalled (no cores left within the horizon): {stalled} of {runs} runs");
+    out!("stalled (no cores left within the horizon): {stalled} of {runs} runs");
     rec.print(&since, sustain, spacing);
 }
 
@@ -794,27 +836,27 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         if m == hi { m } else { format!("{m} ({hi})") }
     };
     let count = |x: f64| format!("{x:.0}");
-    println!(
+    out!(
         "difficulty-sim --compare: {}, {} s blocks, genesis {:.0} evaluations a block ({calibrated:.2} cores at {eval_ms} ms), floor {floor_now}.",
         base.network,
         base.target_spacing_secs,
         difficulty::evals_per_block(base.genesis_target)
     );
-    println!(
+    out!(
         "{runs} runs a cell, {days} days each. Medians, 95th percentile in brackets; \"in band\": the expected block interval within 450–800 s at the hash rate then mining; \"7-day stretch\": the first time it then stays in band for 7 days on end, which says nothing about afterwards (\"left the band again after\" and \"time out of band after\" do). ASERT anchored at block 1, as consensus has it (rules version 8); the window rows are the rule before it.\n"
     );
-    println!("**Miners leaving** (1,000 cores from launch; time after the drop):\n");
+    out!("**Miners leaving** (1,000 cores from launch; time after the drop):\n");
     for &(_, title) in &departures {
-        println!("_{title}_\n");
-        println!(
+        out!("_{title}_\n");
+        out!(
             "| Rule | first block | in band | 7-day stretch starts | left the band again after | time out of band after | longest wait | blocks in 30 days (ideal {:.0}) |",
             30.0 * ideal_day
         );
-        println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+        out!("|---|---:|---:|---:|---:|---:|---:|---:|");
         for &(name, _, _) in &rules {
             let mut r = out.pop_front().unwrap();
             let started = r.blocks_until.len();
-            println!(
+            out!(
                 "| {name} | {} | {} | {} | {} | {} | {} | {} |",
                 mp(&mut r.first_block, &human_secs),
                 mp(&mut r.first, &human_secs),
@@ -829,18 +871,18 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
                 mp(&mut r.blocks_30, &count)
             );
         }
-        println!();
+        out!();
     }
-    println!("**Launching at the wrong size** (genesis assumes {calibrated:.2} cores):\n");
+    out!("**Launching at the wrong size** (genesis assumes {calibrated:.2} cores):\n");
     for &(_, title) in &launches {
-        println!("_{title} from the start_\n");
-        println!(
+        out!("_{title} from the start_\n");
+        out!(
             "| Rule | 7-day stretch starts | blocks until it starts | blocks in the first day (ideal {ideal_day:.0}) | blocks in the first 30 days | longest wait |"
         );
-        println!("|---|---:|---:|---:|---:|---:|");
+        out!("|---|---:|---:|---:|---:|---:|");
         for &(name, _, _) in &rules {
             let mut r = out.pop_front().unwrap();
-            println!(
+            out!(
                 "| {name} | {} | {} | {} | {} | {} |",
                 mp(&mut r.sustained, &human_secs),
                 mp(&mut r.blocks_until, &count),
@@ -849,7 +891,7 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
                 mp(&mut r.wait, &human_secs)
             );
         }
-        println!();
+        out!();
     }
     let daily = |r: &Recoveries| {
         r.daily_stats()
@@ -859,19 +901,19 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
         .map(|_| (0..rules.len()).map(|_| out.pop_front().unwrap()).collect())
         .collect();
     let mut inter: Vec<Recoveries> = (0..rules.len()).map(|_| out.pop_front().unwrap()).collect();
-    println!(
+    out!(
         "**Steady state and timestamps** and **intermittent mining** (100 cores for 6 hours a day, 1 core otherwise): blocks per day over days 31 to {days} for every rule, mean ± sd (ideal {ideal_day:.0}; a steady Poisson rate alone gives ± {:.1}), and separately over the whole run including the launch transient:\n",
         ideal_day.sqrt()
     );
-    println!(
+    out!(
         "| Rule | steady {calibrated:.2} cores | clocks ± 600 s | clocks ± 3,600 s | intermittent | intermittent, whole run | intermittent: longest wait |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+    out!("|---|---:|---:|---:|---:|---:|---:|");
     let whole = |r: &Recoveries| {
         mean_sd(&r.daily_all).map_or("—".into(), |(m, sd)| format!("{m:.1} ± {sd:.1}"))
     };
     for (i, &(name, _, _)) in rules.iter().enumerate() {
-        println!(
+        out!(
             "| {name} | {} | {} | {} | {} | {} | {} |",
             daily(&steady[0][i]),
             daily(&steady[1][i]),
@@ -881,16 +923,16 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
             mp(&mut inter[i].wait, &human_secs)
         );
     }
-    println!("\n**The floor** (the easiest target, in evaluations a block):\n");
-    println!(
+    out!("\n**The floor** (the easiest target, in evaluations a block):\n");
+    out!(
         "| Rule | floor | {calibrated:.2} → 0.01 cores at day 30: 7-day stretch starts | longest wait | launch at 0.01 cores: 7-day stretch starts |"
     );
-    println!("|---|---:|---:|---:|---:|");
+    out!("|---|---:|---:|---:|---:|");
     for &&(name, _, _) in &floor_rules {
         for &f in &floors {
             let mut drop = out.pop_front().unwrap();
             let mut tiny = out.pop_front().unwrap();
-            println!(
+            out!(
                 "| {name} | {f} | {} | {} | {} |",
                 mp(&mut drop.sustained, &human_secs),
                 mp(&mut drop.wait, &human_secs),
@@ -898,18 +940,18 @@ fn difficulty_compare(base: &Params, eval_ms: f64, days: Option<f64>, runs: u64,
             );
         }
     }
-    println!(
+    out!(
         "\n**Launch delay** (ASERT, 12 h, a steady {calibrated:.2} cores; mining starts this long after the genesis timestamp):\n"
     );
-    println!(
+    out!(
         "| Anchor | delay | blocks in the first day (ideal {ideal_day:.0}) | blocks in the first 30 days (ideal {:.0}) |",
         30.0 * ideal_day
     );
-    println!("|---|---|---:|---:|");
+    out!("|---|---|---:|---:|");
     for &(_, a) in &anchors {
         for &(_, d) in &delays {
             let mut r = out.pop_front().unwrap();
-            println!(
+            out!(
                 "| {a} | {d} | {} | {} |",
                 mp(&mut r.blocks_1, &count),
                 mp(&mut r.blocks_30, &count)
@@ -1019,48 +1061,48 @@ impl Recoveries {
 
     fn print(&mut self, since: &str, sustain: f64, spacing: f64) {
         let sustained = self.blocks_until.len();
-        println!(
+        out!(
             "recovery after {since}, by the expected block interval ({:.0} to {:.0} s at the hash rate then mining; a stretch: in band for {} on end):",
             0.75 * spacing,
             spacing * 4.0 / 3.0,
             human_secs(sustain)
         );
-        println!(
+        out!(
             "  first block                   {}",
             spread(&mut self.first_block, &human_secs)
         );
-        println!(
+        out!(
             "  first in band                 {}",
             spread(&mut self.first, &human_secs)
         );
-        println!(
+        out!(
             "  first in-band stretch starts  {}; {sustained} of {} runs",
             spread(&mut self.sustained, &human_secs),
             self.runs
         );
-        println!(
+        out!(
             "  blocks until it starts        {}",
             spread(&mut self.blocks_until, &|x| format!("{x:.0}"))
         );
         if sustained > 0 {
-            println!(
+            out!(
                 "  after it starts: left the band again in {} of {sustained} runs; time out of band {}; furthest excursion (among those) {}",
                 self.left,
                 spread(&mut self.out_share, &|x| format!("{:.2}%", 100.0 * x)),
                 spread(&mut self.worst, &human_secs)
             );
         }
-        println!(
+        out!(
             "  longest wait for a block      {}",
             spread(&mut self.wait, &human_secs)
         );
-        println!(
+        out!(
             "  blocks in the 30 days after   {} (ideal {:.0})",
             spread(&mut self.blocks_30, &|x| format!("{x:.0}")),
             30.0 * 86_400.0 / spacing
         );
         if let Some((mean, sd)) = self.daily_stats() {
-            println!(
+            out!(
                 "  blocks per day, after         mean {mean:.1}, sd {sd:.1} (ideal {:.0}; a steady Poisson rate alone gives sd {:.1})",
                 86_400.0 / spacing,
                 (86_400.0 / spacing).sqrt()
@@ -1099,29 +1141,29 @@ fn keygen(scheme: SigScheme) {
     let mut seed = [0u8; 64];
     getrandom::fill(&mut seed).expect("OS randomness unavailable");
     let w = Wallet::from_seed(seed, scheme);
-    println!("scheme:  {}", scheme.name());
-    println!("seed:    {}", bqpcoin::hash::to_hex(&seed));
-    println!("address: {}", w.primary_address());
-    println!("\nKeep the seed secret. It is the only thing needed to restore the wallet.");
+    out!("scheme:  {}", scheme.name());
+    out!("seed:    {}", bqpcoin::hash::to_hex(&seed));
+    out!("address: {}", w.primary_address());
+    out!("\nKeep the seed secret. It is the only thing needed to restore the wallet.");
 }
 
 fn params() {
     for p in [Params::mainnet(), Params::testnet(), Params::regtest()] {
-        println!("{}", p.network);
-        println!("  chain id:          {}", &p.chain_id().to_hex()[..32]);
-        println!(
+        out!("{}", p.network);
+        out!("  chain id:          {}", &p.chain_id().to_hex()[..32]);
+        out!(
             "  spendable schemes: {:?}",
             p.allowed_schemes
                 .iter()
                 .map(|s| s.name())
                 .collect::<Vec<_>>()
         );
-        println!(
+        out!(
             "  max block size:    {} MiB, at most {} signatures",
             p.max_block_bytes / (1024 * 1024),
             p.max_block_signatures
         );
-        println!(
+        out!(
             "  block spacing:     {} s, {}",
             p.target_spacing_secs,
             match p.retarget {
@@ -1135,27 +1177,27 @@ fn params() {
                 ),
             }
         );
-        println!(
+        out!(
             "  PoW:               {} MiB scratchpad, {} sequential SHAKE256 calls",
             p.pow.memory_bytes() / (1024 * 1024),
             p.pow.sequential_hashes()
         );
-        println!(
+        out!(
             "  launch difficulty: ~{} PoW evaluations per block (floor ~{})",
             bqpcoin::block::work_for_target(p.genesis_target),
             bqpcoin::block::work_for_target(p.pow_limit)
         );
-        println!(
+        out!(
             "  subsidy:           {} BQP, halving every {}",
             p.initial_subsidy / COIN,
             p.halving_interval
         );
-        println!(
+        out!(
             "  default port:      {} (RPC {})",
             p.default_port,
             p.default_port + 1
         );
-        println!("  default seeds:     {}", p.default_seeds.len());
+        out!("  default seeds:     {}", p.default_seeds.len());
         let genesis = if p.network != Params::mainnet().network {
             "fixed".to_string()
         } else if bqpcoin::params::MAINNET_GENESIS_FINAL {
@@ -1163,15 +1205,15 @@ fn params() {
         } else {
             "provisional (launch-day value not set; docs/MAINNET.md)".to_string()
         };
-        println!("  genesis:           {genesis}");
+        out!("  genesis:           {genesis}");
     }
-    println!("\nsignature schemes:");
+    out!("\nsignature schemes:");
     for s in SigScheme::ALL {
         let sig = match s.one_time_signature_len() {
             Some(one_time) => format!("{one_time:>6} B one-time, {} B fallback", s.signature_len()),
             None => format!("{:>6} B", s.signature_len()),
         };
-        println!(
+        out!(
             "  {:36} pk {:>3} B   sig {sig}",
             s.name(),
             s.public_key_len()
@@ -1184,7 +1226,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
     let t0 = params.genesis_time;
     let mut chain = Chain::new(params);
     let mut pool = Mempool::new();
-    println!(
+    out!(
         "network {} | genesis {}",
         chain.params().network,
         &chain.tip().to_hex()[..24]
@@ -1193,9 +1235,9 @@ fn demo(scheme: SigScheme, blocks: u32) {
     let t = Instant::now();
     let alice = Wallet::from_seed([0xA1; 64], scheme);
     let bob = Wallet::from_seed([0xB0; 64], scheme);
-    println!("{} keygen x2: {:?}", scheme.name(), t.elapsed());
-    println!("alice {}", alice.primary_address());
-    println!("bob   {}", bob.primary_address());
+    out!("{} keygen x2: {:?}", scheme.name(), t.elapsed());
+    out!("alice {}", alice.primary_address());
+    out!("bob   {}", bob.primary_address());
 
     let mine_one = |chain: &mut Chain, pool: &mut Mempool, to: Address| {
         let time = t0 + 600 * (chain.height() as u64 + 1);
@@ -1207,7 +1249,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
         let r = chain.submit_block(b, None).expect("valid block");
         pool.sync_with_chain(chain)
             .expect("the demo's chain is in memory");
-        println!(
+        out!(
             "  block {:>3} {}… {:>2} tx {:>7} B  pow {:>3} evals  validate {:?}  {:?}",
             chain.height(),
             &chain.tip().to_hex()[..16],
@@ -1219,11 +1261,11 @@ fn demo(scheme: SigScheme, blocks: u32) {
         );
     };
 
-    println!("\nmining {blocks} blocks to alice…");
+    out!("\nmining {blocks} blocks to alice…");
     for _ in 0..blocks {
         mine_one(&mut chain, &mut pool, alice.primary_address());
     }
-    println!(
+    out!(
         "alice balance {} BQP",
         alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
@@ -1237,7 +1279,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
             20_000,
         )
         .unwrap();
-    println!(
+    out!(
         "\nalice -> bob 12.3456789 BQP: {} input(s), {} B, signed in {:?}",
         tx.inputs.len(),
         tx.serialized_size(),
@@ -1245,22 +1287,22 @@ fn demo(scheme: SigScheme, blocks: u32) {
     );
     let t = Instant::now();
     let txid = pool.add(tx, &mut chain).expect("valid tx");
-    println!(
+    out!(
         "mempool accepted {}… (verified in {:?})",
         &txid.to_hex()[..16],
         t.elapsed()
     );
 
     mine_one(&mut chain, &mut pool, alice.primary_address());
-    println!(
+    out!(
         "\nalice balance {} BQP",
         alice.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
-    println!(
+    out!(
         "bob   balance {} BQP",
         bob.balance(&chain).expect("in memory") as f64 / COIN as f64
     );
-    println!("height {} | utxos {}", chain.height(), chain.utxo_count());
+    out!("height {} | utxos {}", chain.height(), chain.utxo_count());
 }
 
 fn pow_bench(evals: u32) {
@@ -1274,7 +1316,7 @@ fn pow_bench(evals: u32) {
         scratch.pow_hash(&header, &p);
     }
     let per = t.elapsed() / evals;
-    println!(
+    out!(
         "mainnet PoW: {} MiB, {} chained SHAKE256 calls -> {:?} per evaluation (one core)",
         p.memory_bytes() / (1024 * 1024),
         p.sequential_hashes(),
@@ -1317,48 +1359,52 @@ fn pow_quantum(race: RaceOptions) {
     let eval = bqpcoin::params::MAINNET_POW_EVAL_MS as f64 / 1000.0;
     let p = marked_fraction(params.genesis_target);
     let trials = classical_evaluations_per_core(eval, window);
-    println!(
+    out!(
         "mainnet PoW: M = {}, R = {}, {} sequential Keccak-f per evaluation, {eval} s on one core",
         main.memory_blocks,
         main.rounds,
         keccak_calls_per_evaluation(&main)
     );
-    println!(
+    out!(
         "launch target: 1 nonce in {:.0}; window: one {window} s block interval",
         1.0 / p
     );
-    println!(
+    out!(
         "one core: {trials:.0} evaluations in the window, P(at least one block) = {:.4}\n",
         classical_success(trials, p)
     );
-    println!("Fixed window, one measurement (not a block race):");
+    out!("Fixed window, one measurement (not a block race):");
     for a in [
         QuantumAssumptions::PROJECTED,
         QuantumAssumptions::OPTIMISTIC,
     ] {
         let e = estimate(&main, &a, window);
-        println!("{}:", a.name);
-        println!(
+        out!("{}:", a.name);
+        out!(
             "  one Grover iteration {:.1} s (T-depth {:.2e}, Keccak-dominated); {} complete in {window} s",
-            e.iteration_seconds, e.oracle_t_depth, e.iterations_in_window
+            e.iteration_seconds,
+            e.oracle_t_depth,
+            e.iterations_in_window
         );
-        println!(
+        out!(
             "  P(block) = {:.4} after all of them, {:.4} at the best stopping point",
             grover_success(e.iterations_in_window, p),
             grover_best_success(e.iterations_in_window, p)
         );
-        println!(
+        out!(
             "  in a block race (exponential arrivals, mean {window} s): P(one iteration uninterrupted) = {:.2e}",
             uninterrupted(e.iteration_seconds, window)
         );
-        println!(
+        out!(
             "  gate supply and width: T-count {:.2e} per oracle; {:.2e} logical qubits, {:.2e} physical\n",
-            e.oracle_t_count, e.logical_qubits, e.physical_qubits
+            e.oracle_t_count,
+            e.logical_qubits,
+            e.physical_qubits
         );
     }
     let base = (main.memory_blocks.max(1) as f64).log2().round() as u32;
-    println!("M = R = 2^k, optimistic hardware, same window and target, one measurement:");
-    println!(
+    out!("M = R = 2^k, optimistic hardware, same window and target, one measurement:");
+    out!(
         "   k   verify (s)   iterations   P(quantum)   P(quantum, best stop)   P(one core)   logical qubits"
     );
     for r in sweep(
@@ -1369,7 +1415,7 @@ fn pow_quantum(race: RaceOptions) {
         &QuantumAssumptions::OPTIMISTIC,
         base.saturating_sub(4)..=base + 3,
     ) {
-        println!(
+        out!(
             "  {:>2}   {:>10.4}   {:>10}   {:>10.4}   {:>21.4}   {:>11.4}   {:>14.2e}",
             r.log2,
             r.verify_seconds,
@@ -1380,14 +1426,16 @@ fn pow_quantum(race: RaceOptions) {
             r.logical_qubits
         );
     }
-    println!(
+    out!(
         "\nBlock race: the rest of the network finds a block every {} s on average (exponential); \
          a quantum attempt keeps one template, measures after its iterations ({} s overhead each), \
          starts over on a failure, and loses when a competing block comes first. {} machine(s); \
          one core races the same way, one evaluation per attempt.",
-        race.mean, race.overhead, race.machines
+        race.mean,
+        race.overhead,
+        race.machines
     );
-    println!(
+    out!(
         "   k   hardware     iterations   attempt (s)   P(attempt)   P(win race)   simulated    P(one core wins)"
     );
     for k in base.saturating_sub(1)..=base + 1 {
@@ -1419,7 +1467,7 @@ fn pow_quantum(race: RaceOptions) {
             } else {
                 format!("{:>10}", "-")
             };
-            println!(
+            out!(
                 "  {:>2}   {:<10}   {:>10}   {:>11.1}   {:>10.4}   {:>11}   {sim}   {:>16.4}",
                 k,
                 if n == 0 { "optimistic" } else { "projected" },
@@ -1431,7 +1479,7 @@ fn pow_quantum(race: RaceOptions) {
             );
         }
     }
-    println!(
+    out!(
         "Each row is a separate race against the same network; difficulty stays fixed. \
          Not modelled: propagation, retargeting, several quantum miners racing each other, \
          gate supply. Hardware timings are assumptions."
@@ -1440,7 +1488,8 @@ fn pow_quantum(race: RaceOptions) {
 
 /// Write a line to standard output, ignoring a closed one: a node run in
 /// the background, its output piped to something that exits, must keep
-/// running (`println!` panics on a broken pipe).
+/// running (`println!` panics on a broken pipe). The one-shot commands
+/// use `out!` instead, which fails or stops by the command's rule.
 macro_rules! say {
     ($($t:tt)*) => {{
         use std::io::Write;
@@ -1513,7 +1562,7 @@ fn import_chain(args: &[String]) {
         }
     });
     match result {
-        Ok(r) => println!(
+        Ok(r) => out!(
             "imported {} blocks in {:.0} s\ntip {}\nutxo digest {} ({} outputs)\nnullifiers {}",
             r.height,
             started.elapsed().as_secs_f64(),
@@ -1584,7 +1633,7 @@ fn qualify_block(args: &[String]) {
             arg_error("qualify-block --measure needs --genesis-time, --db and --block");
         };
         match qualify::measure(t, &db, &block) {
-            Ok(m) => println!("{}", m.to_json()),
+            Ok(m) => out!("{}", m.to_json()),
             Err(e) => {
                 eprintln!("qualify-block: {e}");
                 std::process::exit(1);
@@ -1634,13 +1683,13 @@ fn qualify_block(args: &[String]) {
     });
     let verdict = qualify::verdict(&outcomes, full);
     let cores = outcomes.first().map_or(0, |o| o.all_cores.cores);
-    println!(
+    out!(
         "bqpcoin {} ({}), {cores} core(s), {:.0} s in all\n",
         env!("CARGO_PKG_VERSION"),
         option_env!("BQPCOIN_BUILD_COMMIT").unwrap_or("commit unknown"),
         started.elapsed().as_secs_f64()
     );
-    print!("{}", qualify::table(&outcomes));
+    out_raw!("{}", qualify::table(&outcomes));
     let gate = qualify::GATE_SECS;
     let line = match verdict {
         qualify::Verdict::Pass => {
@@ -1656,7 +1705,7 @@ fn qualify_block(args: &[String]) {
             "\nNO VERDICT: the one-core figures need Linux (a process pinned to one CPU).".into()
         }
     };
-    println!("{line}");
+    out!("{line}");
     if let Some(path) = json {
         let doc = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -2179,9 +2228,9 @@ mod client {
 
     fn print(v: &Value) {
         match v {
-            Value::String(s) => println!("{s}"),
+            Value::String(s) => out!("{s}"),
             Value::Null => {}
-            v => println!("{}", serde_json::to_string_pretty(v).unwrap()),
+            v => out!("{}", serde_json::to_string_pretty(v).unwrap()),
         }
     }
 
@@ -2474,7 +2523,7 @@ mod client {
             };
             let hex = bqpcoin::hash::to_hex(&tx.to_bytes());
             if a.switches.contains("--dry-run") {
-                println!("{hex}");
+                out!("{hex}");
                 continue;
             }
             match rpc::call(c.addr, &c.cookie, "sendrawtransaction", json!([hex])) {
