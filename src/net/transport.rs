@@ -96,10 +96,20 @@ impl CipherState {
 
     /// Read and decrypt one record from a stream.
     pub fn read_record<R: Read>(&mut self, r: &mut R) -> Result<Vec<u8>, TransportError> {
+        self.read_record_within(r, MAX_RECORD_PLAINTEXT)
+    }
+
+    /// [`read_record`](Self::read_record), refusing a plaintext over `max`
+    /// bytes before reading or allocating it.
+    pub fn read_record_within<R: Read>(
+        &mut self,
+        r: &mut R,
+        max: usize,
+    ) -> Result<Vec<u8>, TransportError> {
         let mut len = [0u8; 4];
         r.read_exact(&mut len)?;
         let n = u32::from_le_bytes(len) as usize;
-        if !(TAG_LEN..=MAX_RECORD_PLAINTEXT + TAG_LEN).contains(&n) {
+        if !(TAG_LEN..=max.min(MAX_RECORD_PLAINTEXT) + TAG_LEN).contains(&n) {
             return Err(TransportError::TooLarge(n));
         }
         let mut ct = vec![0u8; n];
@@ -175,6 +185,17 @@ mod tests {
             b.read_record(&mut &wire[..]),
             Err(TransportError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn a_tighter_limit_is_enforced_exactly() {
+        let (mut a, mut b) = pair();
+        let r = a.seal(&[1; 10]).unwrap();
+        assert!(matches!(
+            b.read_record_within(&mut &r[..], 9),
+            Err(TransportError::TooLarge(_))
+        ));
+        assert_eq!(b.read_record_within(&mut &r[..], 10).unwrap(), [1; 10]);
     }
 
     #[test]

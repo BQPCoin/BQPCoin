@@ -1514,8 +1514,11 @@ signatures. That is acceptable for long-lived peer connections.
     a block or transaction ID gets it once;
   * a maximum of 32 inbound peers; a newcomer beyond that evicts one by
     peer diversity (§5b), or is refused if every peer is protected;
-  * at most 8 concurrent inbound handshakes;
-  * a 30 s handshake timeout;
+  * at most 64 inbound handshakes in progress, 8 of them computing our
+    signature (see "Handshake slots" below);
+  * 10 s for an inbound peer's first message and 30 s for a whole
+    handshake, inbound or outbound: totals, which trickled bytes don't
+    extend;
   * a 5-minute idle timeout, with pings every 60 s;
   * every length prefix checked before allocating.
 
@@ -1576,6 +1579,31 @@ challenge expires anyway. They are kept in admission order, which is also
 expiry order, so purging pops only expired entries from the front. A full
 record (100,000 live entries) answers `Busy` immediately, without scanning,
 and fails closed until entries expire.
+
+**Handshake slots** (`src/net/inbound.rs`). The puzzle prices our CPU
+time, but a connection holds a thread and a socket before solving it, and
+solving one is cheap enough that a peer can then stall. Neither may lock
+honest peers out:
+* A full table (64) evicts to make room. The victim is from the most
+  crowded network group, and in it the most crowded host (an IPv4 address
+  or IPv6 /64); then a peer that hasn't solved the puzzle before one that
+  has; then the oldest. So a flood from few places displaces itself. A
+  newcomer is refused only if every other slot is a solved puzzle alone in
+  its network group.
+* The limit of 8 applies only while a responder computes its own
+  signature, after the initiator has authenticated. Nobody holds one of
+  those permits while we wait for them, and honest peers queue for one.
+* Until a peer has completed its handshake and sent its `Version`, no
+  message of its is read past a small limit (128 KiB; `Version` itself, its
+  real maximum size).
+
+What remains: an attacker with addresses in many network groups can still
+crowd the table, evicting unsolved newcomers before they finish. That needs
+more connections in the time an honest peer takes to solve its puzzle (a
+round trip and ~90 ms) than there are slots.
+
+*Tests:* `tests/handshake_slots.rs` and the unit tests in
+`src/net/inbound.rs`.
 
 The challenge costs half a round trip, and honest nodes don't notice the
 ~90 ms next to ~3 s of SLH-DSA signing. Clock skew no longer matters,

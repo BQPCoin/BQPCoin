@@ -30,7 +30,10 @@ use super::addrman::{
     random_u64,
 };
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
-use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, Message};
+use super::inbound::{DeadlineStream, InboundSlots};
+use super::message::{
+    MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, MAX_VERSION_LEN, Message,
+};
 use super::seeds::SeedSpec;
 use super::transport::CipherState;
 use crate::block::{Block, BlockHeader};
@@ -45,7 +48,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -191,7 +194,19 @@ pub struct NodeConfig {
     pub identity: KeyPair,
     pub listen: Option<SocketAddr>,
     pub max_inbound: usize,
-    pub max_concurrent_handshakes: usize,
+    /// Inbound connections still shaking hands. Past this, a newcomer
+    /// evicts one from the most crowded network group (see
+    /// `net::inbound`), or is dropped.
+    pub max_inbound_handshakes: usize,
+    /// Of those, how many may be computing our signature at once. A
+    /// handshake counts only while it signs, never while it waits for the
+    /// peer.
+    pub max_handshake_signatures: usize,
+    /// How long an inbound peer has, from connecting, to send its first
+    /// message with the puzzle solved. A total, not a time between bytes.
+    pub handshake_first_timeout: Duration,
+    /// How long a whole handshake may take, either way, an inbound peer's
+    /// `Version` included. Also a total.
     pub handshake_timeout: Duration,
     /// Headers served per `GetHeaders` (at most [`MAX_HEADERS`]).
     pub headers_batch: usize,
@@ -265,7 +280,9 @@ impl NodeConfig {
             identity,
             listen: None,
             max_inbound: 32,
-            max_concurrent_handshakes: 8,
+            max_inbound_handshakes: 64,
+            max_handshake_signatures: 8,
+            handshake_first_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(30),
             headers_batch: MAX_HEADERS,
             user_agent: format!("bqpcoin/{}", env!("CARGO_PKG_VERSION")),
@@ -744,7 +761,8 @@ struct Shared {
     peers: Mutex<HashMap<u64, PeerHandle>>,
     banned: Mutex<HashMap<IpAddr, Instant>>,
     next_id: AtomicU64,
-    handshakes: AtomicUsize,
+    /// Inbound handshakes in progress.
+    handshakes: Arc<InboundSlots>,
     shutdown: AtomicBool,
     /// Bumped at every new tip, so a miner sees it between evaluations
     /// without taking the state lock.
@@ -2254,25 +2272,28 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
         match listener.accept() {
             Ok((stream, addr)) => {
                 // A full node still accepts handshakes (bounded by the
-                // concurrent-handshake limit); whether the newcomer gets a
-                // slot, by evicting someone, is decided after it has paid
+                // handshake slots); whether the newcomer gets a peer's
+                // place, by evicting someone, is decided after it has paid
                 // for the handshake.
-                if shared.is_banned(&addr.ip())
-                    || shared.handshakes.load(Ordering::Relaxed)
-                        >= shared.config.max_concurrent_handshakes
-                {
+                if shared.is_banned(&addr.ip()) {
                     continue; // dropped
                 }
-                shared.handshakes.fetch_add(1, Ordering::Relaxed);
+                let Ok(Some(slot)) = shared.handshakes.enter(
+                    &addr.ip(),
+                    &stream,
+                    shared.config.handshake_first_timeout,
+                    shared.config.handshake_timeout,
+                ) else {
+                    continue; // dropped
+                };
                 let sh = shared.clone();
                 thread::spawn(move || {
-                    let mut stream = stream;
                     let hs = (|| -> Result<(Established, Message, bool), NodeError> {
                         stream.set_nonblocking(false)?;
-                        stream.set_read_timeout(Some(sh.config.handshake_timeout))?;
-                        stream.set_write_timeout(Some(sh.config.handshake_timeout))?;
-                        let mut est = handshake::respond(&mut stream, &sh.handshake_config())
-                            .map_err(NodeError::Handshake)?;
+                        let mut timed = DeadlineStream::new(&stream, slot.deadline());
+                        let mut est =
+                            handshake::respond_staged(&mut timed, &sh.handshake_config(), &slot)
+                                .map_err(NodeError::Handshake)?;
                         // Wait for the dialler's Version, within the handshake
                         // timeout and still holding a handshake slot. Until
                         // then the peer isn't registered: it gets no gossip
@@ -2280,8 +2301,11 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                         // after the handshake, never gets past this point.
                         let rec = est
                             .recv
-                            .read_record(&mut stream)
+                            .read_record_within(&mut timed, MAX_VERSION_LEN)
                             .map_err(|e| NodeError::Protocol(format!("no Version: {e}")))?;
+                        // The link's own write timeout, in place of what the
+                        // deadline left (run_peer sets the read one).
+                        stream.set_write_timeout(Some(sh.config.handshake_timeout))?;
                         match Message::decode(&rec) {
                             Ok(
                                 m @ Message::Version {
@@ -2294,7 +2318,7 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                             Err(e) => Err(NodeError::Protocol(format!("undecodable Version: {e}"))),
                         }
                     })();
-                    sh.handshakes.fetch_sub(1, Ordering::Relaxed);
+                    drop(slot);
                     let res = hs.and_then(|(est, version, block_relay_only)| {
                         run_peer(
                             sh.clone(),
@@ -2411,12 +2435,19 @@ fn dial(
     if shared.is_banned(&addr.ip()) {
         return Err(NodeError::Banned);
     }
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
-    let t = Some(shared.config.handshake_timeout);
-    stream.set_read_timeout(t)?;
-    stream.set_write_timeout(t)?;
-    let est = handshake::initiate(&mut stream, &shared.handshake_config(), expected.as_ref())
-        .map_err(NodeError::Handshake)?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    let timeout = shared.config.handshake_timeout;
+    // One deadline for the whole handshake: a responder trickling bytes
+    // must not hold a dial slot (there are only a few) indefinitely.
+    let deadline = std::cell::Cell::new(Instant::now() + timeout);
+    let est = handshake::initiate(
+        &mut DeadlineStream::new(&stream, &deadline),
+        &shared.handshake_config(),
+        expected.as_ref(),
+    )
+    .map_err(NodeError::Handshake)?;
+    // The link's own write timeout (run_peer sets the read one).
+    stream.set_write_timeout(Some(timeout))?;
     Ok((addr, stream, est))
 }
 
@@ -2789,6 +2820,10 @@ impl Node {
         } else {
             Instant::now() + config.seed_fallback_delay
         };
+        let handshakes = InboundSlots::new(
+            config.max_inbound_handshakes,
+            config.max_handshake_signatures,
+        );
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -2800,7 +2835,7 @@ impl Node {
             peers: Mutex::new(HashMap::new()),
             banned: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            handshakes: AtomicUsize::new(0),
+            handshakes,
             shutdown: AtomicBool::new(false),
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),

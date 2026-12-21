@@ -15,6 +15,9 @@ pub const MAX_INV: usize = 1000;
 /// Most blocks requested at once.
 pub const MAX_BLOCK_REQUEST: usize = 16;
 const MAX_USER_AGENT: usize = 256;
+/// Largest encoded `Version`: tag, height, hash, user agent with its length
+/// prefix (at most 9 bytes), port and flag.
+pub const MAX_VERSION_LEN: usize = 1 + 4 + 64 + 9 + MAX_USER_AGENT + 2 + 1;
 /// Most addresses in one `Addr` message.
 pub const MAX_ADDR: usize = 1000;
 /// Smallest encoded `PeerAddr` (IPv4, no node ID).
@@ -307,6 +310,19 @@ mod tests {
         for m in msgs {
             assert_eq!(Message::decode(&m.encode()).unwrap(), m, "{}", m.name());
         }
+    }
+
+    #[test]
+    fn the_largest_version_fits_its_limit() {
+        let m = Message::Version {
+            best_height: u32::MAX,
+            best_hash: Hash512([3; 64]),
+            user_agent: "x".repeat(MAX_USER_AGENT),
+            listen_port: u16::MAX,
+            block_relay_only: true,
+        };
+        assert!(m.encode().len() <= MAX_VERSION_LEN);
+        assert_eq!(Message::decode(&m.encode()).unwrap(), m);
     }
 
     #[test]

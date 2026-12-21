@@ -10,6 +10,7 @@
 
 pub mod addrman;
 pub mod handshake;
+pub(crate) mod inbound;
 pub mod kem;
 pub mod message;
 pub mod node;
