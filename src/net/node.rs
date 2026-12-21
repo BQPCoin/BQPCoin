@@ -2436,8 +2436,12 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                             Err(e) => Err(NodeError::Protocol(format!("undecodable Version: {e}"))),
                         }
                     })();
-                    drop(slot);
                     let res = hs.and_then(|(est, version, block_relay_only)| {
+                        // Evicted since its last read: its stream is closed,
+                        // and registering it could displace a live peer.
+                        if !slot.finish() {
+                            return Err(NodeError::Handshake(HandshakeError::Busy));
+                        }
                         run_peer(
                             sh.clone(),
                             stream,
@@ -3455,6 +3459,52 @@ mod tests {
                 Err(NodeError::PinConflict { .. })
             ));
         }
+    }
+
+    /// A handshake evicted after its last read, just before it would become a
+    /// peer, displaces nobody on a full node.
+    #[test]
+    fn a_handshake_evicted_at_the_end_displaces_no_peer() {
+        let node = |tag: &str| {
+            let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes());
+            let mut c = NodeConfig::new(Params::regtest(), id);
+            c.listen = Some("127.0.0.1:0".parse().unwrap());
+            c.set_max_outbound(0);
+            c.max_inbound = 2;
+            Node::start(c).unwrap()
+        };
+        let a = node("late-a");
+        let ep = a.local_addr().unwrap();
+        let ids = || {
+            let mut ids: Vec<u64> = a.peers().iter().map(|p| p.id).collect();
+            ids.sort();
+            ids
+        };
+        // Two peers: the older is protected from eviction, the younger isn't.
+        let peers = [node("late-b"), node("late-c")];
+        for (i, p) in peers.iter().enumerate() {
+            p.connect(ep, Some(a.node_id())).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while ids().len() <= i {
+                assert!(Instant::now() < end, "peer {i} not registered");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let before = ids();
+        let (tx, evicted) = std::sync::mpsc::channel();
+        a.shared.handshakes.on_finish(move |slots, id| {
+            slots.evict(id);
+            let _ = tx.send(());
+        });
+        let d = node("late-d");
+        let _ = d.connect(ep, Some(a.node_id()));
+        evicted.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Long enough for it to have been registered.
+        for _ in 0..20 {
+            assert_eq!(ids(), before);
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(peers.iter().all(|p| p.peers().len() == 1));
     }
 
     /// The pin still protects: an impostor at the pinned endpoint is

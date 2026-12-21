@@ -1615,6 +1615,12 @@ honest peers out:
 * The limit of 8 applies only while a responder computes its own
   signature, after the initiator has authenticated. Nobody holds one of
   those permits while we wait for them, and honest peers queue for one.
+  A permit is held until the computation ends, even if the peer is evicted
+  meanwhile (that doesn't interrupt it), and none is granted past the
+  handshake's deadline.
+* A handshake becomes a peer only if it still held its slot at the end: one
+  evicted at the last moment, its stream closed, must not displace a live
+  peer.
 * Until a peer has completed its handshake and sent its `Version`, no
   message of its is read past a small limit (128 KiB; `Version` itself, its
   real maximum size).
