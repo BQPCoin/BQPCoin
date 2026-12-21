@@ -86,8 +86,6 @@ struct Entry {
     host: Vec<u8>,
     /// Solved our puzzle.
     admitted: bool,
-    /// Holds one of the signing permits.
-    signing: bool,
     /// To wake its thread when it is evicted.
     stream: TcpStream,
 }
@@ -97,6 +95,19 @@ struct Table {
     /// By ID; IDs increase, so a lower one connected earlier.
     entries: HashMap<u64, Entry>,
     next_id: u64,
+    /// Signatures being computed. Not a property of the entries: evicting a
+    /// peer doesn't interrupt the computation, which holds its permit until
+    /// it ends.
+    signing: usize,
+}
+
+impl Table {
+    /// Close and forget handshake `id`. Its thread notices at its next step.
+    fn evict(&mut self, id: u64) {
+        if let Some(e) = self.entries.remove(&id) {
+            let _ = e.stream.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 /// Which handshake gives up its slot to `newcomer` (already in `entries`).
@@ -134,7 +145,13 @@ pub(crate) struct InboundSlots {
     changed: Condvar,
     max: usize,
     max_signing: usize,
+    /// Called with a slot's ID as it is about to be finished.
+    #[cfg(test)]
+    finish_hook: Mutex<Option<FinishHook>>,
 }
+
+#[cfg(test)]
+type FinishHook = Box<dyn Fn(&InboundSlots, u64) + Send>;
 
 impl InboundSlots {
     /// At most `max` handshakes at once, `max_signing` of them computing
@@ -145,6 +162,8 @@ impl InboundSlots {
             changed: Condvar::new(),
             max: max.max(1),
             max_signing: max_signing.max(1),
+            #[cfg(test)]
+            finish_hook: Mutex::default(),
         })
     }
 
@@ -168,7 +187,6 @@ impl InboundSlots {
             group: netgroup(ip),
             host: host_key(ip),
             admitted: false,
-            signing: false,
             stream: stream.try_clone()?,
         };
         let mut t = self.lock();
@@ -180,10 +198,8 @@ impl InboundSlots {
                 t.entries.remove(&id);
                 return Ok(None);
             };
-            if let Some(v) = t.entries.remove(&victim) {
-                let _ = v.stream.shutdown(Shutdown::Both);
-                self.changed.notify_all();
-            }
+            t.evict(victim);
+            self.changed.notify_all();
         }
         drop(t);
         let now = Instant::now();
@@ -192,12 +208,24 @@ impl InboundSlots {
             id,
             deadline: Cell::new(now + first.min(total)),
             end: now + total,
+            signing: Cell::new(false),
         }))
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict(&self, id: u64) {
+        self.lock().evict(id);
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_finish(&self, f: impl Fn(&InboundSlots, u64) + Send + 'static) {
+        *self.finish_hook.lock().unwrap() = Some(Box::new(f));
     }
 }
 
@@ -208,12 +236,24 @@ pub(crate) struct Slot {
     id: u64,
     deadline: Cell<Instant>,
     end: Instant,
+    /// This handshake holds a signing permit.
+    signing: Cell<bool>,
 }
 
 impl Slot {
     /// The deadline in force, for the handshake's [`DeadlineStream`].
     pub(crate) fn deadline(&self) -> &Cell<Instant> {
         &self.deadline
+    }
+
+    /// The handshake is complete: give up the slot. False if it had already
+    /// been evicted, and its stream closed. After true, it can't be.
+    pub(crate) fn finish(self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &*self.slots.finish_hook.lock().unwrap() {
+            f(&self.slots, self.id);
+        }
+        self.slots.lock().entries.remove(&self.id).is_some()
     }
 }
 
@@ -233,12 +273,16 @@ impl ResponderStages for Slot {
             if !t.entries.contains_key(&self.id) {
                 return Err(HandshakeError::Busy); // evicted
             }
-            if t.entries.values().filter(|e| e.signing).count() < self.slots.max_signing {
-                break;
-            }
+            // Before looking for a permit: past the deadline, the signature
+            // could no longer be sent.
             let left = self.end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(HandshakeError::Busy);
+            }
+            if t.signing < self.slots.max_signing {
+                t.signing += 1;
+                self.signing.set(true);
+                return Ok(());
             }
             t = self
                 .slots
@@ -247,24 +291,20 @@ impl ResponderStages for Slot {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        if let Some(e) = t.entries.get_mut(&self.id) {
-            e.signing = true;
-        }
-        Ok(())
     }
 
     fn end_signing(&self) {
-        if let Some(e) = self.slots.lock().entries.get_mut(&self.id) {
-            e.signing = false;
+        if self.signing.replace(false) {
+            self.slots.lock().signing -= 1;
+            self.slots.changed.notify_all();
         }
-        self.slots.changed.notify_all();
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.end_signing(); // if it panicked while signing
         self.slots.lock().entries.remove(&self.id);
-        self.slots.changed.notify_all();
     }
 }
 
@@ -383,9 +423,68 @@ mod tests {
         let d = enter(&slots, "5.5.0.1", &near).unwrap();
         let id = d.id;
         let d = wait(d);
-        slots.lock().entries.remove(&id);
-        slots.changed.notify_all();
+        slots.evict(id);
         assert!(matches!(d.join().unwrap(), Err(HandshakeError::Busy)));
+    }
+
+    /// Evicting a signer doesn't free its permit, since the computation goes
+    /// on; the end of the computation does, once.
+    #[test]
+    fn an_evicted_signer_keeps_its_permit_until_done() {
+        let (near, _far) = socket();
+        let slots = InboundSlots::new(1, 1);
+        let a = enter(&slots, "1.1.0.1", &near).unwrap();
+        let (signing, started) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let a = thread::spawn(move || {
+            a.begin_signing().unwrap();
+            signing.send(()).unwrap();
+            finished.recv().unwrap(); // computing
+            a.end_signing();
+            a
+        });
+        started.recv().unwrap();
+        let b = enter(&slots, "2.2.0.1", &near).unwrap(); // evicts a
+        assert_eq!(slots.len(), 1);
+        let b = thread::spawn(move || b.begin_signing().map(|()| b));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!b.is_finished(), "two signatures at once");
+        finish.send(()).unwrap();
+        let a = a.join().unwrap();
+        let b = b.join().unwrap().unwrap();
+        assert_eq!(slots.lock().signing, 1);
+        // Dropping the old slot doesn't release b's permit.
+        drop(a);
+        assert_eq!(slots.lock().signing, 1);
+        drop(b);
+        assert_eq!(slots.lock().signing, 0);
+    }
+
+    /// A handshake past its deadline doesn't start signing, even with a
+    /// permit free.
+    #[test]
+    fn no_signature_is_started_past_the_deadline() {
+        let (near, _far) = socket();
+        let slots = InboundSlots::new(1, 1);
+        let ip = "1.1.0.1".parse().unwrap();
+        let s = slots
+            .enter(&ip, &near, Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(s.begin_signing(), Err(HandshakeError::Busy)));
+        assert_eq!(slots.lock().signing, 0);
+    }
+
+    /// `finish` tells whether the slot was still held.
+    #[test]
+    fn finishing_an_evicted_handshake_fails() {
+        let (near, _far) = socket();
+        let slots = InboundSlots::new(1, 1);
+        let a = enter(&slots, "1.1.0.1", &near).unwrap();
+        let b = enter(&slots, "2.2.0.1", &near).unwrap();
+        assert!(!a.finish());
+        assert!(b.finish());
+        assert_eq!(slots.len(), 0);
     }
 
     /// A peer sending a byte at a time gets the deadline, not a fresh
