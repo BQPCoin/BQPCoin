@@ -113,6 +113,26 @@ The client commands talk to a running node's RPC; pass the node's
 bqpcoin rpc getinfo --datadir /var/lib/bqpcoin --network test
 ```
 
+**When output can't be written.** The node ignores a closed output (a
+pipe whose reader exited) and keeps running. A one-shot command that can't
+write its output never panics, and never exits 0 for output it didn't
+deliver:
+
+* Informational commands (`params`, `demo`, `pow-bench`, `pow-quantum`,
+  `difficulty-sim`) stop quietly with exit 0 when their reader closes, so
+  `bqpcoin params | head -3` succeeds under `set -o pipefail`.
+* Output that must arrive whole fails, with a message on standard error:
+  `keygen`'s seed, every client command (`wallet`, `send`, `descriptor`,
+  `partial`, `claim`, `rpc`) and `import-chain` exit 1; `qualify-block`
+  exits 3, no verdict.
+* Any other write error, such as a full disk, is reported and exits 1, or
+  the command's own failure code.
+
+A pipe stores some output before its reader takes any: when everything
+fits, as with `keygen | head -1`, every write succeeds and the command
+can't tell that the reader dropped the rest. Write a seed, key or evidence
+to a file, not into a pipeline.
+
 ### As a service
 
 A systemd unit, running as its own user:

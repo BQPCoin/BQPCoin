@@ -16,6 +16,7 @@ pub mod bounded;
 pub mod chain;
 pub mod claim_tool;
 pub mod claims;
+pub mod cli_output;
 pub mod crypto;
 pub mod descriptor;
 pub mod difficulty;
