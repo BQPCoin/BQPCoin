@@ -87,7 +87,8 @@ pub enum HandshakeError {
     BadChallenge,
     /// This exact first message was already presented.
     Replay,
-    /// Too many recent handshakes to remember; try again shortly.
+    /// Too many handshakes in progress, or too many recent ones to
+    /// remember; try again shortly.
     Busy,
 }
 
@@ -446,10 +447,39 @@ pub fn initiate_with_version<S: Read + Write>(
     })
 }
 
+/// Told how far a responder's handshake has got, so that a node can bound
+/// what a peer holds at each stage. An error ends the handshake.
+pub(crate) trait ResponderStages {
+    /// The initiator solved the puzzle for a challenge of ours. Called
+    /// before the first expensive step.
+    fn admitted(&self) -> Result<(), HandshakeError> {
+        Ok(())
+    }
+    /// The initiator is authenticated, and our signature comes next. May
+    /// wait for a turn.
+    fn begin_signing(&self) -> Result<(), HandshakeError> {
+        Ok(())
+    }
+    /// Our signature is done, and not sent yet.
+    fn end_signing(&self) {}
+}
+
+struct Unstaged;
+impl ResponderStages for Unstaged {}
+
 /// Run the responder side.
 pub fn respond<S: Read + Write>(
     stream: &mut S,
     cfg: &HandshakeConfig,
+) -> Result<Established, HandshakeError> {
+    respond_staged(stream, cfg, &Unstaged)
+}
+
+/// [`respond`], reporting its progress to `stages`.
+pub(crate) fn respond_staged<S: Read + Write>(
+    stream: &mut S,
+    cfg: &HandshakeConfig,
+    stages: &dyn ResponderStages,
 ) -> Result<Established, HandshakeError> {
     let mut t = Transcript::default();
     let own;
@@ -495,6 +525,7 @@ pub fn respond<S: Read + Write>(
         return Err(HandshakeError::PuzzleUnsolved);
     }
     guard.admit(prefix, now)?;
+    stages.admitted()?;
 
     let (ct, k) = kem::encapsulate(&epk)?;
     let mut w = Writer::new();
@@ -522,7 +553,9 @@ pub fn respond<S: Read + Write>(
     t.add(&m3);
     let th3 = t.hash();
 
+    stages.begin_signing()?;
     let m4_plain = encode_auth(cfg, ROLE_R, &th3);
+    stages.end_signing();
     let m4 = hs_send.seal(&m4_plain)?;
     stream.write_all(&m4)?;
     stream.flush()?;

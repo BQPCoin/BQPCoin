@@ -190,7 +190,17 @@ fn a_small_run_validates_every_block_cold() {
         .iter()
         .map(|b| b["scenario"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["192s", "one-time", "worst-mix"]);
+    // The worst mix depends on the verification times measured, and is left
+    // out when it is one path's full block (one-time signatures can time
+    // slowest on a loaded machine). The report says what was measured.
+    let verify_us = SPENDS.map(|s| doc["verify_one_us"][s.label()].as_f64().unwrap());
+    let only = ["192s", "one-time", "worst-mix"].map(String::from);
+    let expected: Vec<String> = scenarios(&qualification_params(0), verify_us, Some(2), &only)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, expected, "{verify_us:?}");
+    assert_eq!(names[..2], ["192s", "one-time"]);
     let sizes = Sizes::new();
     for (i, b) in blocks.iter().enumerate() {
         let inputs = b["inputs"].as_u64().unwrap();
