@@ -1039,7 +1039,29 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     are queued or in flight. Re-announcing one of them is neither new nor
     re-verified, and pages that extend one are checked against it instead
     of triggering a re-fetch. PoW is skipped for headers already verified,
-    including by another peer's sync.
+    including by another peer's sync, and a header being verified for one
+    peer isn't verified again for another at the same time: that peer's
+    thread takes the next headers, or waits for the result.
+  * **One download per block** (`src/net/download.rs`). Peers offering the
+    same blocks don't each send them: one is asked, and the others stand
+    by. So that no peer can hold a block back:
+    * a fetch has an allowance of `block_wait` (10 s), plus the time its
+      arriving bytes take at 512 KiB/s (unfinished ones count up to one
+      block's maximum size). Once it is overdue, every peer standing by
+      may ask for its blocks at once, and the late peer never keeps others
+      waiting again on that connection;
+    * a block that a peer was asked for and didn't deliver (it left,
+      answered `NotFound`, or sent a body we refused) is open to everyone
+      from then on, so colluding peers can't pass it round, each within
+      its allowance;
+    * a peer that delivers in time, but at less than about half the speed
+      expected of one standing by, gives way to it between batches.
+
+    What remains: a malicious peer that is first to be asked can delay a
+    block by one allowance, once per connection. Several of them can each
+    delay a different block, but can't add their delays up on the same one.
+    *Tests:* `tests/fetch_once.rs` and the unit tests in
+    `src/net/download.rs`.
   * **Bounded download window.** A branch that passes the work gate is
     verified and scheduled in full, however long it is, so an honest
     heavier fork is never dropped. Its bodies are then fetched through a
@@ -1492,7 +1514,7 @@ signatures. That is acceptable for long-lived peer connections.
   2. Pre-check them cheaply.
   3. Verify their PoW in parallel, one header per core, banning at the
      first failure.
-  4. Download the blocks in batches of 16.
+  4. Download the blocks in batches of 16, each from one peer at a time.
   5. Ask for headers again until the peer has nothing new.
 * **Relay.** New tips are announced as single headers. Transactions are
   announced by ID and fetched on request.

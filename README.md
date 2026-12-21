@@ -265,6 +265,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/signing_state.rs` | One-time leaf reservations (NIST SP 800-208 §9.1): durable, locked, checksummed, bound to one wallet and to its live copy, so a restored backup or another wallet's state is refused |
 | `src/net/kem.rs` | FrodoKEM-976-SHAKE KEM (the session secret bound to the ciphertext and public key) |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
+| `src/net/download.rs` | Sharing sync work between peers: which one fetches a block while the others stand by, and one proof-of-work check per header |
 | `src/net/inbound.rs` | Inbound handshake slots: total deadlines, eviction from the most crowded network group, a bound on concurrent signatures |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
 | `src/net/message.rs` | Wire protocol |
@@ -324,6 +325,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
 | `tests/import.rs` | Upgrading across consensus rules that still accept the old chain: `bqpcoin import-chain` rebuilds an old-rules database block by block under the current rules (tip, UTXO set and nullifiers checked equal), a fresh node syncs the old history and balances from the imported one, and a block the current rules refuse stops the import at its height; the source (read-only) keeps its bytes, and a failed import publishes nothing and can be retried |
 | `tests/secp256k1_ct.rs` | The prover's constant-time secp256k1 arithmetic against the variable-time reference and `k256` (edge cases, 200 random keys, the three exceptional keys, the range check), and a dudect-style timing test (raw and pooled-cropped Welch's t) with a positive control (ignored by default) |
+| `tests/fetch_once.rs` | Several peers offering the same chain cost one download and one proof-of-work check per header; a silent peer delays a block once; one that disconnects or lacks the blocks frees them at once |
 | `tests/handshake_slots.rs` | Peers stalling in the handshake (idle, trickling bytes, or silent after solving the puzzle) don't lock out an honest one; a burst of honest peers all connects; a trickling responder is given up on |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds (used at once by a new node, only after a delay by one that knows peers), anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
 
