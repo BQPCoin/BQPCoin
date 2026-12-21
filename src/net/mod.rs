@@ -9,6 +9,7 @@
 //! * [`seeds`]: identity-pinned default bootstrap peers.
 
 pub mod addrman;
+pub(crate) mod download;
 pub mod handshake;
 pub(crate) mod inbound;
 pub mod kem;

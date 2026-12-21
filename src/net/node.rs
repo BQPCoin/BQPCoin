@@ -15,7 +15,8 @@
 //! Sync runs in rounds. Ask for headers; pre-check them cheaply; verify
 //! their PoW in parallel; download the blocks in batches of
 //! [`MAX_BLOCK_REQUEST`]; once the queue drains, ask for headers again until
-//! the peer has nothing new.
+//! the peer has nothing new. Peers offering the same blocks share the work:
+//! one fetches while the others stand by (see `net::download`).
 //!
 //! Peer discovery: see [`super::addrman`] for the address book. Peers
 //! advertise their listening port in `Version`; nodes exchange samples with
@@ -29,6 +30,7 @@ use super::addrman::{
     AddrBook, Exclusions, PeerAddr, canonical_endpoint, canonical_ip, is_fresh, netgroup,
     random_u64,
 };
+use super::download::{Downloads, PowChecks, STANDBY_TICK};
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
 use super::inbound::{DeadlineStream, InboundSlots};
 use super::message::{
@@ -111,6 +113,8 @@ pub const DOWNLOAD_WINDOW: usize = 1024;
 const SEND_QUEUE: usize = 1024;
 /// Default for [`NodeConfig::send_budget`].
 pub const DEFAULT_SEND_BUDGET: usize = 64 * 1024 * 1024;
+/// Default for [`NodeConfig::block_wait`].
+pub const DEFAULT_BLOCK_WAIT: Duration = Duration::from_secs(10);
 /// Default for [`NodeConfig::send_stall_timeout`].
 pub const DEFAULT_SEND_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BAN_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -244,6 +248,9 @@ pub struct NodeConfig {
     /// Block hashes queued or in flight per peer; the rest of a verified
     /// branch waits in a backlog until the window has room.
     pub download_window: usize,
+    /// How long one peer may keep the others from being asked for the same
+    /// blocks, on top of the time its bytes take to arrive.
+    pub block_wait: Duration,
     /// Outbound block-relay-only connections, in addition to
     /// `target_outbound`. They carry blocks only (no transaction or address
     /// relay), which makes them hard to discover from gossip.
@@ -300,6 +307,7 @@ impl NodeConfig {
             outbound_netgroup_diversity: !local,
             max_pending_headers: MAX_PENDING_HEADERS,
             download_window: DOWNLOAD_WINDOW,
+            block_wait: DEFAULT_BLOCK_WAIT,
             target_block_relay: DEFAULT_BLOCK_RELAY,
             feeler_interval: Some(FEELER_INTERVAL),
             send_budget: DEFAULT_SEND_BUDGET,
@@ -781,6 +789,10 @@ struct Shared {
     miner_progress: Mutex<MinerProgress>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
+    /// Headers being verified, and blocks being fetched, by any peer's
+    /// thread. `downloads` is locked after `state`, never before.
+    pow_checks: PowChecks,
+    downloads: Downloads,
     addrs: Mutex<AddrBook>,
     /// Outbound dials in progress.
     dialing: Mutex<HashMap<SocketAddr, ConnKind>>,
@@ -1349,6 +1361,9 @@ struct PeerCtx {
     got_version: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
+    /// The next blocks this peer has are being fetched from another:
+    /// [`pump`](PeerCtx::pump) again within a [`STANDBY_TICK`].
+    standby: bool,
     /// A `GetHeaders` is out and its `Headers` hasn't come back.
     headers_requested: std::cell::Cell<bool>,
     /// Transactions this peer announced while we were still downloading
@@ -1372,6 +1387,13 @@ pub const MAX_ANNOUNCED_WHILE_SYNCING: usize = 4 * MAX_INV;
 /// request is never early by the other side's clock). A whole-pool
 /// announcement is large (up to the pool's size in IDs), so it is rationed.
 pub const GETPOOL_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+impl Drop for PeerCtx {
+    /// However this peer's thread ends, others may fetch what it was.
+    fn drop(&mut self) {
+        self.shared.downloads.leave(self.info.id);
+    }
+}
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -1475,8 +1497,10 @@ impl PeerCtx {
     }
 
     /// Request the next batch of queued blocks, or the next round of
-    /// headers once the queue has drained.
+    /// headers once the queue has drained. Stands by while another peer is
+    /// fetching the next block.
     fn pump(&mut self) {
+        self.standby = false;
         let window = self.shared.config.download_window.max(1);
         loop {
             // Refill the download window from the backlog.
@@ -1490,7 +1514,7 @@ impl PeerCtx {
                 return;
             }
             let mut want = vec![];
-            {
+            let granted = {
                 let st = self.shared.lock();
                 while want.len() < MAX_BLOCK_REQUEST {
                     let Some(h) = self.sync.queue.pop_front() else {
@@ -1502,6 +1526,19 @@ impl PeerCtx {
                         want.push(h);
                     }
                 }
+                // Still under the chain's lock: a block another peer just
+                // delivered is stored before its claim is released, so it
+                // is never seen as neither.
+                self.shared
+                    .downloads
+                    .request(self.info.id, &want, Instant::now())
+            };
+            for h in want.drain(granted..).rev() {
+                self.sync.queue.push_front(h);
+                self.standby = granted == 0;
+            }
+            if self.standby {
+                return;
             }
             if !want.is_empty() {
                 self.sync.in_flight.extend(want.iter().copied());
@@ -1638,6 +1675,8 @@ impl PeerCtx {
                 for h in hs {
                     if self.sync.in_flight.remove(&h) {
                         self.sync.scheduled.remove(&h);
+                        sh.downloads
+                            .finished(self.info.id, &h, false, Instant::now());
                     }
                 }
                 self.pump();
@@ -1962,21 +2001,29 @@ impl PeerCtx {
             works[k] = w;
             w = w.saturating_sub(crate::block::work_for_target(h.target));
         }
-        // PoW only for headers not already verified (e.g. by another peer's
-        // sync). Expensive part, done without holding the state lock.
-        let need: Vec<crate::block::BlockHeader> = {
-            let st = sh.lock();
-            run.iter()
-                .filter(|h| !st.chain.is_pow_verified(&h.hash()))
-                .cloned()
-                .collect()
-        };
-        sh.pow_headers
-            .fetch_add(need.len() as u64, Ordering::Relaxed);
-        match pow::verify_headers(&need, &sh.config.params.pow) {
+        // PoW only for headers not already verified, or being verified, by
+        // another peer's sync. Expensive part, done without holding the
+        // state lock, one header per worker at a time.
+        let checked = sh.pow_checks.check(
+            &run,
+            pow::worker_stats().0,
+            |ids| {
+                let st = sh.lock();
+                ids.iter()
+                    .map(|h| st.chain.is_pow_verified(h) || st.chain.contains(h))
+                    .collect()
+            },
+            |need| {
+                sh.pow_headers
+                    .fetch_add(need.len() as u64, Ordering::Relaxed);
+                pow::verify_headers(need, &sh.config.params.pow)
+            },
+            |ids| sh.lock().chain.mark_pow_verified(ids.iter().copied()),
+        );
+        match checked {
             Ok(()) => {}
             Err(pow::VerifyError::Invalid(i)) => {
-                return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
+                return Verdict::Misbehaved(format!("header {i} of a batch fails proof-of-work"));
             }
             Err(pow::VerifyError::Internal) => {
                 // Our verifier failed, not the peer: cache and schedule
@@ -1993,7 +2040,6 @@ impl PeerCtx {
             }
         }
         let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
-        sh.lock().chain.mark_pow_verified(hashes.iter().copied());
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
         for (k, h) in run.into_iter().enumerate() {
             let hash = hashes[k];
@@ -2052,6 +2098,9 @@ impl PeerCtx {
             }
             r
         };
+        // Released only now that it is stored (or refused).
+        sh.downloads
+            .finished(self.info.id, &hash, res.is_ok(), Instant::now());
         if !entered.is_empty() {
             for m in inv_tx_messages(&entered) {
                 sh.broadcast_tx(&m, None);
@@ -2090,6 +2139,40 @@ impl PeerCtx {
         };
         self.pump();
         verdict
+    }
+}
+
+/// A peer's stream, counting the bytes read from it as they arrive.
+struct Counted<'a> {
+    stream: &'a TcpStream,
+    count: &'a AtomicU64,
+}
+
+impl io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Whether `stream` has something to read (or has ended) within `wait`.
+/// Reads nothing, so a record is never left half read.
+fn readable_within(stream: &TcpStream, wait: Duration) -> io::Result<bool> {
+    stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+    let r = stream.peek(&mut [0]);
+    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    match r {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -2212,7 +2295,9 @@ fn run_peer(
 
     let sh = shared.clone();
     let info2 = info.clone();
-    let mut rstream = stream;
+    let rstream = stream;
+    let received = Arc::new(AtomicU64::new(0));
+    shared.downloads.join(id, received.clone());
     let _ = rstream.set_read_timeout(Some(IDLE_TIMEOUT));
     thread::spawn(move || {
         let mut ctx = PeerCtx {
@@ -2224,6 +2309,7 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             queue: rqueue,
+            standby: false,
             headers_requested: std::cell::Cell::new(false),
             announced: HashSet::new(),
             announced_overflow: false,
@@ -2231,11 +2317,43 @@ fn run_peer(
             getpool_answered: None,
         };
         let mut first = version;
+        let mut last_heard = Instant::now();
+        let mut next_look = Instant::now();
         loop {
+            // Standing by, it looks between messages whether its blocks have
+            // arrived from the peer fetching them, or are its to fetch.
+            if ctx.standby && first.is_none() {
+                // By the clock, not when the link is quiet: a peer with
+                // other things to say must still get to take over.
+                let now = Instant::now();
+                if now >= next_look {
+                    next_look = now + STANDBY_TICK;
+                    ctx.pump();
+                    ctx.flush_announced();
+                    continue;
+                }
+                match readable_within(&rstream, next_look - now) {
+                    Ok(true) => {}
+                    Ok(false) if last_heard.elapsed() < IDLE_TIMEOUT => continue,
+                    Ok(false) => {
+                        log!(sh, "peer {} closed: idle", info2.id);
+                        break;
+                    }
+                    Err(e) => {
+                        log!(sh, "peer {} closed: {e}", info2.id);
+                        break;
+                    }
+                }
+            }
+            last_heard = Instant::now();
             let msg = if let Some(m) = first.take() {
                 m
             } else {
-                let rec = match recv.read_record(&mut rstream) {
+                let mut counted = Counted {
+                    stream: &rstream,
+                    count: &received,
+                };
+                let rec = match recv.read_record(&mut counted) {
                     Ok(r) => r,
                     Err(e) => {
                         log!(sh, "peer {} closed: {e}", info2.id);
@@ -2828,6 +2946,7 @@ impl Node {
             config.max_inbound_handshakes,
             config.max_handshake_signatures,
         );
+        let downloads = Downloads::new(config.block_wait, config.params.max_block_bytes);
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -2847,6 +2966,8 @@ impl Node {
             miner_submit_hook: Mutex::new(None),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
+            pow_checks: PowChecks::default(),
+            downloads,
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashMap::new()),
             eviction_key: {
