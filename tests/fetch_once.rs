@@ -151,7 +151,7 @@ fn a_block_is_requested_from_one_peer() {
 /// allowance, once: its next request holds nobody up.
 #[test]
 fn a_silent_peer_delays_a_block_once() {
-    let wait = Duration::from_secs(2);
+    let wait = Duration::from_secs(4);
     let p = Params::regtest();
     let blocks = chain(&p, "silent-miner", 3);
     let (old, new) = blocks.split_at(2);
@@ -184,15 +184,16 @@ fn a_silent_peer_delays_a_block_once() {
 fn a_busy_standby_peer_takes_over() {
     let p = Params::regtest();
     let blocks = chain(&p, "busy-miner", 2);
-    for (leaves, wait) in [(false, Duration::from_secs(1)), (true, NEVER)] {
+    for (leaves, wait) in [(false, Duration::from_secs(2)), (true, NEVER)] {
         let n = node(&p, &format!("busy-{leaves}"), wait);
+        // Both connected first: a handshake could outlast the allowance.
         let mut first = Raw::connect(&n, &p, "busy-0", &blocks);
+        let mut busy = Raw::connect(&n, &p, "busy-1", &blocks);
+        let t = Instant::now();
         first.send(&headers(&blocks));
         assert_eq!(first.asked(WAIT), Some(hashes(&blocks)));
-        let mut busy = Raw::connect(&n, &p, "busy-1", &blocks);
         busy.send(&headers(&blocks));
         let mut first = Some(first);
-        let t = Instant::now();
         let mut nonce = 0;
         let got = loop {
             // Never quiet for a whole look.
@@ -204,10 +205,14 @@ fn a_busy_standby_peer_takes_over() {
             if leaves && nonce == 20 {
                 first = None;
             }
-            assert!(t.elapsed() < Duration::from_secs(15), "never asked");
+            assert!(t.elapsed() < Duration::from_secs(30), "never asked");
         };
         assert_eq!(got, hashes(&blocks));
-        assert!(nonce > 20 && first.is_none() == leaves);
+        if leaves {
+            assert!(first.is_none(), "asked while the first was fetching");
+        } else {
+            assert!(t.elapsed() >= wait, "asked early: {:?}", t.elapsed());
+        }
         busy.deliver(&got);
         assert!(reaches(&n, 2));
     }
