@@ -308,6 +308,8 @@ impl Params {
             genesis_target: u128::MAX >> 4,
             p2p_puzzle_bits: 8,
             default_port: 19650,
+            // The testnet's seeds and minimum are for its own chain.
+            default_seeds: &[],
             min_chain_work: 0,
             ..Params::testnet()
         }

@@ -78,7 +78,9 @@ verifying a download checks the ref and commit, not just the repository.
 1. Choose a commit on `main` whose CI is green.
 2. In a pull request, set Cargo.toml's `version`, run `cargo build` so
    Cargo.lock follows (CI builds with `--locked`), commit both, and say in
-   the README's status what the release covers. Merge it.
+   the README's status what the release covers. In the same pull request,
+   set the testnet's `default_seeds` and `min_chain_work` in
+   `Params::testnet()` ("Gates a person signs off", below). Merge it.
 3. Tag the merged commit and push the tag: `git tag v0.1.0-rc.1 && git push
    origin v0.1.0-rc.1`. The workflow does the rest.
 
@@ -104,8 +106,10 @@ the draft:
   release toolchain, on the same architecture, and got the same SHA-256.
 * **Testnet seeds.** The report says how many default seeds the build has
   (`bqpcoin params`). Seed entries live in `Params::testnet()`
-  (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse
-  and are pinned). With none, the release notes must tell operators to pass
+  (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse,
+  are pinned, and are different nodes at different addresses). List at
+  least three, on different hosts and network groups, so that a new node
+  doesn't depend on one operator. With none, the release notes must tell operators to pass
   `--seed`.
 * **Minimum chain work.** `Params::testnet()`'s `min_chain_work` keeps a
   new node from downloading a cheap chain that only its first peers know
@@ -114,8 +118,8 @@ the draft:
   compared with a second, independently run node at the same height and
   tip. An honest chain's work never falls, so the current value is safe.
   Never set more: new nodes would then download nothing. Set it back to 0 at
-  a testnet reset, or the new chain can't be synced. `bqpcoin params` prints
-  the build's value.
+  a testnet reset, or the new chain can't be synced. `bqpcoin params` and
+  the report give the build's value.
 * **Scope.** A testnet release (0.x): mainnet's parameters are frozen but
   its genesis time and message are launch-day values (docs/MAINNET.md),
   and BTC claims stay disabled. A mainnet release (1.0.0 and later) asks

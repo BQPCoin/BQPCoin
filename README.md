@@ -337,6 +337,12 @@ What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
 crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery, and a wallet with an
 encrypted wallet file, a JSON-RPC interface and command-line clients.
+
+The first testnet release candidate is **0.1.0-rc.1**, for the public
+testnet only: Linux binaries for x86-64 and ARM64, with consensus rules
+version 10. It covers running a node, its wallet and its miner. BTC claims
+are disabled, and mainnet is not launched.
+
 The seed plumbing exists (identity-pinned default seeds, used only as a
 fallback), but mainnet's list is empty until launch nodes exist. A public
 testnet (`--network test`) runs mainnet's rules under its own name, genesis

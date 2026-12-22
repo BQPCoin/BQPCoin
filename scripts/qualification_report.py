@@ -316,16 +316,16 @@ def check_ci(checks, commit, required=REQUIRED_CI, ignore=()):
     return not problems, lines, problems
 
 
-def seeds_by_network(params_text):
-    """Network name -> default seed count, from `bqpcoin params`."""
-    seeds, network = {}, None
+def number_by_network(params_text, label):
+    """Network name -> the whole number `bqpcoin params` gives as LABEL."""
+    numbers, network = {}, None
     for line in (params_text or "").splitlines():
         if line and not line.startswith(" "):
             network = line.strip()
-        m = re.match(r"\s+default seeds:\s+(\d+)", line)
+        m = re.match(rf"\s+{re.escape(label)}:\s+(\d+)$", line)
         if m and network:
-            seeds[network] = int(m.group(1))
-    return seeds
+            numbers[network] = int(m.group(1))
+    return numbers
 
 
 def mainnet_genesis(params_text):
@@ -482,7 +482,8 @@ def build_report(
     )
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
-    seeds = seeds_by_network(params_text)
+    seeds = number_by_network(params_text, "default seeds")
+    min_work = number_by_network(params_text, "min chain work")
     test_seeds = seeds.get("bqpcoin-testnet-1")
     main_seeds = seeds.get("bqpcoin-main")
 
@@ -490,6 +491,16 @@ def build_report(
         return (
             f"- [ ] **{label} seeds**: {n if n is not None else 'unknown (params not read)'} default seed(s) in this build"
             + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if n == 0 else ".")
+        )
+
+    def work_line(label, n):
+        return (
+            f"- [ ] **{label} minimum chain work**: {n if n is not None else 'unknown (params not read)'} in this build"
+            + (
+                " (off: a new node downloads whatever chain it meets first). Right only for a chain that has just started or been reset."
+                if n == 0
+                else ". No more than the live chain's (`chain_work` in `bqpcoin rpc getinfo` on two independent nodes), or new nodes can't sync."
+            )
         )
 
     if launch:
@@ -516,12 +527,14 @@ def build_report(
         )
     elif mainnet:
         lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(work_line("Mainnet", min_work.get("bqpcoin-main")))
         lines.append(
             "- [ ] **Scope**: a mainnet release after launch. The launched genesis is unchanged "
             "(`LAUNCHED_GENESIS` in tests/mainnet.rs), and any consensus change is a documented upgrade."
         )
     else:
         lines.append(seed_line("Testnet", test_seeds))
+        lines.append(work_line("Testnet", min_work.get("bqpcoin-testnet-1")))
         lines.append(
             "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
             "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
@@ -563,8 +576,8 @@ def selftest():
 
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
     params = (
-        "bqpcoin-main\n  default seeds:     0\n  genesis:           provisional (launch-day value not set)\n"
-        "bqpcoin-testnet-1\n  default seeds:     2\n  genesis:           fixed\n"
+        "bqpcoin-main\n  default seeds:     0\n  min chain work:    0\n  genesis:           provisional (launch-day value not set)\n"
+        "bqpcoin-testnet-1\n  default seeds:     2\n  min chain work:    98765\n  genesis:           fixed\n"
     )
     arm = "bqpcoin-0.1.0-aarch64-linux"
     with tempfile.TemporaryDirectory() as t:
@@ -616,6 +629,9 @@ def selftest():
                 # launch release asks for the launch scope.
                 assert "**Mainnet seeds**: 3 default seed(s)" in md_m, md_m
                 assert "a testnet release" not in md_m, md_m
+                # There is no chain to take a minimum from at launch.
+                assert ("**Mainnet minimum chain work**: 0 in this build (off" in md_m) == (not launch_release), md_m
+                assert "**Testnet minimum chain work**" not in md_m, md_m
                 assert "**Testnet seeds**" not in md_m and "Hosted testnet rehearsal" in md_m, md_m
                 assert ("the mainnet launch release" in md_m) == launch_release, md_m
                 assert ("a mainnet release after launch" in md_m) == (not launch_release), md_m
@@ -625,6 +641,7 @@ def selftest():
                 assert (f"check-diff CANDIDATE {commit}" in md_m) == launch_release, md_m
                 assert ("nodes on this build" in md_m) == (not launch_release), md_m
         # A testnet release keeps the testnet sign-off.
+        assert "**Testnet minimum chain work**: 98765 in this build. No more than the live chain's" in md, md
         assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
         assert "nodes on this build" in md and "candidate commit" not in md, md
         assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
@@ -708,8 +725,10 @@ def selftest():
         assert not ci_settled(ci_cases["one required missing"], commit)
         assert not ci_settled(release_only, commit)
         # No seeds: the gate says how to connect.
-        md, _ = build_report(good, green, params.replace("     2", "     0"))
+        md, _ = build_report(good, green, params.replace("     2", "     0").replace("98765", "0"))
         assert "`--seed NODEID@HOST:PORT`" in md
+        assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
+        assert "minimum chain work**: unknown (params not read)" in build_report(good, green, None)[0]
 
         # CI data that is malformed, or incomplete by its own total_count.
         for label, checks in {
