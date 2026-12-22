@@ -189,6 +189,14 @@ pub struct Params {
     /// `--seed` and not `--no-default-seeds`. P2P-only, so not part of the
     /// consensus digest: the list can change without forking anything.
     pub default_seeds: &'static [&'static str],
+    /// The least cumulative work (in expected PoW evaluations, like
+    /// `Chain::tip_work`) a chain must prove, by its headers alone, before
+    /// a node that has less downloads its blocks. Set at each release from
+    /// the live chain (docs/RELEASE.md), it keeps a new node from filling
+    /// its disk with a cheap chain that only its first peers know. 0: no
+    /// minimum. A node's policy about what to download, not a rule about
+    /// what is valid, so not part of the consensus digest.
+    pub min_chain_work: u128,
 }
 
 impl Params {
@@ -242,6 +250,8 @@ impl Params {
             // "bqp1…@seed-1.example.org:9333"; a unit test checks every
             // entry parses and is pinned.
             default_seeds: &[],
+            // No chain to take it from before launch.
+            min_chain_work: 0,
         }
     }
 
@@ -271,6 +281,9 @@ impl Params {
             snapshot_root: None,
             // Empty until hosted testnet nodes exist.
             default_seeds: &[],
+            // To be set from the live testnet at the next release; back to
+            // 0 at a reset.
+            min_chain_work: 0,
             ..main
         }
     }
@@ -295,6 +308,7 @@ impl Params {
             genesis_target: u128::MAX >> 4,
             p2p_puzzle_bits: 8,
             default_port: 19650,
+            min_chain_work: 0,
             ..Params::testnet()
         }
     }
@@ -332,6 +346,7 @@ impl Params {
             max_block_signatures: MAX_BLOCK_SIGNATURES,
             // Never dial out on its own: test networks are local.
             default_seeds: &[],
+            min_chain_work: 0,
         }
     }
 
@@ -587,6 +602,19 @@ mod tests {
             easier > p.genesis_target * 3 && easier <= p.pow_limit,
             "a slow launch network retargets ~4x easier"
         );
+    }
+
+    /// Releases with different minimums are on one network, and local test
+    /// networks, which start from genesis, have none.
+    #[test]
+    fn the_minimum_chain_work_is_not_a_consensus_rule() {
+        let raised = Params {
+            min_chain_work: 1 << 40,
+            ..Params::testnet()
+        };
+        assert_eq!(raised.network_id(), Params::testnet().network_id());
+        assert_eq!(Params::testnet_rehearsal().min_chain_work, 0);
+        assert_eq!(Params::regtest().min_chain_work, 0);
     }
 
     #[test]

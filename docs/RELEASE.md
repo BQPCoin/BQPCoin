@@ -107,6 +107,15 @@ the draft:
   (`default_seeds`, each `NODEID@HOST:PORT`; a unit test checks they parse
   and are pinned). With none, the release notes must tell operators to pass
   `--seed`.
+* **Minimum chain work.** `Params::testnet()`'s `min_chain_work` keeps a
+  new node from downloading a cheap chain that only its first peers know
+  (ARCHITECTURE, "Minimum chain work"). In the version pull request, set it
+  to the live chain's `chain_work`: `bqpcoin rpc getinfo` on a synced node,
+  compared with a second, independently run node at the same height and
+  tip. An honest chain's work never falls, so the current value is safe.
+  Never set more: new nodes would then download nothing. Set it back to 0 at
+  a testnet reset, or the new chain can't be synced. `bqpcoin params` prints
+  the build's value.
 * **Scope.** A testnet release (0.x): mainnet's parameters are frozen but
   its genesis time and message are launch-day values (docs/MAINNET.md),
   and BTC claims stay disabled. A mainnet release (1.0.0 and later) asks

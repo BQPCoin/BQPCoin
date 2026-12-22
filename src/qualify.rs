@@ -105,6 +105,7 @@ pub fn qualification_params(genesis_time: u64) -> Params {
     p.genesis_time = genesis_time;
     p.genesis_message = b"BQPCoin full-block qualification (not a network)";
     p.default_seeds = &[];
+    p.min_chain_work = 0;
     p
 }
 

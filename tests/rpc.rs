@@ -1051,6 +1051,12 @@ fn block_headers_and_build_identity_over_rpc() {
         i["network_id"],
         json!(Params::regtest().network_id().to_hex())
     );
+    // Genesis and three blocks at regtest's difficulty, which a release's
+    // minimum chain work is taken from.
+    let work = n.with_state(|s| s.chain.tip_work());
+    assert!(work >= 4);
+    assert_eq!(i["chain_work"], json!(work.to_string()));
+    assert_eq!(i["min_chain_work"], json!("0"));
     assert_eq!(i["version"], json!(env!("CARGO_PKG_VERSION")));
     assert!(!i["build_commit"].as_str().unwrap().is_empty());
 }

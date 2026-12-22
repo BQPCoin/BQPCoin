@@ -784,6 +784,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 height,
                 tip,
                 network_id,
+                chain_work,
             ) = node.with_state(|s| {
                 let tip = s.chain.tip();
                 (
@@ -797,6 +798,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     s.chain.height(),
                     tip,
                     s.chain.params().network_id(),
+                    s.chain.tip_work(),
                 )
             });
             let (mining_paused, mining_blocks_left) = node.mining_status();
@@ -812,6 +814,11 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "snapshot_root": snapshot.map(|r| r.to_hex()),
                 "height": height,
                 "tip": tip.to_hex(),
+                // Cumulative, in expected PoW evaluations, and the least a
+                // chain must have for this node to start downloading it.
+                // Decimal strings: they can exceed a JSON number.
+                "chain_work": chain_work.to_string(),
+                "min_chain_work": node.min_chain_work().to_string(),
                 "peers": node.peers().len(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
