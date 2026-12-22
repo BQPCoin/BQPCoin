@@ -279,6 +279,24 @@ fn a_reorganisation_more_than_a_page_ahead_is_found() {
     assert_eq!(n.tip(), (8, new[7].hash()));
 }
 
+/// A page adds to a held branch at a cost that doesn't grow with the branch:
+/// one-header pages take no more bookkeeping than a single page.
+#[test]
+fn a_held_branch_is_totalled_once() {
+    let blocks = extend(&[], "pages", 40);
+    let n = node("pages", work(&blocks), |_| {});
+    let mut p = Raw::connect(&n, "pages-peer");
+    let mut seen = vec![];
+    for page in blocks.chunks(1) {
+        assert_eq!(requested(&seen), []);
+        assert_eq!(n.headers_totalled(), 0);
+        seen = p.exchange(&[headers(page)]);
+    }
+    assert_eq!(n.headers_totalled(), 40);
+    assert_eq!(p.serve(&blocks, seen), hashes(&blocks));
+    assert_eq!(n.tip(), (40, blocks[39].hash()));
+}
+
 /// Nodes: one below the minimum follows nobody until a peer's chain grows
 /// past it, over many header pages, then syncs and follows it normally.
 #[test]
@@ -308,7 +326,8 @@ fn a_new_node_syncs_once_a_peer_has_the_minimum() {
 
 /// A held branch longer than an ordinary peer may have waiting for download
 /// (here 4,001 headers), with a PoW cache far smaller, is still downloaded,
-/// new tips arriving meanwhile included, and each header checked once.
+/// new tips arriving meanwhile included, and each header's PoW checked once:
+/// not again when its block arrives, which would be under the chain's lock.
 #[test]
 fn a_long_held_branch_is_released_whole() {
     let blocks = extend(&[], "long", 4_100);
@@ -316,6 +335,7 @@ fn a_long_held_branch_is_released_whole() {
         c.max_pending_headers = 1;
         c.cache_caps.pow = 100;
     });
+    let evaluated = n.with_state(|s| s.chain.pow_evaluated());
     let mut p = Raw::connect(&n, "long-peer");
     for page in blocks[..4_000].chunks(2_000) {
         assert_eq!(requested(&p.exchange(&[headers(page)])), []);
@@ -328,4 +348,5 @@ fn a_long_held_branch_is_released_whole() {
     assert_eq!(p.serve(&blocks, seen), hashes(&blocks));
     assert_eq!(n.tip(), (4_100, blocks[4_099].hash()));
     assert_eq!(n.pow_headers_verified(), 4_100);
+    assert_eq!(n.with_state(|s| s.chain.pow_evaluated()), evaluated);
 }

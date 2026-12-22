@@ -795,6 +795,8 @@ struct Shared {
     miner_progress: Mutex<MinerProgress>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
+    /// Headers totalled for scheduling (for tests).
+    headers_totalled: AtomicU64,
     /// The operator has been told of a peer whose whole chain is below the
     /// minimum work.
     warned_low_work: AtomicBool,
@@ -2097,16 +2099,8 @@ impl PeerCtx {
                 self.sync.scheduled.len() + run.len()
             ));
         }
-        // Heights and cumulative claimed work of each header in the run:
-        // the run ends at base_height + new_len with total `claimed`.
+        // The run ends here, with total work `claimed`.
         let end_height = base_height + new_len as u32;
-        let start_height = end_height + 1 - run.len() as u32;
-        let mut works = vec![0u128; run.len()];
-        let mut w = claimed;
-        for (k, h) in run.iter().enumerate().rev() {
-            works[k] = w;
-            w = w.saturating_sub(crate::block::work_for_target(h.target));
-        }
         // PoW only for headers not already verified, or being verified, by
         // another peer's sync. Expensive part, done without holding the
         // state lock, one header per worker at a time.
@@ -2169,6 +2163,17 @@ impl PeerCtx {
             return Verdict::Ok;
         }
         self.sync.clear_pending();
+        // Each header's height and cumulative work, from the end back. Only
+        // now: a held branch comes this way with every page, and mustn't be
+        // gone through again each time.
+        let start_height = end_height + 1 - run.len() as u32;
+        let mut works = vec![0u128; run.len()];
+        let mut w = claimed;
+        for (k, h) in run.iter().enumerate().rev() {
+            sh.headers_totalled.fetch_add(1, Ordering::Relaxed);
+            works[k] = w;
+            w = w.saturating_sub(crate::block::work_for_target(h.target));
+        }
         let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
         for (k, h) in run.into_iter().enumerate() {
@@ -3101,6 +3106,7 @@ impl Node {
             miner_submit_hook: Mutex::new(None),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
+            headers_totalled: AtomicU64::new(0),
             warned_low_work: AtomicBool::new(false),
             pow_checks: PowChecks::default(),
             downloads,
@@ -3224,6 +3230,13 @@ impl Node {
         let book = self.shared.addrs.lock().unwrap();
         book.get(addr)
             .map(|pa| (pa.clone(), book.is_verified(addr), book.is_tried(addr)))
+    }
+
+    /// Headers whose cumulative work was totalled to schedule their
+    /// download (for tests).
+    #[doc(hidden)]
+    pub fn headers_totalled(&self) -> u64 {
+        self.shared.headers_totalled.load(Ordering::Relaxed)
     }
 
     /// Headers this node has submitted for PoW verification.
