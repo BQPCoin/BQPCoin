@@ -1035,6 +1035,32 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     work is added to a running total, so a branch costs one check per
     header whatever the page size. The previous version re-checked the
     whole buffer for every page, which was quadratic.
+  * **Minimum chain work.** A new node has no chain to compare a peer's
+    with, and mining at the difficulty floor is cheap, so whoever it meets
+    first could have it download a long, worthless chain. Each release can
+    therefore carry `Params::min_chain_work`, the work of the live chain
+    when it was cut (docs/RELEASE.md). While a node's own chain has less,
+    it *holds* a branch that beats its own but hasn't reached the minimum:
+    it goes on asking for headers and downloads no block. Unlike a
+    lower-work branch, a held one has its PoW checked as it arrives, so:
+    * reaching the minimum takes real work, not only claimed work;
+    * its length needs no fixed limit, and an honest chain of any length is
+      synced. Every header carries at least the floor's work, so a peer can
+      make us remember at most `min_chain_work` divided by that (16
+      evaluations on the testnet), and only headers somebody has mined.
+
+    A peer whose whole chain is below the minimum isn't blamed (it may be
+    syncing itself): the branch stays held, and its next header continues
+    it. The node warns once on standard error, since it stays where it is
+    until some peer has more. Once its own chain has the minimum, the check
+    no longer does anything.
+    The minimum isn't a consensus rule and isn't in the consensus digest: a
+    block below it is as valid as before, the node's own miner and
+    `submit_block` ignore it, and nodes with different minimums talk to each
+    other. It doesn't pick a chain either: any chain with enough work will
+    do, and the one with the most still wins. It is 0 (off) on every network
+    until a release sets it; `--min-chain-work` overrides it.
+    *Tests:* `tests/min_chain_work.rs`.
   * **No duplicate work.** Each peer keeps a record of headers whose bodies
     are queued or in flight. Re-announcing one of them is neither new nor
     re-verified, and pages that extend one are checked against it instead
@@ -1071,8 +1097,10 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     Verified-but-unfetched headers are capped per peer, sized from the gate
     itself: `max_pending_headers` plus one page (the largest run the gate
     can release), plus one page of slack for new-tip announcements during a
-    long download. That is about 14,000 headers, roughly 2.8 MiB. Only a
-    peer pushing beyond that is disconnected.
+    long download. That is about 14,000 headers, roughly 2.8 MiB. A branch
+    held for the minimum chain work and then released may be longer, and
+    raises that peer's cap by its length. Only a peer pushing beyond that
+    is disconnected.
     An earlier version capped scheduling at a fixed 4,000. A heavier fork
     that only overtook our chain after more than 4,000 buffered headers was
     then refused outright, and the peer dropped every time.

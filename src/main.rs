@@ -59,6 +59,7 @@ USAGE:
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
+                   [--min-chain-work N]
     bqpcoin import-chain --from OLD_DB --datadir DIR [--network regtest|test|test-rehearsal|main]
                    (after a consensus upgrade whose rules still accept the old chain:
                    rebuild DIR/chain.redb from a database the previous release wrote,
@@ -123,6 +124,11 @@ USAGE:
     any --seed replaces them, and --no-default-seeds turns them off. For a
     private network, pass --no-default-seeds and --connect, with
     --max-outbound 0 to dial nothing else.
+
+    --min-chain-work N: while this node's chain has less work than N (in
+    PoW evaluations, as getinfo's chain_work), it downloads blocks only from
+    a peer whose headers prove at least N. The default is the release's
+    (bqpcoin params); 0 turns it off.
 
     Networks: regtest (local, trivial PoW), test (the public testnet:
     mainnet's rules under its own name, genesis and port 19333; BTC claims
@@ -1198,6 +1204,7 @@ fn params() {
             p.default_port + 1
         );
         out!("  default seeds:     {}", p.default_seeds.len());
+        out!("  min chain work:    {}", p.min_chain_work);
         let genesis = if p.network != Params::mainnet().network {
             "fixed".to_string()
         } else if bqpcoin::params::MAINNET_GENESIS_FINAL {
@@ -1750,6 +1757,7 @@ fn run_node(args: &[String]) {
     let mut default_seeds = true;
     let mut local_peers = false;
     let mut utxo_cache_mib: Option<usize> = None;
+    let mut min_chain_work: Option<u128> = None;
     let mut it = args.iter();
     // Every option but the repeatable --connect and --seed may be given
     // once: a second value would silently replace the first.
@@ -1778,6 +1786,11 @@ fn run_node(args: &[String]) {
             "--utxo-cache" => {
                 utxo_cache_mib = Some(val().parse().unwrap_or_else(|_| {
                     arg_error("node: --utxo-cache takes a whole number of MiB")
+                }))
+            }
+            "--min-chain-work" => {
+                min_chain_work = Some(val().parse().unwrap_or_else(|_| {
+                    arg_error("node: --min-chain-work takes a whole number of PoW evaluations")
                 }))
             }
             _ => usage(),
@@ -1850,6 +1863,9 @@ fn run_node(args: &[String]) {
     }
     if let Some(mib) = utxo_cache_mib {
         cfg.cache_caps.utxos = mib.saturating_mul(1 << 20) / bqpcoin::chain::UTXO_CACHE_ENTRY_BYTES;
+    }
+    if let Some(w) = min_chain_work {
+        cfg.min_chain_work = w;
     }
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);

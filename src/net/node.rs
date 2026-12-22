@@ -245,6 +245,10 @@ pub struct NodeConfig {
     pub outbound_netgroup_diversity: bool,
     /// Lower-work headers buffered per peer before giving up on its branch.
     pub max_pending_headers: usize,
+    /// While our chain has less work than this, a peer's chain must prove
+    /// at least this much in its headers before we download its blocks.
+    /// Defaults to the network's [`Params::min_chain_work`].
+    pub min_chain_work: u128,
     /// Block hashes queued or in flight per peer; the rest of a verified
     /// branch waits in a backlog until the window has room.
     pub download_window: usize,
@@ -282,6 +286,7 @@ pub struct NodeConfig {
 impl NodeConfig {
     pub fn new(params: Params, identity: KeyPair) -> Self {
         let local = params.network.ends_with("regtest");
+        let min_chain_work = params.min_chain_work;
         NodeConfig {
             params,
             identity,
@@ -306,6 +311,7 @@ impl NodeConfig {
             accept_private_addrs: local,
             outbound_netgroup_diversity: !local,
             max_pending_headers: MAX_PENDING_HEADERS,
+            min_chain_work,
             download_window: DOWNLOAD_WINDOW,
             block_wait: DEFAULT_BLOCK_WAIT,
             target_block_relay: DEFAULT_BLOCK_RELAY,
@@ -789,6 +795,9 @@ struct Shared {
     miner_progress: Mutex<MinerProgress>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
+    /// The operator has been told of a peer whose whole chain is below the
+    /// minimum work.
+    warned_low_work: AtomicBool,
     /// Headers being verified, and blocks being fetched, by any peer's
     /// thread. `downloads` is locked after `state`, never before.
     pow_checks: PowChecks,
@@ -896,6 +905,22 @@ struct MinerControl {
 }
 
 impl Shared {
+    /// Tell the operator, once, that a peer's best chain has only `work`.
+    /// If no peer has more, the node stays where it is, and only they can
+    /// tell why.
+    fn warn_low_work(&self, work: u128) {
+        use std::io::Write as _;
+        if !self.warned_low_work.swap(true, Ordering::Relaxed) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[node] a peer's whole chain has work {work}, below this release's minimum {}: \
+                 not downloading it. Waiting for a peer with more (--min-chain-work changes \
+                 the minimum)",
+                self.config.min_chain_work
+            );
+        }
+    }
+
     /// [`Node::mine_block_until`]; `own` is the run of the node's own
     /// miner ([`Node::start_miner`]), which submits only under the control
     /// lock and while that run is current.
@@ -1312,11 +1337,22 @@ struct SyncState {
     /// request continues from here, along the peer's branch, rather than
     /// from our own tip, which a side-branch page leaves unchanged.
     continue_from: Option<Hash512>,
-    /// Pre-checked headers of a branch from this peer whose claimed work
-    /// does not (yet) exceed our tip's. Neither their PoW nor their blocks
-    /// are fetched until it does: a lower-work fork costs us only cheap
-    /// checks and bounded memory, never PoW evaluations or disk.
+    /// Pre-checked headers of a branch from this peer that we don't fetch
+    /// the blocks of (yet). Two reasons:
+    /// * its claimed work does not exceed our tip's. Its PoW isn't checked
+    ///   either: a lower-work fork costs us only cheap checks and bounded
+    ///   memory, never PoW evaluations or disk;
+    /// * it does, but our chain and it are both below
+    ///   [`NodeConfig::min_chain_work`]. Then the branch is *held*: its PoW
+    ///   is checked as it arrives, so what we remember was paid for.
     pending: Vec<crate::block::BlockHeader>,
+    /// How many of `pending`, from the first, have verified PoW.
+    pending_verified: usize,
+    /// Where each of `pending` is in it.
+    pending_index: HashMap<Hash512, usize>,
+    /// The longest held branch this peer had released for download, which
+    /// may be longer than an ordinary run of headers.
+    released: usize,
     /// Height of the last pending header, and the cumulative work the
     /// pending branch claims up to it. Kept so each new page is checked and
     /// summed on its own, not together with everything already buffered.
@@ -1332,6 +1368,33 @@ struct SyncState {
     scheduled: HashMap<Hash512, Scheduled>,
     /// Verified, scheduled hashes not yet in the download window, in order.
     backlog: VecDeque<Hash512>,
+}
+
+impl SyncState {
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_index.clear();
+        self.pending_verified = 0;
+    }
+
+    /// Keep the first `n` pending headers.
+    fn truncate_pending(&mut self, n: usize) {
+        for h in self.pending.drain(n..) {
+            self.pending_index.remove(&h.hash());
+            self.pending_tip_height -= 1;
+            self.pending_work = self
+                .pending_work
+                .saturating_sub(crate::block::work_for_target(h.target));
+        }
+        self.pending_verified = self.pending_verified.min(n);
+    }
+
+    /// Record where `pending`'s headers from `from` on are.
+    fn index_pending(&mut self, from: usize) {
+        for (i, h) in self.pending.iter().enumerate().skip(from) {
+            self.pending_index.insert(h.hash(), i);
+        }
+    }
 }
 
 struct Scheduled {
@@ -1858,25 +1921,47 @@ impl PeerCtx {
         let sh = self.shared.clone();
         let Some(last) = hs.last().map(|h| h.hash()) else {
             // Empty page: the peer has nothing beyond our locator. Whatever
-            // is still pending never overtook our chain; drop it.
+            // is still pending never overtook our chain; drop it. Unless it
+            // is held for the minimum work: the peer may still be syncing
+            // itself, and its next header continues from there.
             self.sync.more_headers = false;
             self.sync.continue_from = None;
-            self.sync.pending.clear();
+            let tip_work = sh.lock().chain.tip_work();
+            if self.sync.pending_verified > 0 && tip_work < sh.config.min_chain_work {
+                sh.warn_low_work(self.sync.pending_work);
+            } else {
+                self.sync.clear_pending();
+            }
             self.pump();
             return Verdict::Ok;
         };
         let new: Vec<_> = {
             let st = sh.lock();
-            // New = neither stored nor already scheduled for download.
+            // New = neither stored, nor already scheduled for download, nor
+            // pending.
             let first_new = hs.iter().position(|h| {
                 let hash = h.hash();
-                !st.chain.contains(&hash) && !self.sync.scheduled.contains_key(&hash)
+                !st.chain.contains(&hash)
+                    && !self.sync.scheduled.contains_key(&hash)
+                    && !self.sync.pending_index.contains_key(&hash)
             });
             match first_new {
                 Some(i) => hs[i..].to_vec(),
                 None => vec![],
             }
         };
+        if new.is_empty() && self.sync.pending_index.contains_key(&last) {
+            // A page of the pending branch again. If it reaches the end (we
+            // asked twice), what follows has been asked for. If not, the
+            // peer no longer has our branch's end: go on along its chain to
+            // where it leaves ours.
+            if self.sync.pending.last().map(|h| h.hash()) != Some(last) {
+                self.sync.continue_from = Some(last);
+                self.sync.more_headers = true;
+                self.pump();
+            }
+            return Verdict::Ok;
+        }
         if new.is_empty() {
             // Every header is already known, but the peer's branch may
             // continue past this page (e.g. it was stored as a side branch).
@@ -1888,16 +1973,29 @@ impl PeerCtx {
             self.pump();
             return Verdict::Ok;
         }
-        // Either this page continues this peer's pending lower-work branch
-        // (then only the page is checked, against the branch's last header),
-        // or it starts afresh from a stored block.
-        let continues_pending = self
-            .sync
-            .pending
-            .last()
-            .is_some_and(|p| p.hash() == new[0].prev);
-        if !continues_pending {
-            self.sync.pending.clear();
+        // Either this page continues this peer's pending branch (then only
+        // the page is checked, against the header it follows, which is the
+        // branch's last unless the peer reorganised), or it starts afresh
+        // from a stored block.
+        let follows = self.sync.pending_index.get(&new[0].prev).copied();
+        let continues_pending = follows.is_some();
+        if let Some(i) = follows {
+            self.sync.truncate_pending(i + 1);
+        } else if self.sync.pending_verified > 0 && {
+            let prev = &new[0].prev;
+            !sh.lock().chain.contains(prev) && !self.sync.scheduled.contains_key(prev)
+        } {
+            // Ahead of the held branch, such as a new tip announced while
+            // we are still going through it: carry on from where we are,
+            // rather than from our own tip again.
+            if hs.len() == 1 {
+                self.sync.continue_from = self.sync.pending.last().map(|h| h.hash());
+                self.sync.more_headers = true;
+                self.pump();
+            }
+            return Verdict::Ok;
+        } else {
+            self.sync.clear_pending();
         }
         let page_work = new.iter().fold(0u128, |w, h| {
             w.saturating_add(crate::block::work_for_target(h.target))
@@ -1955,8 +2053,8 @@ impl PeerCtx {
         let claimed = base_work.saturating_add(page_work);
         let run_len = self.sync.pending.len() + new.len();
         if claimed <= tip_work {
-            if run_len > sh.config.max_pending_headers {
-                self.sync.pending.clear();
+            if run_len - self.sync.pending_verified > sh.config.max_pending_headers {
+                self.sync.clear_pending();
                 return Verdict::Disconnect(format!(
                     "{run_len} headers without overtaking our chain's work"
                 ));
@@ -1968,7 +2066,9 @@ impl PeerCtx {
             );
             // base_height is the height just before this page.
             self.sync.pending_tip_height = base_height + new.len() as u32;
+            let len = self.sync.pending.len();
             self.sync.pending.extend(new);
+            self.sync.index_pending(len);
             self.sync.pending_work = claimed;
             self.sync.pending_block1 = block1;
             self.sync.continue_from = Some(last);
@@ -1977,14 +2077,20 @@ impl PeerCtx {
             return Verdict::Ok;
         }
         let new_len = new.len();
+        let pending_len = self.sync.pending.len();
+        let verified = self.sync.pending_verified;
         let mut run = std::mem::take(&mut self.sync.pending);
         run.extend(new);
+        if verified > 0 {
+            self.sync.released = self.sync.released.max(run.len());
+        }
         // Memory cap on verified-but-unfetched headers. The largest run the
         // work gate can hand us is `max_pending_headers` buffered headers
         // plus one page, so an honest heavier fork always fits; one more
         // page of slack covers new-tip announcements during a long
-        // download. Only a peer pushing beyond that is dropped.
-        let cap = sh.config.max_pending_headers + 2 * MAX_HEADERS;
+        // download. A held branch may be longer: it has shown the PoW for
+        // it. Only a peer pushing beyond that is dropped.
+        let cap = sh.config.max_pending_headers + 2 * MAX_HEADERS + self.sync.released;
         if self.sync.scheduled.len() + run.len() > cap {
             return Verdict::Disconnect(format!(
                 "{} verified headers awaiting download",
@@ -2005,7 +2111,7 @@ impl PeerCtx {
         // another peer's sync. Expensive part, done without holding the
         // state lock, one header per worker at a time.
         let checked = sh.pow_checks.check(
-            &run,
+            &run[verified..],
             pow::worker_stats().0,
             |ids| {
                 let st = sh.lock();
@@ -2033,12 +2139,36 @@ impl PeerCtx {
                     run.len(),
                     self.info.id
                 );
+                self.sync.clear_pending();
                 self.sync.continue_from = None;
                 self.sync.more_headers = true;
                 self.pump();
                 return Verdict::Ok;
             }
         }
+        // More work than our chain, all of it proven, but still less than
+        // any chain we should start from: hold it, and see what follows.
+        // (Once our own chain has the minimum, so does any that beats it.)
+        if claimed < sh.config.min_chain_work {
+            log!(
+                sh,
+                "peer {}: holding {} header(s) with work {claimed}, below the minimum {}",
+                self.info.id,
+                run.len(),
+                sh.config.min_chain_work
+            );
+            self.sync.pending_verified = run.len();
+            self.sync.pending = run;
+            self.sync.index_pending(pending_len);
+            self.sync.pending_tip_height = end_height;
+            self.sync.pending_work = claimed;
+            self.sync.pending_block1 = block1;
+            self.sync.continue_from = Some(last);
+            self.sync.more_headers = true;
+            self.pump();
+            return Verdict::Ok;
+        }
+        self.sync.clear_pending();
         let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
         for (k, h) in run.into_iter().enumerate() {
@@ -2067,8 +2197,8 @@ impl PeerCtx {
         // through the header-first path, which has already applied the
         // claimed-work gate and verified the PoW; an unsolicited body would
         // bypass both (PoW evaluation under the chain lock, then storage).
-        if self.sync.in_flight.remove(&hash) {
-            self.sync.scheduled.remove(&hash);
+        let pow_checked = if self.sync.in_flight.remove(&hash) {
+            self.sync.scheduled.remove(&hash).is_some()
         } else {
             log!(
                 sh,
@@ -2078,7 +2208,7 @@ impl PeerCtx {
             );
             self.pump();
             return Verdict::Ok;
-        }
+        };
         let header = block.header.clone();
         let mut entered = vec![];
         let res = {
@@ -2089,6 +2219,11 @@ impl PeerCtx {
             // database close see a still chain.
             if sh.shutdown.load(Ordering::SeqCst) {
                 return Verdict::Ok;
+            }
+            if pow_checked {
+                // Before it was scheduled. On a long branch the cache may
+                // have dropped it since.
+                st.chain.mark_pow_verified([hash]);
             }
             let r = st.chain.submit_block(block, Some(now_secs()));
             if let Ok(Accepted::NewTip { .. }) = r {
@@ -2966,6 +3101,7 @@ impl Node {
             miner_submit_hook: Mutex::new(None),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
+            warned_low_work: AtomicBool::new(false),
             pow_checks: PowChecks::default(),
             downloads,
             addrs: Mutex::new(book),
@@ -3175,6 +3311,12 @@ impl Node {
         };
         self.shared.broadcast_tx(&Message::InvTx(vec![txid]), None);
         Ok(txid)
+    }
+
+    /// The least work a chain must prove before this node, having less,
+    /// downloads its blocks ([`NodeConfig::min_chain_work`]).
+    pub fn min_chain_work(&self) -> u128 {
+        self.shared.config.min_chain_work
     }
 
     /// Mine one block on the current tip, paying `reward_to`, and
