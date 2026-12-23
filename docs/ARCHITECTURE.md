@@ -12,20 +12,71 @@ quantum computer) are defined in [THREAT_MODEL.md](THREAT_MODEL.md).
 | Layer | What it protects | Allowed assumptions | Why |
 |---|---|---|---|
 | **Consensus**: signatures, hashes, PoW, Merkle trees, migration proofs | Ownership of coins and the ledger's history | **One-way functions only** (SHAKE256) | A break here is irreversible: stolen coins stay stolen. Use the weakest assumption that can work. |
-| **Transport**: P2P encryption and peer authentication | Privacy of who relays what; resistance to eclipse attacks | Unstructured or long-studied structured problems, always **combined** | Key agreement cannot be built from one-way functions alone (Impagliazzo–Rudich), so some extra assumption is unavoidable. A break here costs privacy, not coins. |
+| **Transport**: P2P encryption and peer authentication | Privacy of who relays what; resistance to eclipse attacks | Unstructured, long-studied problems: plain LWE (FrodoKEM, §5) | Impagliazzo–Rudich rule out key agreement from a one-way function used as a black box, and no practical way around that is known, so some extra assumption is needed. A break here costs privacy, not coins. |
 
 "Zero algebraic trapdoors in consensus" is enforced by the code: every
 scheme ID accepted by `Params::allowed_schemes` is SLH-DSA over SHAKE256,
-and every consensus digest is `tagged_hash` (SHAKE256-512). The one
-256-bit hash is a policy's hashlock, which needs only preimage resistance
-(§2b).
+or LMS over SHAKE256 with an SLH-DSA fallback key (`0x05`), and every
+consensus digest is `tagged_hash` (SHAKE256-512). The one 256-bit hash is a
+policy's hashlock, which needs only preimage resistance (§2b).
 
-BQPCoin also uses **one hash function in consensus**. Your proposal mentioned
-BLAKE3-256 alongside SHA-3. I have not adopted BLAKE3 for consensus, for two
-reasons. A second hash doubles what has to be audited. And a 256-bit digest
-gives only about 85-bit collision resistance against adversary B's BHT
-attack, below the 512-bit policy used everywhere else. BLAKE3 could still be
-used *inside* the migration STARK if prover speed demands it (§6).
+Payments themselves are public: BQPCoin has no on-chain privacy, by design
+([THREAT_MODEL.md](THREAT_MODEL.md) §5).
+
+### One hash: SHAKE256, and no SHA-2
+
+BQPCoin standardises on **SHAKE256** (FIPS 202: the sponge on the full
+24-round Keccak-f[1600], the SHA-3 family) for signatures, addresses,
+Merkle trees, transaction and block IDs, proof-of-work, key derivation and
+proof transcripts. Signatures use only SHAKE parameter sets: on mainnet and
+the testnet, FIPS 205's SLH-DSA-SHAKE-192s and -256s, and SP 800-208's
+SHAKE256/192 for LMS.
+
+SHA-2 isn't known to be broken by either adversary. Leaving it out is a
+design decision: one hash family to trust and audit, not two. SLH-DSA is
+also simpler without it. An [attack on SPHINCS+][2022/1061] took about 40
+bits off the classical security of the category 5 sets that used SHA-256,
+and FIPS 205's SHA-2 sets above category 1 use SHA-512 as well. The SHAKE
+sets use SHAKE256 alone.
+
+The same rule leaves out:
+* the SHA-2 parameter sets of FIPS 205 and SP 800-208;
+* BLAKE3, which the original proposal mentioned. Besides being a second
+  hash, its 256-bit digest gives only about 85-bit collision resistance
+  against adversary B's BHT attack, below the 512-bit policy used
+  everywhere else. It is out inside provers too (§3, §6);
+* reduced-round Keccak, such as TurboSHAKE's 12 rounds, which isn't
+  SHAKE256;
+* algebraic hashes such as Poseidon (§6).
+
+**Where another cryptographic hash still appears.** No consensus rule in
+force on the testnet, or in mainnet's frozen parameters, uses any of these:
+
+| Where | Hash | Why it is there | What rests on it |
+|---|---|---|---|
+| BTC claims: circuits, claim tool and snapshot builder (§6) | SHA-256, RIPEMD-160 | Bitcoin's own address and key formats. A claim proves a HASH160 preimage, so its circuit must compute HASH160. The proof around it uses only SHAKE256 and Keccak-f[1600] | Nothing while claims are disabled, as on mainnet and the testnet (`snapshot_root: None`). Once enabled, the snapshot's unclaimed entries |
+| The wallet file's passphrase (§2c) | BLAKE2b, inside Argon2id | Argon2's definition (RFC 9106) | The encryption of a stolen wallet file |
+| P2P transport (§5) | SHAKE128, inside FrodoKEM-976-SHAKE | FrodoKEM's definition: it expands a public matrix. The same permutation as SHAKE256 | A connection's privacy, never coins |
+| Release checksums and provenance (docs/RELEASE.md) | SHA-256 | `sha256sum`, GitHub's attestations, `Cargo.lock` | Checking what is downloaded, not the running node |
+| Tests and vendored vectors | SHA-256 | Cross-checks of the claim circuits, RFC 8554's published LMS test case, digests of the fixtures | Nothing at run time |
+
+The claim code is therefore the only SHA-2 in the node. The `slh-dsa` crate
+depends on `sha2` for the parameter sets left out above, but none of it is
+linked into the release binary (docs/REVIEW.md §5).
+
+**BTC claims are the one accepted exception.** A Bitcoin address is HASH160,
+the RIPEMD-160 of a SHA-256, so a claim has to compute it. The claim code
+stays, because its exposure is narrow:
+* claims are disabled, on mainnet and the testnet;
+* if they are enabled later, SHA-256 only does Bitcoin's own jobs: its
+  address hashes, always nested with RIPEMD-160, and the checksum of a
+  Bitcoin private key given to the claim tool. BQPCoin's own block hashes,
+  signatures and proof-of-work never use it;
+* only the snapshot's unclaimed entries would rest on it. Anyone who could
+  find HASH160 preimages could claim entries that aren't theirs, but not
+  spend coins that already exist.
+
+[2022/1061]: https://eprint.iacr.org/2022/1061
 
 ## 2. Consensus signatures: SLH-DSA (FIPS 205), and an LMS hybrid **[built]**
 
@@ -169,8 +220,10 @@ key**, and a signature says which it uses.
   guarantee's test fails without it.
 * **Throughput.** A one-input, two-output payment is 16,499 bytes with
   192s, **1,224 bytes** with the hybrid's one-time path and 16,548 with
-  its fallback (a test measures them): **13.5× the payments per block**,
-  about 22.8 payments/s at 16 MiB per 600 s before block overhead.
+  its fallback (a test measures them): **13.5× smaller**. A block doesn't
+  hold 13.5× the payments, though. Since consensus rules v10 the signature
+  budget (§3) limits it to 2,048 of them, about 3.4 payments/s, which is
+  twice what fits with 192s.
 * **Implementation** (`src/lms.rs`) is generic over the hash. Tests check
   RFC 8554's Test Case 2 byte for byte (SHA-256: both trees' public keys
   and the leaf-level signature); NIST's ACVP verification vectors for
@@ -785,30 +838,89 @@ this container the time would be about 45 minutes per break-even batch;
 a large machine would make the time tolerable, but not the memory.
 
 **Recursion doesn't rescue it.** Splitting a block into per-signature
-proofs and aggregating those recursively would require verifying each
-proof inside another. With hash-only commitments, that verification is
-itself Merkle and FRI hashing: tens of thousands of Keccak-f permutations
-per proof, more than the signatures it replaces. Recursion is cheap only
-with algebraic hashes (Poseidon and similar), which §1 rules out.
+proofs and aggregating those recursively means verifying each proof inside
+another. With this proof system that is itself Merkle and FRI hashing: tens
+of thousands of Keccak-f permutations per proof, more than the signatures
+it replaces.
 
-**Verdict.** A block-wide STARK over SLH-DSA verification is **not
-viable on commodity hardware** with a uni-STARK Keccak arithmetization:
-the break-even batch alone needs hundreds of GB of prover memory. It would
-take a much narrower Keccak arithmetization (lookup-based, across
-separate tables) *and* large-memory or GPU provers to change that, and
-even then the first trade-off above (prover latency on the miner's
-critical path) remains. Throughput is better pursued through signature
-size:
+Other hash-based provers do make recursion cheap without an algebraic hash
+such as Poseidon. Research notes on a [post-quantum Zcash][pq-zcash],
+published as rough notes without warranty,
+[merge two proofs][pq-recursion] in about 0.7 s on one core. That still
+isn't an option here:
+* their circuits compute BLAKE3, and SHA-256 for
+  [the standard signature they check][pq-sha2], SLH-DSA-SHA2-128f. §1 rules
+  out both;
+* a recursive circuit computes the hash its own challenges come from, so
+  such a system's security is assumed, not proved. The notes say so of
+  theirs. Consensus shouldn't rest on that.
+
+**Leaner proofs about SHAKE exist.** The same notes describe a ledger
+without recursion, [the flat design][pq-flat]. Its hash-based proofs cover
+Keccak permutations directly, use no SHA-2, and commit to far less per
+permutation than the AIR above. These figures are the notes' own, on one
+core of a Xeon 8488C. We haven't reproduced them:
+
+| Proof | What it covers | Cost | Hashes |
+|---|---|---|---|
+| [One payment][pq-wallet] | An SLH-DSA-**SHAKE**-128f verification with every WOTS+ chain at full length (11,963 permutations), and the payment's other checks | 0.52 s, 287 MB of memory, a 710 KB proof | SHAKE256 in the signature, TurboSHAKE256 (12 rounds) in its commitments, BLAKE3 for challenges |
+| [A block][pq-block] | The hashing that checks 910 such proofs (about 6,000 permutations each, 5.5 million in all) | [46 s][pq-times], [about 4 GB][pq-memory], a 311 KB proof, checked in 0.26 s | TurboSHAKE256 in what it proves, BLAKE2b in its own commitments and challenges |
+
+* **The hundreds of GB come from the AIR above, not from using only
+  hashes.** For the first row's 11,963 permutations its trace would take
+  about 6 GB, before the blowup.
+* **A full BQPCoin block is a job of similar size.** With every chain at
+  full length, an upper bound, a 192s signature takes 5,749 permutations
+  and a 256s one 8,578. A block of about 1,000 192s signatures takes at most
+  5.8 million, about as many as the second row, but of 24 rounds, not 12.
+* **SHAKE is no handicap there.** With SLH-DSA-SHA2-128f instead, the
+  payment proof takes slightly longer, 0.55 s.
+
+**What a BQPCoin version would still need:**
+* *SHAKE256 throughout:* every commitment and challenge on the full 24
+  rounds, with neither TurboSHAKE nor BLAKE (§1). By the notes' own
+  computation, full SHAKE256 commitments grow the first proof to about
+  840 KB. They give no time for it.
+* *An argument for one hash in both roles.* The notes take challenges from
+  a second hash on purpose. A proof *about* SHAKE256 whose challenges also
+  come from SHAKE256 is outside the usual random-oracle proof. There are
+  [attacks][2025/118] on proof systems of this kind, which save memory by
+  not committing to the rounds, when a circuit can compute the proof's own
+  challenges. This is a price of the one-hash rule, and needs its own
+  analysis.
+* *The circuit itself,* for 192s and 256s and a whole block, built and
+  measured.
+
+**Verdict.** A block-wide STARK over SLH-DSA verification is **not viable
+on commodity hardware with the uni-STARK Keccak arithmetization measured
+here**: the break-even batch alone needs hundreds of GB of prover memory. A
+leaner SHAKE256-only proof is an open research question, not a plan. It
+would also keep the trade-offs above: prover latency on the miner's
+critical path, and a proof's soundness as a consensus assumption. For now,
+throughput comes from signature size:
 * allowing 128s on mainnet (§2, **[decision]**): 7.9 KB instead of
   16.2 KB per input, about 2× the transactions per block;
 * the opt-in stateful hybrid with an SLH-DSA fallback key in the same
   address (§2, **[built]**): 901-byte signatures instead of 16.2 KB, so a
-  one-input, two-output payment of 1,224 bytes instead of 16,499, about
-  13.5× the payments per block.
+  one-input, two-output payment of 1,224 bytes instead of 16,499. The
+  signature budget caps this at about 2× the payments per block too.
 
-The prototype stays in the tree as measured evidence and as the starting
-point if the hardware or arithmetization picture changes. It is not used
-by consensus.
+Both stop at the budget's 2,048 signatures, about 3.4 payments/s. Going
+further needs a larger budget, and so cheaper verification, which is what
+an aggregate proof would offer.
+
+The prototype stays in the tree as measured evidence. It is not used by
+consensus.
+
+[pq-zcash]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/README.md
+[pq-recursion]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/07-recursion.md
+[pq-sha2]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/notes/systems/recursive-design-exchanged-parts.md#a-standard-signature
+[pq-flat]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/notes/systems/flat-design.md
+[pq-wallet]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/code/quantum-proofs/chained-blake2b-oracles/bench.out
+[pq-block]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/notes/systems/flat-ledger-theorems-details.md#s2-the-block-proof
+[pq-times]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/code/shared/keccak-block-proof/times.out
+[pq-memory]: https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/code/shared/keccak-block-proof/README.md
+[2025/118]: https://eprint.iacr.org/2025/118
 
 ## 4. Proof-of-work: SeqMem-SHAKE **[built]**
 
@@ -2728,10 +2840,13 @@ Refinements to the proposal:
   Without trace and FRI blinding, the proof can leak witness bits, and here
   the witness is the user's seed. The chosen prover's ZK mode must be
   verified, or added, before any claim circuit is written.
-* **Prover hash.** SHAKE256 or SHA3-256 for consistency with §1, or BLAKE3
-  if prover speed requires it. **Algebraic hashes** (Poseidon, Rescue) are
-  excluded: they bring back the algebraic structure §1 removes. Target at
-  least 128-bit conjectured soundness for the STARK.
+* **Prover hash.** SHAKE256 and its permutation only (§1): a SHAKE256
+  transcript, and Merkle commitments on the full Keccak-f[1600] at
+  SHAKE256's rate and capacity, as built below. **Algebraic hashes**
+  (Poseidon, Rescue) are excluded: they bring back the algebraic structure
+  §1 removes. SHA-256 and RIPEMD-160 appear only in the statement, because
+  Bitcoin's addresses are made with them. Target at least 128-bit
+  conjectured soundness for the STARK.
 * **Snapshot policy for exposed raw keys** is a governance decision as much
   as a cryptographic one. The options are to exclude them, to require an
   earlier timestamped commitment, or to make them claimable only after a
@@ -3435,7 +3550,10 @@ path. That is a policy outcome for the snapshot **[decision]**.
      quantum adversary is open.
 3. **Signature aggregation** for throughput (§3): measured, and not
    viable as a block-wide uni-STARK over SLH-DSA (hundreds of GB of
-   prover memory to break even). Throughput via signature size instead.
+   prover memory to break even). A published prover for Keccak needs far
+   less, but it doesn't use SHAKE256 alone, and a proof about SHAKE256 with
+   SHAKE256 challenges needs its own soundness analysis. Throughput via
+   signature size for now.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
    (§4): estimated from published figures (`bqpcoin pow-quantum`), and

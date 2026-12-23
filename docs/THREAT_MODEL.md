@@ -70,6 +70,7 @@ design; see ARCHITECTURE.md §4).
 | Classic McEliece (binary Goppa) | Not known broken (since 1978) | Not known broken | Not used: peer identities are SLH-DSA instead |
 | ChaCha20-Poly1305 | No speed-up | Grover: 256-bit key → 128-bit | Transport record layer |
 | SHAKE256 / SHA-3 | No speed-up | Grover on preimages, BHT on collisions | **The only consensus primitive** |
+| SHA-2 (SHA-256, SHA-512) | No speed-up | Grover on preimages, BHT on collisions | **Not used**, by design: one hash family to trust, not two. The disabled BTC claims are the one accepted exception, since Bitcoin's addresses are made with SHA-256 (ARCHITECTURE.md §1) |
 | SLH-DSA (SPHINCS+) | Secure if the hash is | Grover halves preimage security | **The consensus signature** |
 | LMS (SP 800-208), stateful | Secure if the hash is, **and no one-time key signs twice** | Grover halves preimage security | Opt-in, with an SLH-DSA fallback key in the same address; consensus refuses a one-time key used before |
 | Unstructured-search PoW | No speed-up | Grover √N | Sequential-memory PoW (ARCHITECTURE.md §4) |
@@ -106,3 +107,33 @@ query-model number.
 * **A practical break of SHAKE256 itself.** BQPCoin has deliberately put
   all its eggs in this basket. In return it has exactly one assumption to
   audit.
+
+## 5. What BQPCoin doesn't hide: payments are public
+
+BQPCoin is a transparent ledger, like Bitcoin. Don't rely on it for payment
+privacy:
+
+* **Amounts, addresses and the links between them are public**, for good.
+  Every output shows its value and address, and every input names the
+  output it spends, so anyone can follow coins from block to block.
+* **One wallet's payments are easy to link.** Inputs spent together most
+  likely share an owner, and the wallet returns change to its primary
+  address.
+* **A spend reveals its public key and scheme.** A one-time (LMS)
+  signature also shows its leaf number. The wallet uses leaves in order,
+  so it tells roughly how many one-time signatures that key has made.
+* **The transport hides traffic from eavesdroppers, not from peers.** A
+  node announces its own transactions to its peers at once, so a peer that
+  hears of one first can guess where it came from. Nothing hides the
+  origin, and Tor and I2P addresses aren't supported (ARCHITECTURE.md §8).
+* **A BTC claim hides only the Bitcoin key.** The output claimed, the
+  amount and the address it pays are public.
+
+**Why.** With amounts in the clear, any node can check that no coins were
+created beyond the schedule, with nothing but arithmetic and SHAKE256.
+Hiding them without elliptic curves means proving every payment in zero
+knowledge. The supply would then rest on a large circuit and its proof
+system, and a bug there could create coins that nobody sees. Research on a
+[post-quantum Zcash](https://github.com/anthropics/crypto-notes/blob/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000012-pq-zcash/README.md)
+builds such ledgers from hashes and lattices, but leaves both full privacy
+and a quantum security level for a whole design open.
