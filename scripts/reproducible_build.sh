@@ -9,7 +9,8 @@
 # with uncommitted changes is refused) in a fresh directory, with:
 #   * the lock file (`--locked`) and no incremental compilation;
 #   * the rustflags from .cargo/config.toml plus path remapping, so neither
-#     the build directory nor CARGO_HOME ends up in the binary;
+#     the build directory, CARGO_HOME nor the toolchain's own directory ends
+#     up in the binary;
 #   * BQPCOIN_BUILD_COMMIT set to the commit (`rpc getinfo` reports it) and
 #     SOURCE_DATE_EPOCH to its commit time.
 # With --check it builds twice, in two differently named directories, and
@@ -38,6 +39,11 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"
 config_flags=$(python3 -c 'import tomllib; print(" ".join(tomllib.load(open(".cargo/config.toml", "rb"))["build"]["rustflags"]))')
 arch=$(uname -m)
 cargo_home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+# With the rust-src component installed, rustc records where the standard
+# library's source is on this machine; without it, /rustc/COMMIT. Map the
+# first to the second, so having the component doesn't change the binary.
+rust_src=$(rustc --print sysroot)/lib/rustlib/src/rust
+rust_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
 name="bqpcoin-$version-$arch-linux"
 
 export SOURCE_DATE_EPOCH
@@ -57,7 +63,7 @@ build() {
     git archive HEAD | tar -x -C "$dir/src"
     (
         cd "$dir/src"
-        RUSTFLAGS="$config_flags --remap-path-prefix=$dir/src=/bqpcoin --remap-path-prefix=$cargo_home=/cargo" \
+        RUSTFLAGS="$config_flags --remap-path-prefix=$dir/src=/bqpcoin --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rust_src=/rustc/$rust_commit" \
             cargo build --quiet --locked --release --target-dir "$dir/target" >&2
     )
     echo "$dir/target/release/bqpcoin"
