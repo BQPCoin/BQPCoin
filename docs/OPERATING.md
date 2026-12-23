@@ -11,8 +11,10 @@ one (ARCHITECTURE §5c).
 
 Release binaries are built for Linux on x86-64 and ARM64
 (`bqpcoin-VERSION-x86_64-linux`, `bqpcoin-VERSION-aarch64-linux`). They
-need glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 and newer); the
-release's qualification report gives the exact version per binary.
+need glibc 2.39 or later (Ubuntu 24.04, Debian 13, RHEL 10 and newer; the
+release's qualification report gives the exact version per binary). On an
+older system, build from source: `cargo build --locked --release`, with
+Rust 1.93 or later.
 
 1. Download the binary for your architecture, `SHA256SUMS` and
    `QUALIFICATION.md` from the release page.
@@ -55,9 +57,9 @@ scripts/reproducible_build.sh --check
 The script builds from the committed files only, twice in different
 directories, refuses a checkout with uncommitted changes, and prints the
 SHA-256 to compare with `SHA256SUMS`. Its `.buildinfo` file records the
-toolchain, linker and flags. A mismatch with the same toolchain is worth
-reporting: it means the build isn't reproducible or the binary isn't what
-the commit builds.
+toolchain, linker, C compiler and flags. A mismatch with the same
+toolchain is worth reporting: it means the build isn't reproducible or
+the binary isn't what the commit builds.
 
 ## What a node needs
 
