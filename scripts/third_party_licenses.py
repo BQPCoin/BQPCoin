@@ -12,10 +12,14 @@ write code into the binary; dev- and build-dependencies don't), and Rust's
 standard library with the crates inside it, which Cargo.lock doesn't show.
 
 The texts come from the packages themselves: every license, notice and
-copyright file each one ships. They must hold the text of a license the
-package offers: a notice, or a file that only names a license, isn't one. A
-package without that is accepted only if it offers Apache-2.0, whose text
-names no copyright holder; anything else stops here, for a person to look at.
+copyright file each one ships, and every comment in its source files that
+holds a copyright notice, since code copied from elsewhere often keeps its
+license there and nowhere else.
+
+The files must hold every word of a license the package offers: a notice, a
+file that only names a license, or part of a text isn't enough. A package
+without that is accepted only if it offers Apache-2.0, whose text names no
+copyright holder; anything else stops here, for a person to look at.
 
 Needs the release toolchain (RELEASE_TOOLCHAIN in .github/workflows/
 release.yml) with its rust-src component, and the crates' sources (cargo
@@ -35,20 +39,35 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = "THIRD-PARTY-LICENSES.txt"
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+# The terms of each license a package may rely on, besides MIT's and
+# Apache-2.0's: NAME.txt, or NAME_*.txt for another wording. A dependency
+# with any other stops here until a person has read its terms and added them.
+TERMS = os.path.join(ROOT, "scripts", "license_terms")
 LICENSE_FILE = re.compile(r"((un)?licen[cs]e|copying|copyright|notice)s?([-_.].*)?", re.I)
 APACHE_URL = re.compile(r"https?://www\.apache\.org/licenses/(LICENSE-2\.0)?")
-# A passage from the body of each license. A dependency that needs another
-# stops here until a person has read that license and added it.
-PASSAGE = {
-    "Apache-2.0": "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
-    "BSD-3-Clause": "may be used to endorse or promote products derived from this software",
-    "CC0-1.0": "overtly, fully, permanently, irrevocably and unconditionally",
-    "MIT": "Permission is hereby granted, free of charge, to any person obtaining a copy of this software",
-    "Unicode-3.0": "to any person obtaining a copy of data files and any associated documentation",
-}
 # A copy of a standard license may add a copyright notice. More than this
-# many characters is something else, so the whole file is printed.
+# many characters is something else, so the whole text is printed.
 MAX_NOTICE = 600
+
+SOURCE_FILE = re.compile(r".*\.(rs|c|h|s|asm|inc)", re.I)
+# Directories of a package whose files aren't part of its library.
+NOT_LIBRARY = ("benches", "examples", "tests")
+# A module kept outside the directory of the file that names it.
+ELSEWHERE = re.compile(r'#\[[^\]]*\bpath\s*=\s*"(\.\./[^"\n]+)"')
+# A comment that starts a line, /* to */ or a run of //, # or ; lines, and
+# what marks each of its lines as one.
+COMMENT = re.compile(r"^[ \t]*(?:/\*.*?\*/|(?://|#(?=\s)|;)[^\n]*(?:\n[ \t]*(?://|#(?=\s)|;)[^\n]*)*)", re.M | re.S)
+MARK = re.compile(r"^[ \t]*(?://[/!]?|/\*+!?|\*+/|\*+|#+|;+)? ?|[ \t]*\*+/[ \t]*$", re.M)
+COPYRIGHT = re.compile(r"(?<![\w/])copyrights?(?![\w/])|SPDX-FileCopyrightText|\(c\)\s*\d{4}|©", re.I)
+LEGAL = re.compile(COPYRIGHT.pattern + r"|licen[cs]", re.I)
+# The header with which a file offers a choice of licenses that includes MIT
+# and Apache-2.0, whose texts are always printed.
+POINTER = re.compile(
+    r"(See the COPYRIGHT file at the top-level directory of this distribution and at \S+/COPYRIGHT>?\. )?"
+    r"Licensed under .{,200}?Apache License, Version 2\.0.{,200}? MIT license .{,100}?, at your option\. "
+    r"This file may not be copied, modified, or distributed except according to those terms\.".replace(" ", r"\s+"),
+    re.S,
+)
 
 
 def fail(why):
@@ -99,18 +118,17 @@ class Standard:
 
     def notice(self, text):
         """(license, notice lines) if TEXT is a copy of MIT or Apache-2.0,
-        else None."""
+        (None, notice lines) if it only offers a choice of them, else None."""
         have = words(text)
         only = [w for w, _, _ in have]
+        around = [(None, text[: m.start()], text[m.end() :]) for m in POINTER.finditer(text)][:1]
         for name, terms in (("Apache-2.0", self.apache), ("MIT", self.mit)):
             want = plain(terms)
             i = find(want, only)
-            if i is None:
-                continue
-            before = text[: have[i][1]]
-            after = text[have[i + len(want) - 1][2] :]
-            if name == "Apache-2.0":
-                after = self.filled_in(after)
+            if i is not None:
+                after = text[have[i + len(want) - 1][2] :]
+                around.append((name, text[: have[i][1]], self.filled_in(after) if name == "Apache-2.0" else after))
+        for name, before, after in around:
             lines = [ln.strip() for ln in (before + "\n" + after).splitlines()]
             lines = [ln for ln in lines if ln and not self.TITLE.fullmatch(ln)]
             if sum(map(len, lines)) <= MAX_NOTICE:
@@ -173,6 +191,40 @@ def choices(expression):
     return ways
 
 
+def source_files(directory, within):
+    """{path: text} for the source files under DIRECTORY, except its tests,
+    examples and benches, and wherever a #[path] in them leads WITHIN."""
+    out, todo = {}, [directory]
+    while todo:
+        for base, dirs, files in os.walk(todo.pop()):
+            if base == directory:
+                dirs[:] = [d for d in dirs if d not in NOT_LIBRARY]
+            for path in (os.path.join(base, f) for f in files if SOURCE_FILE.fullmatch(f)):
+                if path not in out:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        out[path] = f.read()
+                    places = [os.path.dirname(os.path.normpath(os.path.join(base, p))) for p in ELSEWHERE.findall(out[path])]
+                    todo += [d for d in places if os.path.commonpath([d, within]) == within]
+    return out
+
+
+def source_notices(directory, within=None):
+    """[(path WITHIN, text)] for each comment that holds a copyright notice
+    in DIRECTORY's source files, from the paragraph that first mentions a
+    copyright or a license."""
+    within = within or directory
+    out = []
+    for path, source in sorted(source_files(directory, within).items()):
+        if not COPYRIGHT.search(source):
+            continue
+        for m in COMMENT.finditer(source):
+            text = "\n".join(ln.rstrip() for ln in MARK.sub("", m.group()).splitlines())
+            if COPYRIGHT.search(text):
+                start = text.rfind("\n\n", 0, LEGAL.search(text).start())
+                out.append((os.path.relpath(path, within), text[max(start, 0) :].strip("\n")))
+    return out
+
+
 def license_files(directory, skip=()):
     """[(path in DIRECTORY, text)] for each license file under it."""
     out = []
@@ -192,12 +244,20 @@ class Texts:
         self.titles = ["Apache-2.0", "MIT"]
         self.bodies = [standard.apache, standard.mit]
         self.keys = {"Apache-2.0": 1, "MIT": 2}
+        self.terms = [("Apache-2.0", plain(standard.apache)), ("MIT", plain(standard.mit))]
+        self.terms += [(re.split(r"_|\.txt$", f)[0], plain(read(TERMS, f))) for f in sorted(os.listdir(TERMS))]
+
+    def held(self, text):
+        """The licenses whose terms are in TEXT, every word of them."""
+        have = plain(text)
+        return {name for name, terms in self.terms if find(terms, have) is not None}
 
     def add(self, title, text):
-        """TEXT's (number, notice lines)."""
+        """TEXT's (number, notice lines). The number is None if TEXT only
+        offers a choice of licenses that includes the first two."""
         got = self.standard.notice(text)
         if got:
-            return self.keys[got[0]], got[1]
+            return self.keys.get(got[0]), got[1]
         key = " ".join(plain(text))
         if key not in self.keys:
             self.titles.append(title)
@@ -206,18 +266,21 @@ class Texts:
         return self.keys[key], []
 
 
-def entry(name, expression, files, texts, extra=(), note=""):
-    """The lines for one package, NOTE added to its license EXPRESSION."""
+def entry(name, expression, files, sources, texts, extra=(), note=""):
+    """The lines for one package, from its license FILES and the notices in
+    its SOURCES, with NOTE added to its license EXPRESSION."""
     numbers, notices, held = set(), [], set()
-    for path, text in files:
+    for path, text in [*files, *sources]:
         n, lines = texts.add(f"{path} of {name}", text)
-        numbers.add(n)
+        numbers |= {n} if n else {1, 2}
         notices += [ln for ln in lines if ln not in notices]
-        held |= {lic for lic, passage in PASSAGE.items() if find(passage.split(), plain(text)) is not None}
+    # A source file's license is that file's, not the package's.
+    for _, text in files:
+        held |= texts.held(text)
     ways = choices(expression)
     if not any(way <= held for way in ways):
         if {"Apache-2.0"} not in ways:
-            fail(f"{name} ({expression}) ships no text of a license it offers: settle its license first (docs/RELEASE.md, \"License files\")")
+            fail(f"{name} ({expression}): no license file in it holds the whole text of a license it offers, in a wording this script knows. Settle its license first (docs/RELEASE.md, \"License files\")")
         numbers.add(texts.keys["Apache-2.0"])
         notices.append("(no license text in the package; used under Apache-2.0)")
     of = "text" if len(numbers) == 1 else "texts"
@@ -252,7 +315,8 @@ def package(p, texts):
     name = f"{p['name']} {p['version']}"
     if not p["license"]:
         fail(f"{name} names no license in its Cargo.toml: find its license first")
-    return entry(name, p["license"], license_files(os.path.dirname(p["manifest_path"])), texts)
+    directory = os.path.dirname(p["manifest_path"])
+    return entry(name, p["license"], license_files(directory), source_notices(directory), texts)
 
 
 def in_tree(page):
@@ -311,7 +375,8 @@ def generate():
     # Licenses only that page names (Unicode's, for core's tables).
     for name in sorted({w for _, lic, _ in own for w in re.findall(r"[\w.+-]+", lic)} - {"AND", "OR", "WITH", "MIT", "Apache-2.0"}):
         files.append((name, read(docs, "licenses", name + ".txt")))
-    rust = [entry(f"Rust standard library {version}", usual, files, texts, about, ", except as noted")]
+    sources = [c for p in parts for c in source_notices(os.path.dirname(p["manifest_path"]), library)]
+    rust = [entry(f"Rust standard library {version}", usual, files, sources, texts, about, ", except as noted")]
     rust += [package(p, texts) for p in std if p["source"]]
     return render(crates, rust, texts, version)
 
@@ -326,7 +391,7 @@ def render(crates, rust, texts, version):
             "LICENSE-APACHE). Its release binaries also contain the third-party code\n"
             "below, under its own licenses. Each entry gives the package's license,\n"
             "the numbers of the texts that apply, printed once each at the end, and\n"
-            "the copyright notices from its own license files.",
+            "the copyright notices from its license files and source code.",
             f"Generated by scripts/third_party_licenses.py from Cargo.lock and Rust\n{version}. Don't edit it by hand.",
             head(f"Crates ({len(crates)}, from crates.io)"),
             *crates,
@@ -366,11 +431,11 @@ def selftest():
 
     # Entries: shared texts once, others whole and once, by number.
     texts = Texts(std)
-    a = entry("a 1.0.0", "MIT OR Apache-2.0", [("LICENSE-APACHE", apache), ("LICENSE-MIT", mit)], texts)
+    a = entry("a 1.0.0", "MIT OR Apache-2.0", [("LICENSE-APACHE", apache), ("LICENSE-MIT", mit)], [], texts)
     assert a == "a 1.0.0\n    MIT OR Apache-2.0; texts 1, 2\n    Copyright (c) 2026 The BQPCoin developers", a
-    bsd = "Copyright (c) 2016 C\n\nRedistribution and use   \nare permitted.\n" + PASSAGE["BSD-3-Clause"]
-    b = entry("b 2.0.0", "BSD-3-Clause", [("LICENSE", bsd)], texts)
-    c = entry("c 3.0.0", "BSD-3-Clause", [("LICENSE.txt", bsd.replace("\n", "\r\n"))], texts)
+    bsd = "Copyright (c) 2016 C   \n\n" + read(TERMS, "BSD-3-Clause.txt").strip()
+    b = entry("b 2.0.0", "BSD-3-Clause", [("LICENSE", bsd)], [], texts)
+    c = entry("c 3.0.0", "BSD-3-Clause", [("LICENSE.txt", bsd.replace("\n", "\r\n"))], [], texts)
     assert b.endswith("BSD-3-Clause; text 3") and c.endswith("BSD-3-Clause; text 3"), (b, c)
     assert texts.titles[2:] == ["LICENSE of b 2.0.0"] and texts.bodies[2] == bsd.replace("   \n", "\n")
     # What meets an expression.
@@ -386,10 +451,12 @@ def selftest():
             continue
         raise AssertionError(bad)
 
-    def shipping(expression, **files):
-        """The entry of a package that ships only FILES, or None if it stops."""
+    def shipping(expression, source="", **files):
+        """The entry of a package that ships only FILES and src/lib.rs, or
+        None if it stops."""
         with tempfile.TemporaryDirectory() as d:
-            for n, text in files.items():
+            os.mkdir(os.path.join(d, "src"))
+            for n, text in {"src/lib.rs": source, **files}.items():
                 with open(os.path.join(d, n.replace("_", "-")), "w") as f:
                     f.write(text)
             try:
@@ -424,8 +491,69 @@ def selftest():
     assert shipping("MIT AND Apache-2.0", LICENSE=mit) is None
     assert shipping("MIT AND Apache-2.0", LICENSE_MIT=mit, LICENSE_APACHE=apache).count("texts 1, 2\n") == 1
     assert shipping("BSD-3-Clause", COPYING=bsd) == "e 5.0.0\n    BSD-3-Clause; text 3"
-    # One this script has no passage of stops, whatever the package ships.
+    # One this script has no terms of stops, whatever the package ships.
     assert shipping("MPL-2.0", LICENSE="Mozilla Public License Version 2.0\n" * 50) is None
+    # Every word counts, in a file of its own or inside a longer one. A text
+    # cut short, or with a word changed, is a person's job.
+    known = [("MIT", mit), ("Apache-2.0", apache)] + [(re.split(r"_|\.txt$", f)[0], read(TERMS, f)) for f in os.listdir(TERMS)]
+    assert {lic for lic, _ in known} >= {"MIT", "Apache-2.0", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0"}
+    for lic, text in known:
+        padding = "Another part of the package.\n" * 50
+        for good in (text, padding + text + padding):
+            assert fallback not in shipping(lic, LICENSE=good), lic
+        half, changed = len(text) // 2, text.replace(" the ", " a ", 1)
+        assert changed != text
+        for bad in (text[:half], text[half:], padding + text[: -len(text) // 4] + padding, changed):
+            got = shipping(lic, LICENSE=bad)
+            assert (fallback in got) if lic == "Apache-2.0" else (got is None), (lic, got)
+    cut = mit[: mit.index("The above copyright notice")]
+    assert shipping("MIT", LICENSE=cut) is None and shipping("MIT", LICENSE=cut + padding) is None
+
+    # Notices in source files. Another project's MIT code adds its copyright
+    # line, and so does the usual header offering both licenses; anything
+    # else is a text, from where it starts to matter.
+    commented = lambda text, mark: "".join(f"{mark} {ln}".rstrip() + "\n" for ln in text.splitlines())
+    theirs = "Copyright (c) 2022 Someone Else"
+    copied = commented(f"{theirs}\n\nMIT License\n\n{terms}", "//") + "\n// Copied from another crate.\nfn f() {}\n"
+    header = commented(
+        "Copyright 2018 D Developers. See the COPYRIGHT\nfile at the top-level directory of this distribution and at\n"
+        "http://d.org/COPYRIGHT.\n\nLicensed under the Apache License, Version 2.0 <LICENSE-APACHE or\n"
+        "http://www.apache.org/licenses/LICENSE-2.0> or the MIT license\n<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your\n"
+        "option. This file may not be copied, modified, or distributed\nexcept according to those terms.",
+        "//!",
+    )
+    ours = "    Copyright (c) 2026 The BQPCoin developers"
+    assert shipping("MIT", copied, LICENSE=mit) == f"e 5.0.0\n    MIT; text 2\n{ours}\n    {theirs}"
+    assert shipping("MIT", header, LICENSE=mit) == f"e 5.0.0\n    MIT; texts 1, 2\n{ours}\n    Copyright 2018 D Developers."
+    assert shipping("MIT", "/* (c) 1999 S. Keep this notice. */", LICENSE=mit) == f"e 5.0.0\n    MIT; texts 2, 3\n{ours}"
+    # They say nothing of the package's own license.
+    assert shipping("MIT", copied) is None
+
+    with tempfile.TemporaryDirectory() as d:
+        kept = "Copyright (C) 1993 by S. All rights reserved.\n\nFree to use if this notice is preserved."
+        tree = {
+            "a/src/lib.rs": '#[cfg_attr(\n    x,\n    path = "../../b/src/mod.rs"\n)]\nmod b;\n#[path = "../../../out/src/lib.rs"]\nmod out;\n',
+            "a/src/block.rs": "/* origin: elsewhere\n *\n" + "".join(f" * {ln}".rstrip() + "\n" for ln in kept.splitlines()) + " */\nfn f() {}\n",
+            "a/src/bare.c": f"int x;\n/*\n{kept} */\n",
+            "a/src/docs.rs": commented("Docs.\n\nA list:\n\n" + kept, "    //!") + "    fn f() {}\n",
+            "a/asm/x.S": commented(kept, "#") + "#define X 1\n",
+            "a/src/none.rs": '// See /COPYRIGHT.\nconst C: &str = "Copyright 2020 A";\nconst D: u8 = 1; // Copyright 2020 B\n// ENTRY_COPYRIGHT\n',
+            "a/tests/t.rs": "// Copyright 2020 T\n",
+            "b/src/mod.rs": "mod inner;\n",
+            "b/src/inner.rs": "// Copyright 2020 B\n",
+            "b/tests/t.rs": "// Copyright 2020 T\n",
+            "c/src/lib.rs": "// Copyright 2020 C\n",
+            "../out/src/lib.rs": "// Copyright 2020 O\n",
+        }
+        library = os.path.join(d, "library")
+        for n, text in tree.items():
+            path = os.path.normpath(os.path.join(library, n))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        got = source_notices(os.path.join(library, "a"), library)
+        want = [(n, kept) for n in ("a/asm/x.S", "a/src/bare.c", "a/src/block.rs", "a/src/docs.rs")] + [("b/src/inner.rs", "Copyright 2020 B")]
+        assert got == want, got
 
     # Which files count, at any depth.
     with tempfile.TemporaryDirectory() as d:

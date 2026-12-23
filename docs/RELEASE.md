@@ -149,22 +149,31 @@ Then edit the draft's notes if needed and publish it.
 Every release attaches `LICENSE-MIT` and `LICENSE-APACHE`, BQPCoin's own,
 and `THIRD-PARTY-LICENSES.txt`: the license and copyright notices of each
 crate in the binaries, of Rust's standard library and of the crates inside
-that, with every license text. It is generated from the license files in
-the packages themselves. After changing a dependency or the release
-toolchain, run this, and read what changed before committing it (CI fails
-while the file is out of date):
+that, with every license text. It is generated from the packages
+themselves: their license files, and the copyright notices in the comments
+of their source files, since code copied from another project often keeps
+its license only there (redb's copy of `xxh3`, for one). After changing a
+dependency or the release toolchain, run this, and read what changed before
+committing it (CI fails while the file is out of date):
 
 ```bash
 python3 scripts/third_party_licenses.py
 ```
 
 It needs the release toolchain and its `rust-src` component, and prints the
-command to run if either is missing. Each package must ship the text of a
-license it offers; a notice, or a file that only names the license, doesn't
-count. One that doesn't is accepted only if it offers Apache-2.0 (today,
-Plonky3's `p3-*` crates). The script stops at any other, and a person has to
-settle its license first. It also stops at a license it doesn't know: read
-that license, then add a passage from it to the script's `PASSAGE`.
+command to run if either is missing. Each package must have the text of a
+license it offers in its license files, every word of it. A notice, a file
+that only names the license, or a text cut short doesn't count. A package
+without one is accepted only if it offers Apache-2.0 (today, Plonky3's
+`p3-*` crates). The script stops at any other, and a person has to settle
+its license first.
+
+It also stops at a license, or a wording of one, that it doesn't know. Read
+it. If it is acceptable, save its terms without the copyright lines as
+`scripts/license_terms/NAME.txt`, where NAME is the license's SPDX
+identifier, or as `NAME_something.txt` for another wording of a license
+already there. A license new to the project also needs adding to
+`deny.toml`.
 
 ## Changing the release toolchain
 
