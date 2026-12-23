@@ -70,7 +70,7 @@ design; see ARCHITECTURE.md §4).
 | Classic McEliece (binary Goppa) | Not known broken (since 1978) | Not known broken | Not used: peer identities are SLH-DSA instead |
 | ChaCha20-Poly1305 | No speed-up | Grover: 256-bit key → 128-bit | Transport record layer |
 | SHAKE256 / SHA-3 | No speed-up | Grover on preimages, BHT on collisions | **The only consensus primitive** |
-| SHA-2 (SHA-256, SHA-512) | No speed-up | Grover on preimages, BHT on collisions | **Not used**, by design: one hash family to trust, not two. The disabled BTC claims are the exception, since Bitcoin's addresses are made with SHA-256 (ARCHITECTURE.md §1) |
+| SHA-2 (SHA-256, SHA-512) | No speed-up | Grover on preimages, BHT on collisions | **Not used**, by design: one hash family to trust, not two. The disabled BTC claims are the one accepted exception, since Bitcoin's addresses are made with SHA-256 (ARCHITECTURE.md §1) |
 | SLH-DSA (SPHINCS+) | Secure if the hash is | Grover halves preimage security | **The consensus signature** |
 | LMS (SP 800-208), stateful | Secure if the hash is, **and no one-time key signs twice** | Grover halves preimage security | Opt-in, with an SLH-DSA fallback key in the same address; consensus refuses a one-time key used before |
 | Unstructured-search PoW | No speed-up | Grover √N | Sequential-memory PoW (ARCHITECTURE.md §4) |

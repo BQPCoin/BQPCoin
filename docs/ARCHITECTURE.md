@@ -64,12 +64,17 @@ The claim code is therefore the only SHA-2 in the node. The `slh-dsa` crate
 depends on `sha2` for the parameter sets left out above, but none of it is
 linked into the release binary (docs/REVIEW.md §5).
 
-**[decision] BTC claims can't be made free of SHA-2.** A Bitcoin address is
-HASH160, the RIPEMD-160 of a SHA-256. Either claims are never enabled and
-their circuits are removed, or claims become an explicit exception to this
-rule, and the claimable entries rest on HASH160. Anyone who could find
-HASH160 preimages could then claim entries that aren't theirs, but not
-spend coins that already exist.
+**BTC claims are the one accepted exception.** A Bitcoin address is HASH160,
+the RIPEMD-160 of a SHA-256, so a claim has to compute it. The claim code
+stays, because its exposure is narrow:
+* claims are disabled, on mainnet and the testnet;
+* if they are enabled later, SHA-256 only does Bitcoin's own jobs: its
+  address hashes, always nested with RIPEMD-160, and the checksum of a
+  Bitcoin private key given to the claim tool. BQPCoin's own block hashes,
+  signatures and proof-of-work never use it;
+* only the snapshot's unclaimed entries would rest on it. Anyone who could
+  find HASH160 preimages could claim entries that aren't theirs, but not
+  spend coins that already exist.
 
 [2022/1061]: https://eprint.iacr.org/2022/1061
 
@@ -3432,8 +3437,6 @@ handshake, neither can be an honest race, and each costs a verification.
   beyond its budget.
 
 **Open, for a real snapshot [decision]:**
-* whether to enable claims at all, since they need an exception to the
-  no-SHA-2 rule (§1);
 * fixing mainnet's `snapshot_root` (from a chosen BTC block, through
   `build_snapshot`);
 * the BTC→BQP value mapping and how snapshot value relates to the mined

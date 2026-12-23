@@ -31,7 +31,7 @@ later) while the genesis is provisional.
 | Median-time-past span | 11 blocks | |
 | Maximum block size | 16 MiB | Sized for ~16–30 KB SLH-DSA signatures: about 1,000 192s or 560 256s inputs a block |
 | Maximum signatures a block | 2,048 | Bounds full-block verification (see "Block capacity"). New in rules version 10 |
-| BTC claims | Disabled (no snapshot root) | Not decided, and they would need an exception to the no-SHA-2 rule (ARCHITECTURE §1, §6) |
+| BTC claims | Disabled (no snapshot root) | The one accepted use of SHA-2, for Bitcoin's own address and key formats (ARCHITECTURE §1). What a real snapshot still needs is in §6 there |
 | Claim proof profile and limit | `proven-128`, 1.5 MiB | Only relevant once claims are enabled (rules version 9) |
 | P2P identity scheme | SLH-DSA-SHAKE-192s | Not consensus, but part of the network's parameters |
 | Handshake puzzle | 18 bits | Not consensus |

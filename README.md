@@ -74,7 +74,7 @@ eavesdroppers, not payments from the chain
 **One hash.** Everything on chain that protects a coin uses SHAKE256 (FIPS
 202, the SHA-3 family), including the signatures: only the SHAKE parameter
 sets of FIPS 205 and SP 800-208 are allowed. SHA-2 is left out by design.
-The one exception in the node is the code for BTC claims, which are
+The one accepted exception is the code for BTC claims, which are
 disabled: Bitcoin's addresses are made with SHA-256, so a claim can't avoid
 it ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §1).
 
