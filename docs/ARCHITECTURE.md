@@ -12,7 +12,7 @@ quantum computer) are defined in [THREAT_MODEL.md](THREAT_MODEL.md).
 | Layer | What it protects | Allowed assumptions | Why |
 |---|---|---|---|
 | **Consensus**: signatures, hashes, PoW, Merkle trees, migration proofs | Ownership of coins and the ledger's history | **One-way functions only** (SHAKE256) | A break here is irreversible: stolen coins stay stolen. Use the weakest assumption that can work. |
-| **Transport**: P2P encryption and peer authentication | Privacy of who relays what; resistance to eclipse attacks | Unstructured or long-studied structured problems, always **combined** | Key agreement cannot be built from one-way functions alone (Impagliazzo–Rudich), so some extra assumption is unavoidable. A break here costs privacy, not coins. |
+| **Transport**: P2P encryption and peer authentication | Privacy of who relays what; resistance to eclipse attacks | Unstructured, long-studied problems: plain LWE (FrodoKEM, §5) | Impagliazzo–Rudich rule out key agreement from a one-way function used as a black box, and no practical way around that is known, so some extra assumption is needed. A break here costs privacy, not coins. |
 
 "Zero algebraic trapdoors in consensus" is enforced by the code: every
 scheme ID accepted by `Params::allowed_schemes` is SLH-DSA over SHAKE256,
