@@ -27,9 +27,11 @@ scripts/assemble_release.sh):
 Automatic checks: each binary's own bytes hash to the digest its .sha256
 names (for that file name) and its .buildinfo records, with a version and
 commit, built twice and compared; both architectures; one commit and
-version; the license files (LICENSES) as in the source; and every required
-CI job finished successfully on the commit (any other check run, except
-those --ignore names, must also have succeeded). The gates a person signs
+version; the license files (LICENSES) as in the source; the default seeds
+and minimum chain work of the release's network, as one of the binaries
+states them; and every required CI job finished successfully on the commit
+(any other check run, except those --ignore names, must also have
+succeeded). The gates a person signs
 off follow: the hosted testnet rehearsal, an independent rebuild, the
 testnet seeds, scope and the open problems. A draft release is never
 published by CI.
@@ -345,6 +347,17 @@ def number_by_network(params_text, label):
     return numbers
 
 
+def release_network(params_text, mainnet):
+    """(default seeds, minimum chain work) that `bqpcoin params` gives for
+    the network a release is for: mainnet, or the public testnet of whatever
+    generation (a reset raises it). None for what isn't given, or if there
+    isn't exactly one such network."""
+    network = re.compile("bqpcoin-main" if mainnet else r"bqpcoin-testnet-\d+")
+    names = [ln for ln in (params_text or "").splitlines() if network.fullmatch(ln)]
+    name = names[0] if len(names) == 1 else None
+    return tuple(number_by_network(params_text, label).get(name) for label in ("default seeds", "min chain work"))
+
+
 def mainnet_genesis(params_text):
     """Mainnet's genesis from `bqpcoin params`: (status, time), status
     "final" or "provisional" (time only when final), or (None, None) if it
@@ -423,6 +436,14 @@ def build_report(
     genesis, genesis_time = mainnet_genesis(params_text)
     mainnet = is_mainnet_release(version)
     launch = is_launch_release(version)
+    seeds, min_work = release_network(params_text, mainnet)
+    network_ok = seeds is not None and min_work is not None
+    network = "mainnet" if mainnet else "the public testnet"
+    if not network_ok:
+        failures.append(
+            f"no default seeds and minimum chain work for {network} from `bqpcoin params`: "
+            "this report can't say how to join it, or what to sign off"
+        )
     # The release's own commit time (every binary records it): a launch
     # whose genesis isn't after it is stale, whenever this report runs.
     epochs = {b.get("source_date_epoch") for b in bins.values()}
@@ -453,13 +474,9 @@ def build_report(
             f"{'yes' if b['files_ok'] else 'no'} | {'yes' if b['reproduced'] else 'no'} |"
         )
     tag = f"refs/tags/v{version}" if version else "refs/tags/vVERSION"
-    seeds = number_by_network(params_text, "default seeds")
-    min_work = number_by_network(params_text, "min chain work")
-    test_seeds = seeds.get("bqpcoin-testnet-1")
-    main_seeds = seeds.get("bqpcoin-main")
     # This report is the release notes, so it tells operators what a build
     # without seeds needs.
-    if (main_seeds if mainnet else test_seeds) == 0:
+    if seeds == 0:
         lines += [
             "",
             "## Joining the network",
@@ -517,6 +534,7 @@ def build_report(
            if expect_version else ""),
     )
     item(not license_fails, f"License files attached, the same as in the source: {', '.join(f'`{n}`' for n in LICENSES)}")
+    item(network_ok, f"Default seeds and minimum chain work for {network}, as the x86-64 binary states them")
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
     item(
         genesis_ok,
@@ -562,21 +580,21 @@ def build_report(
         )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
     if launch:
-        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(seed_line("Mainnet", seeds))
         lines.append(
             "- [ ] **Scope**: the mainnet launch release. Its publication sign-offs (docs/MAINNET.md, \"Launch "
             "gates\") are done, the public disclosure interval is announced, and BTC claims stay disabled."
         )
     elif mainnet:
-        lines.append(seed_line("Mainnet", main_seeds))
-        lines.append(work_line("Mainnet", min_work.get("bqpcoin-main")))
+        lines.append(seed_line("Mainnet", seeds))
+        lines.append(work_line("Mainnet", min_work))
         lines.append(
             "- [ ] **Scope**: a mainnet release after launch. The launched genesis is unchanged "
             "(`LAUNCHED_GENESIS` in tests/mainnet.rs), and any consensus change is a documented upgrade."
         )
     else:
-        lines.append(seed_line("Testnet", test_seeds))
-        lines.append(work_line("Testnet", min_work.get("bqpcoin-testnet-1")))
+        lines.append(seed_line("Testnet", seeds))
+        lines.append(work_line("Testnet", min_work))
         lines.append(
             "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
             "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
@@ -590,13 +608,17 @@ def build_report(
 def selftest():
     commit = "c" * 40
 
+    def binary(arch):
+        """A stand-in that answers `params`, which assembly asks the x86-64 one."""
+        return f"#!/bin/sh\n# {arch}\ncat <<'END'\n{params}END\n".encode()
+
     def make(dist, arches=ARCHES, reproduced=True, commit=commit, version="0.1.0", epoch=1_765_000_000):
         os.makedirs(dist, exist_ok=True)
         for name in LICENSES:
             shutil.copy(os.path.join(ROOT, name), dist)
         for arch in arches:
             name = f"bqpcoin-{version}-{arch}-linux"
-            body = f"binary for {arch}".encode()
+            body = binary(arch)
             open(os.path.join(dist, name), "wb").write(body)
             digest = hashlib.sha256(body).hexdigest()
             open(os.path.join(dist, name + ".sha256"), "w").write(f"{digest}  {name}\n")
@@ -628,7 +650,7 @@ def selftest():
         good = make(os.path.join(t, "good"))
         md, fails = build_report(good, green, params)
         assert fails == [], fails
-        assert md.count("- [x]") == 6 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert md.count("- [x]") == 7 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
         assert "Mainnet genesis: provisional; this is a testnet release" in md, md
         # A mainnet release (1.0.0 or later, candidates too) needs a final
         # mainnet genesis.
@@ -688,7 +710,7 @@ def selftest():
         assert "**Testnet minimum chain work**: 98765 in this build. No more than the live chain's" in md, md
         assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
         assert "nodes on this build" in md and "candidate commit" not in md, md
-        assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
+        assert hashlib.sha256(binary("x86_64")).hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 
         def mutated(label, change):
@@ -707,7 +729,7 @@ def selftest():
             "empty checksum": lambda d: write(os.path.join(d, arm + ".sha256"), b""),
             "checksum for another file": lambda d: write(
                 os.path.join(d, arm + ".sha256"),
-                f"{hashlib.sha256(b'binary for aarch64').hexdigest()}  other\n".encode(),
+                f"{hashlib.sha256(binary('aarch64')).hexdigest()}  other\n".encode(),
             ),
             "malformed digest": lambda d: write(os.path.join(d, arm + ".sha256"), f"xyz  {arm}\n".encode()),
             "no build info": lambda d: os.remove(os.path.join(d, arm + ".buildinfo")),
@@ -782,11 +804,34 @@ def selftest():
         # No seeds: the notes say how to connect.
         join = "-x86_64-linux node --network test --datadir DIR --seed NODEID@HOST:PORT\n"
         assert "Joining the network" not in md and join not in md, md
-        md, _ = build_report(good, green, params.replace("     2", "     0").replace("98765", "0"))
-        assert "\n## Joining the network\n" in md and f"./bqpcoin-0.1.0{join}" in md, md
-        assert "**Testnet seeds**: 0 default seed(s) in this build (none" in md, md
-        assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
-        assert "minimum chain work**: unknown (params not read)" in build_report(good, green, None)[0]
+        # The same after a testnet reset, which raises the generation.
+        zeros = params.replace("     2", "     0").replace("98765", "0")
+        for stated in (zeros, zeros.replace("testnet-1", "testnet-2"), zeros.replace("testnet-1", "testnet-10")):
+            md, fails = build_report(good, green, stated, expect_version="0.1.0", expect_commit=commit)
+            assert fails == [] and "\n## Joining the network\n" in md and f"./bqpcoin-0.1.0{join}" in md, md
+            assert "**Testnet seeds**: 0 default seed(s) in this build (none" in md, md
+            assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
+        # No parameters, not both numbers, or not one public testnet: a
+        # failure that says so, in a report that is otherwise whole.
+        testnet = zeros[zeros.index("bqpcoin-testnet-1") :]
+        for label, stated, unknown in (
+            ("not read", None, 2),
+            ("empty", "", 2),
+            ("no seeds line", params.replace("default seeds:     2", ""), 1),
+            ("no minimum line", params.replace("min chain work:    98765", ""), 1),
+            ("mainnet only", zeros.replace(testnet, ""), 2),
+            ("another testnet", zeros.replace("testnet-1", "testnet-local"), 2),
+            ("two generations", zeros + testnet.replace("testnet-1", "testnet-2"), 2),
+            ("one twice", zeros + testnet, 2),
+        ):
+            md, fails = build_report(good, green, stated, expect_version="0.1.0", expect_commit=commit)
+            assert len(fails) == 1 and "for the public testnet from `bqpcoin params`" in fails[0], (label, fails)
+            assert "- [ ] Default seeds and minimum chain work" in md and md.count("- [x]") == 6, (label, md)
+            assert md.count("unknown (params not read)") == unknown and "## Verifying a download" in md, (label, md)
+        # A mainnet release needs mainnet's, whatever the testnet's are.
+        d = make(os.path.join(t, "main_network"), version="1.0.1", epoch=1_800_000_200)
+        stated = final(1_800_000_100).replace("min chain work:    0\n", "", 1)
+        assert [f for f in build_report(d, green, stated)[1] if "for mainnet from" in f], stated
 
         # CI data that is malformed, or incomplete by its own total_count.
         for label, checks in {
@@ -892,6 +937,7 @@ def selftest():
                 write(os.path.join(d, arm + ".sha256"), b""),
             ), green, False),
             ("an extra binary", lambda d: write(os.path.join(d, "bqpcoin-old-linux"), b"old"), green, False),
+            ("an x86-64 binary that doesn't run", lambda d: write(os.path.join(d, "bqpcoin-0.1.0-x86_64-linux"), b"\x7fELF"), green, False),
             ("check_runs null", lambda d: None, {"check_runs": None}, False),
             ("checks not JSON", lambda d: None, "not json", False),
         ]:
@@ -908,8 +954,10 @@ def selftest():
             assert "bqpcoin-old-linux" not in sums and "bqpcoin-old-linux" not in attached, label
             # Assembly itself brings the license files from the source.
             assert set(LICENSES) <= set(attached) and "- [x] License files attached" in report, (label, report)
+            # So does the binary's own statement of its network.
+            assert ("- [x] Default seeds and minimum chain work" in report) == ("x86-64" not in label), (label, report)
             if ok:
-                assert hashlib.sha256(b"binary for aarch64").hexdigest() + "  " + arm in sums, sums
+                assert hashlib.sha256(binary("aarch64")).hexdigest() + "  " + arm in sums, sums
                 assert len(attached) == 11, attached
 
         # A producer failing (listing the files, SHA256SUMS, writing the

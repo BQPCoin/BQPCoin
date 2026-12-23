@@ -36,6 +36,10 @@ automatically:
   tag `vVERSION`, with their sidecars, and the license files; any other
   file is a failure and is never attached;
 * the license files are the same as in the tag's source;
+* `bqpcoin params`, run on the x86-64 binary, gives the default seeds and
+  the minimum chain work of the network the release is for: the public
+  testnet, whatever its generation, or mainnet. The notes on joining and
+  two of the gates below depend on them;
 * each binary's own SHA-256 equals the digest its `.sha256` gives for that
   file name and its `.buildinfo` records, which also names a commit and
   the version;
@@ -155,9 +159,12 @@ python3 scripts/third_party_licenses.py
 ```
 
 It needs the release toolchain and its `rust-src` component, and prints the
-command to run if either is missing. A package with no license file is
-accepted only if it offers Apache-2.0 (today, Plonky3's `p3-*` crates): the
-script stops at any other, and a person has to settle its license first.
+command to run if either is missing. Each package must ship the text of a
+license it offers; a notice, or a file that only names the license, doesn't
+count. One that doesn't is accepted only if it offers Apache-2.0 (today,
+Plonky3's `p3-*` crates). The script stops at any other, and a person has to
+settle its license first. It also stops at a license it doesn't know: read
+that license, then add a passage from it to the script's `PASSAGE`.
 
 ## Changing the release toolchain
 
