@@ -5,7 +5,10 @@
 #
 # The release ships exactly two binaries, named from the tag
 # (bqpcoin-VERSION-{x86_64,aarch64}-linux for TAG vVERSION), with their
-# .sha256 and .buildinfo. From the copies of those in DIST it writes:
+# .sha256 and .buildinfo, and the license files. From the copies of the
+# binaries in DIST it writes:
+# * LICENSE-MIT, LICENSE-APACHE and THIRD-PARTY-LICENSES.txt, from this
+#   source tree (the tag's);
 # * SHA256SUMS, from the binaries' own bytes;
 # * QUALIFICATION.md (scripts/qualification_report.py report), with the CI
 #   check runs in CHECKS.json, `bqpcoin params` from the x86-64 binary if it
@@ -32,6 +35,11 @@ report=${QUALIFICATION_REPORT:-$here/qualification_report.py}
 mkdir -p "$dist"
 rm -f -- "$list"
 broken=()
+
+# One that can't be copied is missing, which is the report's failure.
+for name in LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt; do
+    cp -- "$here/../$name" "$dist/$name" || true
+done
 
 # The files to attach, and SHA256SUMS over the two binaries. Each producer's
 # own status is checked: an empty listing must never pass for "nothing to

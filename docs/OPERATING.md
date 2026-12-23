@@ -11,8 +11,10 @@ one (ARCHITECTURE §5c).
 
 Release binaries are built for Linux on x86-64 and ARM64
 (`bqpcoin-VERSION-x86_64-linux`, `bqpcoin-VERSION-aarch64-linux`). They
-need glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 and newer); the
-release's qualification report gives the exact version per binary.
+need glibc 2.39 or later (Ubuntu 24.04, Debian 13, RHEL 10 and newer; the
+release's qualification report gives the exact version per binary). On an
+older system, build from source: `cargo build --locked --release`, with
+Rust 1.93 or later.
 
 1. Download the binary for your architecture, `SHA256SUMS` and
    `QUALIFICATION.md` from the release page.
@@ -55,9 +57,9 @@ scripts/reproducible_build.sh --check
 The script builds from the committed files only, twice in different
 directories, refuses a checkout with uncommitted changes, and prints the
 SHA-256 to compare with `SHA256SUMS`. Its `.buildinfo` file records the
-toolchain, linker and flags. A mismatch with the same toolchain is worth
-reporting: it means the build isn't reproducible or the binary isn't what
-the commit builds.
+toolchain, linker, C compiler and flags. A mismatch with the same
+toolchain is worth reporting: it means the build isn't reproducible or
+the binary isn't what the commit builds.
 
 ## What a node needs
 
@@ -100,13 +102,14 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   `bqp1…` identity, which its log prints on start (`node id`); with it the
   peer must prove that identity. A node that has run before dials its last
   peers and address book first.
-* **Minimum chain work.** A new node downloads no blocks until a peer's
-  headers prove at least the release's minimum work (`min_chain_work` in
-  `bqpcoin rpc getinfo`, next to the node's own `chain_work`). If it stays
-  at height 0 and warns that "a peer's whole chain has work … below this
-  release's minimum", its peers are still syncing, or are on another chain:
-  add a `--seed` you trust. After a testnet reset, use the release made for
-  it. `--min-chain-work N` overrides the value and 0 turns it off.
+* **Minimum chain work.** A release can set one: `min_chain_work` in
+  `bqpcoin rpc getinfo`, next to the node's own `chain_work` (0: none). A
+  new node then downloads no blocks until a peer's headers prove at least
+  that much work. If it stays at height 0 and warns that "a peer's whole
+  chain has work … below this release's minimum", its peers are still
+  syncing, or are on another chain: add a `--seed` you trust. After a
+  testnet reset, use the release made for it. `--min-chain-work N`
+  overrides the value and 0 turns it off.
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks.

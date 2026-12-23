@@ -61,7 +61,8 @@ sample_peak() {
 
 start() {
     local n=$1; shift
-    "$BIN" node "${NET[@]}" --local-peers --listen "127.0.0.1:${PORT[$n]}" \
+    # --min-chain-work 0 as in the hosted plan (scripts/hosted_plan.py).
+    "$BIN" node "${NET[@]}" --local-peers --min-chain-work 0 --listen "127.0.0.1:${PORT[$n]}" \
         --datadir "$(dir "$n")" "$@" >"$(dir "$n").log" 2>&1 &
     PID[$n]=$!
     for _ in $(seq 300); do

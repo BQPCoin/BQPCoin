@@ -27,23 +27,32 @@ scripts/assemble_release.sh):
 Automatic checks: each binary's own bytes hash to the digest its .sha256
 names (for that file name) and its .buildinfo records, with a version and
 commit, built twice and compared; both architectures; one commit and
-version; and every required CI job finished successfully on the commit
+version; the license files (LICENSES) as in the source; the default seeds
+and minimum chain work of the release's network, as one of the binaries
+states them; and every required CI job finished successfully on the commit
 (any other check run, except those --ignore names, must also have
-succeeded). The gates a person signs off follow: the hosted testnet
-rehearsal, an independent rebuild, the testnet seeds, scope and the open
-problems. A draft release is never published by CI.
+succeeded). The gates a person signs
+off follow: the hosted testnet rehearsal, an independent rebuild, the
+testnet seeds, scope and the open problems. A draft release is never
+published by CI.
 """
 
+import filecmp
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCHES = ("x86_64", "aarch64")
+# Attached to every release: BQPCoin's own license, and those of the
+# third-party code in the binaries (scripts/third_party_licenses.py).
+LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt")
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
 REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain", "launch")
@@ -96,25 +105,35 @@ def expected_names(version):
 
 def release_files(dist, version):
     """The files to attach for VERSION that exist in DIST: each expected
-    binary and its .sha256 and .buildinfo. Nothing else in DIST is
-    attached (SHA256SUMS and QUALIFICATION.md are added by the caller)."""
-    out = []
-    for name in expected_names(version):
-        for f in (name, name + ".sha256", name + ".buildinfo"):
-            if os.path.isfile(os.path.join(dist, f)):
-                out.append(os.path.join(dist, f))
-    return out
+    binary and its .sha256 and .buildinfo, and the license files. Nothing
+    else in DIST is attached (SHA256SUMS and QUALIFICATION.md are added by
+    the caller)."""
+    names = [name + ext for name in expected_names(version) for ext in ("", ".sha256", ".buildinfo")]
+    return [os.path.join(dist, f) for f in (*names, *LICENSES) if os.path.isfile(os.path.join(dist, f))]
 
 
 def unexpected_files(dist, version):
     """Files in DIST that a release of VERSION wouldn't attach."""
-    allowed = {"SHA256SUMS", "QUALIFICATION.md"}
+    allowed = {"SHA256SUMS", "QUALIFICATION.md", *LICENSES}
     for name in expected_names(version):
         allowed |= {name, name + ".sha256", name + ".buildinfo"}
     try:
         return sorted(e for e in os.listdir(dist) if e not in allowed)
     except OSError:
         return []
+
+
+def license_problems(dist):
+    """What is wrong with DIST's license files: each must be there, byte for
+    byte as in the source tree this script is in (the release's tag)."""
+    out = []
+    for name in LICENSES:
+        try:
+            if not filecmp.cmp(os.path.join(dist, name), os.path.join(ROOT, name), shallow=False):
+                out.append(f"{name}: not the same as in the source")
+        except OSError:
+            out.append(f"{name}: missing or unreadable")
+    return out
 
 
 def collect(dist, names=None):
@@ -316,16 +335,27 @@ def check_ci(checks, commit, required=REQUIRED_CI, ignore=()):
     return not problems, lines, problems
 
 
-def seeds_by_network(params_text):
-    """Network name -> default seed count, from `bqpcoin params`."""
-    seeds, network = {}, None
+def number_by_network(params_text, label):
+    """Network name -> the whole number `bqpcoin params` gives as LABEL."""
+    numbers, network = {}, None
     for line in (params_text or "").splitlines():
         if line and not line.startswith(" "):
             network = line.strip()
-        m = re.match(r"\s+default seeds:\s+(\d+)", line)
+        m = re.match(rf"\s+{re.escape(label)}:\s+(\d+)$", line)
         if m and network:
-            seeds[network] = int(m.group(1))
-    return seeds
+            numbers[network] = int(m.group(1))
+    return numbers
+
+
+def release_network(params_text, mainnet):
+    """(default seeds, minimum chain work) that `bqpcoin params` gives for
+    the network a release is for: mainnet, or the public testnet of whatever
+    generation (a reset raises it). None for what isn't given, or if there
+    isn't exactly one such network."""
+    network = re.compile("bqpcoin-main" if mainnet else r"bqpcoin-testnet-\d+")
+    names = [ln for ln in (params_text or "").splitlines() if network.fullmatch(ln)]
+    name = names[0] if len(names) == 1 else None
+    return tuple(number_by_network(params_text, label).get(name) for label in ("default seeds", "min chain work"))
 
 
 def mainnet_genesis(params_text):
@@ -401,9 +431,19 @@ def build_report(
         one = False
     ci_ok, ci_lines, ci_problems = check_ci(checks, commit, required, ignore) if commit else (False, [], ["no single commit to check CI for"])
     failures += ci_problems
+    license_fails = license_problems(dist)
+    failures += license_fails
     genesis, genesis_time = mainnet_genesis(params_text)
     mainnet = is_mainnet_release(version)
     launch = is_launch_release(version)
+    seeds, min_work = release_network(params_text, mainnet)
+    network_ok = seeds is not None and min_work is not None
+    network = "mainnet" if mainnet else "the public testnet"
+    if not network_ok:
+        failures.append(
+            f"no default seeds and minimum chain work for {network} from `bqpcoin params`: "
+            "this report can't say how to join it, or what to sign off"
+        )
     # The release's own commit time (every binary records it): a launch
     # whose genesis isn't after it is stale, whenever this report runs.
     epochs = {b.get("source_date_epoch") for b in bins.values()}
@@ -434,6 +474,22 @@ def build_report(
             f"{'yes' if b['files_ok'] else 'no'} | {'yes' if b['reproduced'] else 'no'} |"
         )
     tag = f"refs/tags/v{version}" if version else "refs/tags/vVERSION"
+    # This report is the release notes, so it tells operators what a build
+    # without seeds needs.
+    if seeds == 0:
+        lines += [
+            "",
+            "## Joining the network",
+            "",
+            "This build has no default seeds: a new node connects to nobody until you give it at least one peer.",
+            "",
+            "```bash",
+            f"./bqpcoin-{version or 'VERSION'}-x86_64-linux node --network {'main' if mainnet else 'test'} "
+            "--datadir DIR --seed NODEID@HOST:PORT",
+            "```",
+            "",
+            "`NODEID` is the `node id` the peer prints when it starts.",
+        ]
     lines += [
         "",
         "## Verifying a download",
@@ -456,6 +512,12 @@ def build_report(
         f"git checkout {commit or 'COMMIT'} && scripts/reproducible_build.sh --check",
         "```",
         "",
+        "## License",
+        "",
+        "BQPCoin is licensed under MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`). "
+        "`THIRD-PARTY-LICENSES.txt` gives the licenses of the third-party code in the binaries. "
+        "Keep these files with a binary you pass on.",
+        "",
         "## Checked automatically",
         "",
     ]
@@ -471,6 +533,8 @@ def build_report(
         + (f", the tag's ({expect_version}" + (f", {expect_commit[:12]}" if expect_commit else "") + "), and no other files"
            if expect_version else ""),
     )
+    item(not license_fails, f"License files attached, the same as in the source: {', '.join(f'`{n}`' for n in LICENSES)}")
+    item(network_ok, f"Default seeds and minimum chain work for {network}, as the x86-64 binary states them")
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
     item(
         genesis_ok,
@@ -482,14 +546,21 @@ def build_report(
     )
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
-    seeds = seeds_by_network(params_text)
-    test_seeds = seeds.get("bqpcoin-testnet-1")
-    main_seeds = seeds.get("bqpcoin-main")
 
     def seed_line(label, n):
         return (
             f"- [ ] **{label} seeds**: {n if n is not None else 'unknown (params not read)'} default seed(s) in this build"
-            + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if n == 0 else ".")
+            + (" (none: right only while no nodes are meant to stay up; \"Joining the network\" says what to do)." if n == 0 else ".")
+        )
+
+    def work_line(label, n):
+        return (
+            f"- [ ] **{label} minimum chain work**: {n if n is not None else 'unknown (params not read)'} in this build"
+            + (
+                " (off: a new node downloads whatever chain it meets first). Right only while no chain is meant to be kept."
+                if n == 0
+                else ". No more than the live chain's (`chain_work` in `bqpcoin rpc getinfo` on two independent nodes), or new nodes can't sync."
+            )
         )
 
     if launch:
@@ -509,19 +580,21 @@ def build_report(
         )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
     if launch:
-        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(seed_line("Mainnet", seeds))
         lines.append(
             "- [ ] **Scope**: the mainnet launch release. Its publication sign-offs (docs/MAINNET.md, \"Launch "
             "gates\") are done, the public disclosure interval is announced, and BTC claims stay disabled."
         )
     elif mainnet:
-        lines.append(seed_line("Mainnet", main_seeds))
+        lines.append(seed_line("Mainnet", seeds))
+        lines.append(work_line("Mainnet", min_work))
         lines.append(
             "- [ ] **Scope**: a mainnet release after launch. The launched genesis is unchanged "
             "(`LAUNCHED_GENESIS` in tests/mainnet.rs), and any consensus change is a documented upgrade."
         )
     else:
-        lines.append(seed_line("Testnet", test_seeds))
+        lines.append(seed_line("Testnet", seeds))
+        lines.append(work_line("Testnet", min_work))
         lines.append(
             "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
             "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
@@ -535,11 +608,17 @@ def build_report(
 def selftest():
     commit = "c" * 40
 
+    def binary(arch):
+        """A stand-in that answers `params`, which assembly asks the x86-64 one."""
+        return f"#!/bin/sh\n# {arch}\ncat <<'END'\n{params}END\n".encode()
+
     def make(dist, arches=ARCHES, reproduced=True, commit=commit, version="0.1.0", epoch=1_765_000_000):
         os.makedirs(dist, exist_ok=True)
+        for name in LICENSES:
+            shutil.copy(os.path.join(ROOT, name), dist)
         for arch in arches:
             name = f"bqpcoin-{version}-{arch}-linux"
-            body = f"binary for {arch}".encode()
+            body = binary(arch)
             open(os.path.join(dist, name), "wb").write(body)
             digest = hashlib.sha256(body).hexdigest()
             open(os.path.join(dist, name + ".sha256"), "w").write(f"{digest}  {name}\n")
@@ -563,15 +642,15 @@ def selftest():
 
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
     params = (
-        "bqpcoin-main\n  default seeds:     0\n  genesis:           provisional (launch-day value not set)\n"
-        "bqpcoin-testnet-1\n  default seeds:     2\n  genesis:           fixed\n"
+        "bqpcoin-main\n  default seeds:     0\n  min chain work:    0\n  genesis:           provisional (launch-day value not set)\n"
+        "bqpcoin-testnet-1\n  default seeds:     2\n  min chain work:    98765\n  genesis:           fixed\n"
     )
     arm = "bqpcoin-0.1.0-aarch64-linux"
     with tempfile.TemporaryDirectory() as t:
         good = make(os.path.join(t, "good"))
         md, fails = build_report(good, green, params)
         assert fails == [], fails
-        assert md.count("- [x]") == 5 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert md.count("- [x]") == 7 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
         assert "Mainnet genesis: provisional; this is a testnet release" in md, md
         # A mainnet release (1.0.0 or later, candidates too) needs a final
         # mainnet genesis.
@@ -616,6 +695,9 @@ def selftest():
                 # launch release asks for the launch scope.
                 assert "**Mainnet seeds**: 3 default seed(s)" in md_m, md_m
                 assert "a testnet release" not in md_m, md_m
+                # There is no chain to take a minimum from at launch.
+                assert ("**Mainnet minimum chain work**: 0 in this build (off" in md_m) == (not launch_release), md_m
+                assert "**Testnet minimum chain work**" not in md_m, md_m
                 assert "**Testnet seeds**" not in md_m and "Hosted testnet rehearsal" in md_m, md_m
                 assert ("the mainnet launch release" in md_m) == launch_release, md_m
                 assert ("a mainnet release after launch" in md_m) == (not launch_release), md_m
@@ -625,9 +707,10 @@ def selftest():
                 assert (f"check-diff CANDIDATE {commit}" in md_m) == launch_release, md_m
                 assert ("nodes on this build" in md_m) == (not launch_release), md_m
         # A testnet release keeps the testnet sign-off.
+        assert "**Testnet minimum chain work**: 98765 in this build. No more than the live chain's" in md, md
         assert "**Testnet seeds**: 2 default seed(s)" in md and "a testnet release" in md, md
         assert "nodes on this build" in md and "candidate commit" not in md, md
-        assert hashlib.sha256(b"binary for x86_64").hexdigest() in md
+        assert hashlib.sha256(binary("x86_64")).hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 
         def mutated(label, change):
@@ -646,7 +729,7 @@ def selftest():
             "empty checksum": lambda d: write(os.path.join(d, arm + ".sha256"), b""),
             "checksum for another file": lambda d: write(
                 os.path.join(d, arm + ".sha256"),
-                f"{hashlib.sha256(b'binary for aarch64').hexdigest()}  other\n".encode(),
+                f"{hashlib.sha256(binary('aarch64')).hexdigest()}  other\n".encode(),
             ),
             "malformed digest": lambda d: write(os.path.join(d, arm + ".sha256"), f"xyz  {arm}\n".encode()),
             "no build info": lambda d: os.remove(os.path.join(d, arm + ".buildinfo")),
@@ -673,6 +756,17 @@ def selftest():
             md, fails = build_report(d, green, params)
             assert fails, label
             assert "- [ ] Binaries for" in md, (label, md)
+        # The license files: missing, cut short, or another tree's.
+        for label, change in {
+            "missing": lambda path: os.remove(path),
+            "empty": lambda path: write(path, b""),
+            "changed": lambda path: write(path, b"All rights reserved.\n"),
+        }.items():
+            for name in LICENSES:
+                d = mutated(f"license_{label}_{name}", lambda d: change(os.path.join(d, name)))
+                md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
+                assert len(fails) == 1 and fails[0].startswith(name + ": "), (label, fails)
+                assert "- [ ] License files attached" in md and "- [x] One commit" in md, md
         d = make(os.path.join(t, "unreproduced"), reproduced=False)
         md, fails = build_report(d, green, params)
         assert any("not built twice" in f for f in fails) and "- [ ] Each binary built twice" in md
@@ -707,9 +801,37 @@ def selftest():
         assert not ci_settled(ci_cases["required still running"], commit)
         assert not ci_settled(ci_cases["one required missing"], commit)
         assert not ci_settled(release_only, commit)
-        # No seeds: the gate says how to connect.
-        md, _ = build_report(good, green, params.replace("     2", "     0"))
-        assert "`--seed NODEID@HOST:PORT`" in md
+        # No seeds: the notes say how to connect.
+        join = "-x86_64-linux node --network test --datadir DIR --seed NODEID@HOST:PORT\n"
+        assert "Joining the network" not in md and join not in md, md
+        # The same after a testnet reset, which raises the generation.
+        zeros = params.replace("     2", "     0").replace("98765", "0")
+        for stated in (zeros, zeros.replace("testnet-1", "testnet-2"), zeros.replace("testnet-1", "testnet-10")):
+            md, fails = build_report(good, green, stated, expect_version="0.1.0", expect_commit=commit)
+            assert fails == [] and "\n## Joining the network\n" in md and f"./bqpcoin-0.1.0{join}" in md, md
+            assert "**Testnet seeds**: 0 default seed(s) in this build (none" in md, md
+            assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
+        # No parameters, not both numbers, or not one public testnet: a
+        # failure that says so, in a report that is otherwise whole.
+        testnet = zeros[zeros.index("bqpcoin-testnet-1") :]
+        for label, stated, unknown in (
+            ("not read", None, 2),
+            ("empty", "", 2),
+            ("no seeds line", params.replace("default seeds:     2", ""), 1),
+            ("no minimum line", params.replace("min chain work:    98765", ""), 1),
+            ("mainnet only", zeros.replace(testnet, ""), 2),
+            ("another testnet", zeros.replace("testnet-1", "testnet-local"), 2),
+            ("two generations", zeros + testnet.replace("testnet-1", "testnet-2"), 2),
+            ("one twice", zeros + testnet, 2),
+        ):
+            md, fails = build_report(good, green, stated, expect_version="0.1.0", expect_commit=commit)
+            assert len(fails) == 1 and "for the public testnet from `bqpcoin params`" in fails[0], (label, fails)
+            assert "- [ ] Default seeds and minimum chain work" in md and md.count("- [x]") == 6, (label, md)
+            assert md.count("unknown (params not read)") == unknown and "## Verifying a download" in md, (label, md)
+        # A mainnet release needs mainnet's, whatever the testnet's are.
+        d = make(os.path.join(t, "main_network"), version="1.0.1", epoch=1_800_000_200)
+        stated = final(1_800_000_100).replace("min chain work:    0\n", "", 1)
+        assert [f for f in build_report(d, green, stated)[1] if "for mainnet from" in f], stated
 
         # CI data that is malformed, or incomplete by its own total_count.
         for label, checks in {
@@ -786,7 +908,7 @@ def selftest():
         d = make(os.path.join(t, "older"), version="0.0.9")
         md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
         assert any("no valid x86_64" in f for f in fails) and any("unexpected file" in f for f in fails), fails
-        assert release_files(d, "0.1.0") == []
+        assert release_files(d, "0.1.0") == [os.path.join(d, n) for n in LICENSES]
         md, fails = build_report(good, green, params, expect_version="0.1.0", expect_commit="e" * 40)
         assert any("not the tag's commit" in f for f in fails), fails
         assert build_report(good, green, params, expect_version="0.1.0", expect_commit=commit)[1] == []
@@ -815,10 +937,13 @@ def selftest():
                 write(os.path.join(d, arm + ".sha256"), b""),
             ), green, False),
             ("an extra binary", lambda d: write(os.path.join(d, "bqpcoin-old-linux"), b"old"), green, False),
+            ("an x86-64 binary that doesn't run", lambda d: write(os.path.join(d, "bqpcoin-0.1.0-x86_64-linux"), b"\x7fELF"), green, False),
             ("check_runs null", lambda d: None, {"check_runs": None}, False),
             ("checks not JSON", lambda d: None, "not json", False),
         ]:
             d = mutated("assemble_" + re.sub(r"\W+", "_", label), change)
+            for name in LICENSES:
+                os.remove(os.path.join(d, name))
             r, report, listing = assemble(d, checks)
             assert report.startswith("# BQPCoin v0.1.0: release qualification"), (label, r.stderr, report)
             assert (r.returncode == 0) == ok, (label, r.returncode, r.stderr, report)
@@ -827,9 +952,13 @@ def selftest():
             attached = [os.path.basename(x) for x in (listing or "").split()]
             assert attached[-2:] == ["SHA256SUMS", "QUALIFICATION.md"], (label, attached)
             assert "bqpcoin-old-linux" not in sums and "bqpcoin-old-linux" not in attached, label
+            # Assembly itself brings the license files from the source.
+            assert set(LICENSES) <= set(attached) and "- [x] License files attached" in report, (label, report)
+            # So does the binary's own statement of its network.
+            assert ("- [x] Default seeds and minimum chain work" in report) == ("x86-64" not in label), (label, report)
             if ok:
-                assert hashlib.sha256(b"binary for aarch64").hexdigest() + "  " + arm in sums, sums
-                assert len(attached) == 8, attached
+                assert hashlib.sha256(binary("aarch64")).hexdigest() + "  " + arm in sums, sums
+                assert len(attached) == 11, attached
 
         # A producer failing (listing the files, SHA256SUMS, writing the
         # list): no attach list at all, so nothing can be drafted; the report
@@ -863,8 +992,8 @@ def selftest():
             assert "## The release could not be assembled" in report and why in report, (label, report)
 
         # scripts/draft_release.sh against a stub gh: create, refresh a full
-        # draft with a partial set (the old ARM64 files go, a hand-attached
-        # file stays), and refuse a published release.
+        # draft with a partial set (the old ARM64 and license files go, a
+        # hand-attached file stays), and refuse a published release.
         draft = os.path.join(here, "draft_release.sh")
         log = os.path.join(t, "gh.log")
         stub(
@@ -876,10 +1005,10 @@ def selftest():
             '  printf "%s\\n" $ASSETS\n'
             'fi\n'
         )
-        full = [f"{n}{s}" for n in expected_names("0.1.0") for s in ("", ".sha256", ".buildinfo")] + ["SHA256SUMS", "QUALIFICATION.md"]
+        full = [f"{n}{s}" for n in expected_names("0.1.0") for s in ("", ".sha256", ".buildinfo")] + [*LICENSES, "SHA256SUMS", "QUALIFICATION.md"]
         partial = os.path.join(t, "partial.txt")
         with open(partial, "w") as f:
-            f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n) + "\n")
+            f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n and n not in LICENSES) + "\n")
 
         def draft_run(state, assets=(), listing=partial):
             open(log, "w").close()
@@ -893,7 +1022,7 @@ def selftest():
         assert r.returncode == 0 and any(c.startswith("release create v0.1.0-rc.1 --draft --verify-tag --prerelease") for c in calls), calls
         r, calls = draft_run("draft", full + ["notes.pdf"])
         deleted = sorted(c.split()[3] for c in calls if c.startswith("release delete-asset"))
-        assert r.returncode == 0 and deleted == sorted(n for n in full if "aarch64" in n), calls
+        assert r.returncode == 0 and deleted == sorted(n for n in full if "aarch64" in n or n in LICENSES), calls
         assert not any("notes.pdf" in c for c in calls if "delete-asset" in c)
         assert any(c.startswith("release upload v0.1.0-rc.1 --clobber") for c in calls), calls
         assert any(c.startswith("release edit v0.1.0-rc.1 --notes-file dist/QUALIFICATION.md") for c in calls), calls

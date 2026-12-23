@@ -6,9 +6,10 @@
 #   scripts/draft_release.sh TAG LIST
 #
 # A refresh replaces the draft's notes and files, and deletes the files a
-# release manages (bqpcoin-*, SHA256SUMS, QUALIFICATION.md) that aren't in
-# LIST, so a draft never mixes two builds. Anything else attached to the
-# draft by hand stays. A published release is never touched.
+# release manages (bqpcoin-*, the license files, SHA256SUMS and
+# QUALIFICATION.md) that aren't in LIST, so a draft never mixes two builds.
+# Anything else attached to the draft by hand stays. A published release is
+# never touched.
 set -euo pipefail
 
 tag=$1
@@ -29,6 +30,7 @@ fi
 managed() {
     case "$1" in
         bqpcoin-* | SHA256SUMS | QUALIFICATION.md) return 0 ;;
+        LICENSE-MIT | LICENSE-APACHE | THIRD-PARTY-LICENSES.txt) return 0 ;;
         *) return 1 ;;
     esac
 }

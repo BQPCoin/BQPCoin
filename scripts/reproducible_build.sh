@@ -9,9 +9,11 @@
 # with uncommitted changes is refused) in a fresh directory, with:
 #   * the lock file (`--locked`) and no incremental compilation;
 #   * the rustflags from .cargo/config.toml plus path remapping, so neither
-#     the build directory nor CARGO_HOME ends up in the binary;
+#     the build directory, CARGO_HOME nor the toolchain's own directory ends
+#     up in the binary;
 #   * BQPCOIN_BUILD_COMMIT set to the commit (`rpc getinfo` reports it) and
-#     SOURCE_DATE_EPOCH to its commit time.
+#     SOURCE_DATE_EPOCH to its commit time;
+#   * GCC's startup files without the note of their package version.
 # With --check it builds twice, in two differently named directories, and
 # fails unless the binaries are identical.
 #
@@ -38,6 +40,11 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"
 config_flags=$(python3 -c 'import tomllib; print(" ".join(tomllib.load(open(".cargo/config.toml", "rb"))["build"]["rustflags"]))')
 arch=$(uname -m)
 cargo_home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+# With the rust-src component installed, rustc records where the standard
+# library's source is on this machine; without it, /rustc/COMMIT. Map the
+# first to the second, so having the component doesn't change the binary.
+rust_src=$(rustc --print sysroot)/lib/rustlib/src/rust
+rust_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
 name="bqpcoin-$version-$arch-linux"
 
 export SOURCE_DATE_EPOCH
@@ -50,6 +57,14 @@ unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
+# GCC links two startup files of its own into every binary, each with a note
+# of the distribution's package version, so an update of that package
+# changed the hash and nothing else. Link copies without the note.
+mkdir "$work/crt"
+for object in crtbeginS.o crtendS.o; do
+    objcopy --remove-section .comment "$(cc -print-file-name="$object")" "$work/crt/$object"
+done
+
 # build DIR: builds HEAD under DIR and prints the binary's path.
 build() {
     local dir=$1
@@ -57,13 +72,20 @@ build() {
     git archive HEAD | tar -x -C "$dir/src"
     (
         cd "$dir/src"
-        RUSTFLAGS="$config_flags --remap-path-prefix=$dir/src=/bqpcoin --remap-path-prefix=$cargo_home=/cargo" \
+        RUSTFLAGS="$config_flags --remap-path-prefix=$dir/src=/bqpcoin --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rust_src=/rustc/$rust_commit -C link-arg=-B$work/crt" \
             cargo build --quiet --locked --release --target-dir "$dir/target" >&2
     )
     echo "$dir/target/release/bqpcoin"
 }
 
 first=$(build "$work/a")
+# As GCC writes it in the note: "GCC: (Ubuntu 13.3.0-...) 13.3.0".
+gcc_note="GCC: $(cc --version | sed -n '1s/^[^ ]* //p')"
+if readelf -p .comment "$first" | grep -F -- "$gcc_note" >/dev/null; then
+    echo "reproducible_build: this machine's GCC package version is in the binary" >&2
+    echo "($gcc_note), so a build elsewhere won't match" >&2
+    exit 1
+fi
 if [ "$check" = 1 ]; then
     second=$(build "$work/second-build")
     a=$(sha256sum "$first" | cut -d' ' -f1)
@@ -84,7 +106,7 @@ cp "$first" "$out/$name"
     echo "commit:            $commit"
     echo "version:           $version"
     echo "source_date_epoch: $SOURCE_DATE_EPOCH"
-    echo "rustflags:         $config_flags (+ path remapping)"
+    echo "rustflags:         $config_flags (+ path remapping, startup files without version notes)"
     if [ "$check" = 1 ]; then
         echo "reproduced:        yes (two builds in different directories matched)"
     else
@@ -94,6 +116,7 @@ cp "$first" "$out/$name"
     glibc=$(objdump -T "$out/$name" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)
     echo "glibc:             ${glibc#GLIBC_}"
     echo "linker:            $(ld --version 2>/dev/null | head -1 || echo unknown)"
+    echo "cc:                $(cc --version 2>/dev/null | head -1 || echo unknown)"
     echo "cargo:             $(cargo -V)"
     rustc -vV | sed 's/^/rustc /'
 } > "$out/$name.buildinfo"

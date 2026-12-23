@@ -4,9 +4,9 @@ name: Release
 # directories and compared byte for byte (scripts/reproducible_build.sh),
 # tested with the release toolchain, and given a signed build-provenance
 # attestation. Then a *draft* release is opened with the binaries,
-# SHA256SUMS, their build info and a qualification report
-# (scripts/qualification_report.py). A person checks the report's manual
-# gates and publishes it; nothing here publishes.
+# SHA256SUMS, their build info, the license files and a qualification
+# report (scripts/qualification_report.py). A person checks the report's
+# manual gates and publishes it; nothing here publishes.
 #
 # Run by hand (workflow_dispatch), on a branch or even a tag, it builds,
 # tests, attests and uploads the binaries as workflow artifacts, without
@@ -100,7 +100,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         # Attaches exactly the files assemble_release.sh listed: the tag's
-        # two binaries and their sidecars, SHA256SUMS and the report.
+        # two binaries and their sidecars, the license files, SHA256SUMS and
+        # the report.
         # Re-running this job (after CI finishes, or after fixing an
         # artifact) refreshes the draft, removing release files the new set
         # lacks; a published release is never touched.

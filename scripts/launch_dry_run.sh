@@ -64,6 +64,7 @@ report() { python3 "$tree/scripts/qualification_report.py" "$@"; }
 fake_release() { # DIR VERSION COMMIT EPOCH
     local dir=$1 version=$2 sha=$3 epoch=$4
     mkdir -p "$dir"
+    cp "$tree"/{LICENSE-MIT,LICENSE-APACHE,THIRD-PARTY-LICENSES.txt} "$dir"
     for arch in x86_64 aarch64; do
         local name=bqpcoin-$version-$arch-linux digest
         cp "$bin" "$dir/$name"

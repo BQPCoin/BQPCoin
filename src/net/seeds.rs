@@ -140,13 +140,26 @@ mod tests {
     }
 
     #[test]
-    fn every_networks_default_seeds_are_pinned_and_parse() {
-        for p in [Params::mainnet(), Params::regtest()] {
+    fn every_networks_default_seeds_are_pinned_parse_and_differ() {
+        for p in [Params::mainnet(), Params::testnet()] {
             let specs = parse_all(p.default_seeds).unwrap();
-            assert_eq!(specs.len(), p.default_seeds.len());
+            // One node listed twice, or two at one address, is one seed
+            // fewer than the list seems to have.
+            for (i, a) in specs.iter().enumerate() {
+                for b in &specs[..i] {
+                    let same_place = a.port == b.port && a.host.eq_ignore_ascii_case(&b.host);
+                    assert!(
+                        a.node_id != b.node_id && !same_place,
+                        "{}: {a:?} and {b:?}",
+                        p.network
+                    );
+                }
+            }
         }
         // Local test networks never dial out on their own.
-        assert!(Params::regtest().default_seeds.is_empty());
+        for p in [Params::testnet_rehearsal(), Params::regtest()] {
+            assert!(p.default_seeds.is_empty(), "{}", p.network);
+        }
     }
 
     #[test]
