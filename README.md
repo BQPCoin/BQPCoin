@@ -430,3 +430,21 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    restarting after failed measurements, the best integer stopping point),
    optimistic hardware wins 9.11% against one core's 45.42%, projected
    hardware 0.000086%. M = R = 2^17 is kept provisionally.
+
+## License
+
+BQPCoin is licensed under either of
+
+* the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+* the MIT license ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option.
+
+Third-party test data under `tests/data/` keeps its own licenses, listed in
+[tests/data/kat/SOURCES.md](tests/data/kat/SOURCES.md) and
+[tests/data/aserti3-2d/LICENSE](tests/data/aserti3-2d/LICENSE).
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
