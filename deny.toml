@@ -17,7 +17,8 @@ ignore = [
 
 [licenses]
 # Permissive licenses only. Crates offering several are accepted on any
-# listed one (r-efi, for one, is MIT or Apache-2.0 or LGPL-2.1).
+# listed one (r-efi, for one, is MIT or Apache-2.0 or LGPL-2.1). BQPCoin's
+# own license (Cargo.toml) is checked too.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -29,10 +30,6 @@ allow = [
     "Unlicense",
 ]
 confidence-threshold = 0.9
-
-[licenses.private]
-# BQPCoin itself: no license chosen yet, and not published (publish = false).
-ignore = true
 
 [bans]
 # Two versions of a crate are reported, not refused: the tree has some
