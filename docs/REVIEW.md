@@ -181,6 +181,12 @@ reason; adding one needs the same justification here.
   BLAKE2, Plonky3 and the test-only `k256`/`sha2` on the old). None puts
   two implementations of one primitive in a consensus path: consensus
   hashing is SHAKE256 from `shake` 0.1 only.
+* **SHA-2.** BQPCoin uses none (ARCHITECTURE.md §1), except in the disabled
+  BTC claims, whose SHA-256 is our own (`src/stark/sha256.rs`). `slh-dsa`
+  0.2 depends on `sha2` 0.11 and `hmac` for FIPS 205's SHA-2 parameter
+  sets, which BQPCoin never selects. An x86-64 release build links no
+  symbol from either crate, and only the claim code refers to SHA-256's
+  constants. `sha2` 0.10 is a dev-dependency.
 * **Not covered:** whether a crate's published source matches its
   repository, and review of the dependencies' code itself (e.g. with
   cargo-vet or cargo-crev). The cryptographic crates (§2) are the ones to

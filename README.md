@@ -16,10 +16,10 @@ nothing but SHAKE256:
 
 | Layer | Construction |
 |---|---|
-| Hashing | SHAKE256, domain-separated, 512-bit digests (Grover/BHT budgeted) |
+| Hashing | SHAKE256 only, no SHA-2: domain-separated, 512-bit digests (Grover/BHT budgeted) |
 | Signatures | SLH-DSA (FIPS 205 / SPHINCS+), SHAKE parameter sets, stateless; and an opt-in hybrid: LMS (SP 800-208, SHAKE256/192, 901-byte one-time signatures) with an SLH-DSA-192s fallback key, consensus refusing any one-time leaf used before |
 | Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
-| Ledger | UTXO, segregated witnesses, non-malleable txids |
+| Ledger | UTXO, segregated witnesses, non-malleable txids. **Transparent: amounts and addresses are public** |
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
 | Consensus | Most-cumulative-work fork choice, ASERT difficulty (12-hour half-life; regtest: a window), undo-based reorgs, at most 2,048 signatures a block; mainnet's parameters frozen (docs/MAINNET.md) |
 | P2P transport | FrodoKEM-976 ephemeral KEM (P2P protocol 6; HQC-192 dropped), SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
@@ -66,8 +66,20 @@ an output can never be reinterpreted under a different parameter set.
   Grover. Category-5 KEMs would add ~25 KB to every handshake for a
   property consensus doesn't depend on.
 
+**Payments are public.** Like Bitcoin, BQPCoin shows every amount, address
+and link between them to anyone. The encrypted transport hides traffic from
+eavesdroppers, not payments from the chain
+([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) §5).
+
+**One hash.** Everything on chain that protects a coin uses SHAKE256 (FIPS
+202, the SHA-3 family), including the signatures: only the SHAKE parameter
+sets of FIPS 205 and SP 800-208 are allowed. SHA-2 is left out by design.
+The one accepted exception is the code for BTC claims, which are
+disabled: Bitcoin's addresses are made with SHA-256, so a claim can't avoid
+it ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §1).
+
 * **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)**: the two adversaries,
-  and which primitives fall or survive against each.
+  which primitives fall or survive against each, and what isn't hidden.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
   signatures, PoW and its Grover cost model, P2P transport, BTC migration
   by key-possession proof), v0.1 parameters, open decisions and research problems.
@@ -387,11 +399,13 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    Measured with a prototype (`src/sigagg/`): a verification is about
    2,100–2,300 (128s) to 6,100–6,400 (128f) Keccak-f permutations, and
    even a complete circuit would only beat the signatures it replaces at
-   about 1.6 MB of them, which needs hundreds of GB of prover memory. Not viable as designed; throughput via
-   signature size instead (ARCHITECTURE §3): built as an opt-in hybrid,
-   LMS (SP 800-208) one-time signatures of 901 bytes (a 1-in/2-out payment
-   of 1,224 bytes instead of 16,499: 13.5× the payments per block), with
-   an SLH-DSA-192s fallback key in the same address.
+   about 1.6 MB of them, which needs hundreds of GB of prover memory. Not
+   viable as designed, and a leaner proof that uses only SHAKE256 is
+   untested (ARCHITECTURE §3). Throughput via signature size instead: built
+   as an opt-in hybrid, LMS (SP 800-208) one-time signatures of 901 bytes
+   with an SLH-DSA-192s fallback key in the same address. A 1-in/2-out
+   payment is 1,224 bytes instead of 16,499, and a block holds about twice
+   as many, up to the budget of 2,048 signatures.
 3. Hash-based multisig and timelock scripts. Built as spending policies
    (ARCHITECTURE §2b): a SHAKE256 MAST of flat clauses combining k-of-n
    keys, absolute and relative timelocks and hashlocks; no script
