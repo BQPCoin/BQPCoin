@@ -2443,7 +2443,8 @@ snapshot (BTC claims disabled, as on mainnet). Under its own identity:
 * a public network's peer rules: no loopback or private peers, one
   outbound peer per network group. `--local-peers` relaxes both, to run
   several nodes on one machine;
-* default seeds: none until hosted testnet nodes exist.
+* no default seeds and no minimum chain work until it has nodes and a chain
+  that are kept (docs/RELEASE.md).
 
 **Reset.** Bump the generation in the name (`bqpcoin-testnet-2`) and set a
 new `genesis_time`. The chain ID commits to both, so after a reset nothing
@@ -2513,9 +2514,11 @@ loopback and, without `--datadir`, in memory). The CLI unlocks a wallet for
 300 seconds by default and a restart locks it again, so A unlocks just
 before each payment.
 1. **Start.** S with `--no-default-seeds`; A, B and C with `--seed`
-   pinned to S. Create A's and C's wallets (`wallet create`, which prints
-   the address) and restart A with `--mine-to` that address and
-   `--mine-paused`.
+   pinned to S. Every node, D included, runs with `--min-chain-work 0`: the
+   run starts an empty chain, which a minimum taken from an older one would
+   keep them from downloading. Create A's and C's wallets (`wallet create`,
+   which prints the address) and restart A with `--mine-to` that address
+   and `--mine-paused`.
 2. **Mine to maturity, wallet locked.** `rpc setmining true 100` on A.
    A budget counts only that node's own blocks accepted as new tips (not
    peers', not searches given up), so with several miners, pause each

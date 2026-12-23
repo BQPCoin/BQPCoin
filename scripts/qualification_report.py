@@ -434,6 +434,26 @@ def build_report(
             f"{'yes' if b['files_ok'] else 'no'} | {'yes' if b['reproduced'] else 'no'} |"
         )
     tag = f"refs/tags/v{version}" if version else "refs/tags/vVERSION"
+    seeds = number_by_network(params_text, "default seeds")
+    min_work = number_by_network(params_text, "min chain work")
+    test_seeds = seeds.get("bqpcoin-testnet-1")
+    main_seeds = seeds.get("bqpcoin-main")
+    # This report is the release notes, so it tells operators what a build
+    # without seeds needs.
+    if (main_seeds if mainnet else test_seeds) == 0:
+        lines += [
+            "",
+            "## Joining the network",
+            "",
+            "This build has no default seeds: a new node connects to nobody until you give it at least one peer.",
+            "",
+            "```bash",
+            f"./bqpcoin-{version or 'VERSION'}-x86_64-linux node --network {'main' if mainnet else 'test'} "
+            "--datadir DIR --seed NODEID@HOST:PORT",
+            "```",
+            "",
+            "`NODEID` is the `node id` the peer prints when it starts.",
+        ]
     lines += [
         "",
         "## Verifying a download",
@@ -482,22 +502,18 @@ def build_report(
     )
     lines += ci_lines
     lines += ["", "## Signed off by a person before publishing", ""]
-    seeds = number_by_network(params_text, "default seeds")
-    min_work = number_by_network(params_text, "min chain work")
-    test_seeds = seeds.get("bqpcoin-testnet-1")
-    main_seeds = seeds.get("bqpcoin-main")
 
     def seed_line(label, n):
         return (
             f"- [ ] **{label} seeds**: {n if n is not None else 'unknown (params not read)'} default seed(s) in this build"
-            + (" (none: nodes need `--seed NODEID@HOST:PORT`; say so in the release notes)." if n == 0 else ".")
+            + (" (none: right only while no nodes are meant to stay up; \"Joining the network\" says what to do)." if n == 0 else ".")
         )
 
     def work_line(label, n):
         return (
             f"- [ ] **{label} minimum chain work**: {n if n is not None else 'unknown (params not read)'} in this build"
             + (
-                " (off: a new node downloads whatever chain it meets first). Right only for a chain that has just started or been reset."
+                " (off: a new node downloads whatever chain it meets first). Right only while no chain is meant to be kept."
                 if n == 0
                 else ". No more than the live chain's (`chain_work` in `bqpcoin rpc getinfo` on two independent nodes), or new nodes can't sync."
             )
@@ -724,9 +740,12 @@ def selftest():
         assert not ci_settled(ci_cases["required still running"], commit)
         assert not ci_settled(ci_cases["one required missing"], commit)
         assert not ci_settled(release_only, commit)
-        # No seeds: the gate says how to connect.
+        # No seeds: the notes say how to connect.
+        join = "-x86_64-linux node --network test --datadir DIR --seed NODEID@HOST:PORT\n"
+        assert "Joining the network" not in md and join not in md, md
         md, _ = build_report(good, green, params.replace("     2", "     0").replace("98765", "0"))
-        assert "`--seed NODEID@HOST:PORT`" in md
+        assert "\n## Joining the network\n" in md and f"./bqpcoin-0.1.0{join}" in md, md
+        assert "**Testnet seeds**: 0 default seed(s) in this build (none" in md, md
         assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
         assert "minimum chain work**: unknown (params not read)" in build_report(good, green, None)[0]
 

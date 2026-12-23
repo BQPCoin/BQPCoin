@@ -279,10 +279,12 @@ impl Params {
             default_port: 19333,
             // No snapshot: BTC claims stay disabled.
             snapshot_root: None,
-            // Empty until hosted testnet nodes exist.
+            // Empty until the testnet has nodes that stay up. A hosted
+            // rehearsal's don't: each run starts with new identities.
             default_seeds: &[],
-            // To be set from the live testnet at the next release; back to
-            // 0 at a reset.
+            // Off until the testnet has a chain that is kept: with a
+            // minimum, a node downloads nothing from a chain that starts
+            // over (docs/RELEASE.md).
             min_chain_work: 0,
             ..main
         }

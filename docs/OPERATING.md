@@ -100,13 +100,14 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   `bqp1…` identity, which its log prints on start (`node id`); with it the
   peer must prove that identity. A node that has run before dials its last
   peers and address book first.
-* **Minimum chain work.** A new node downloads no blocks until a peer's
-  headers prove at least the release's minimum work (`min_chain_work` in
-  `bqpcoin rpc getinfo`, next to the node's own `chain_work`). If it stays
-  at height 0 and warns that "a peer's whole chain has work … below this
-  release's minimum", its peers are still syncing, or are on another chain:
-  add a `--seed` you trust. After a testnet reset, use the release made for
-  it. `--min-chain-work N` overrides the value and 0 turns it off.
+* **Minimum chain work.** A release can set one: `min_chain_work` in
+  `bqpcoin rpc getinfo`, next to the node's own `chain_work` (0: none). A
+  new node then downloads no blocks until a peer's headers prove at least
+  that much work. If it stays at height 0 and warns that "a peer's whole
+  chain has work … below this release's minimum", its peers are still
+  syncing, or are on another chain: add a `--seed` you trust. After a
+  testnet reset, use the release made for it. `--min-chain-work N`
+  overrides the value and 0 turns it off.
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks.

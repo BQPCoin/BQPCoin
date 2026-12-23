@@ -128,7 +128,9 @@ def plan(roster):
         say('```')
 
     def node(h, *flags):
-        extra = ' '.join(flags)
+        # The run starts an empty chain. A build's minimum chain work comes
+        # from an older one, and would keep these nodes from downloading it.
+        extra = ' '.join(('--min-chain-work 0', *flags))
         return (f'nohup {bin_} node --network {net} --listen 0.0.0.0:{port} --datadir {data} {extra} '
                 f'>> {ev}/{h}.node.log 2>&1 & echo $! > {ev}/{h}.pid').replace('  ', ' ')
 
@@ -273,6 +275,8 @@ def selftest():
     assert '<' not in text.replace('<this host', '').replace('<a passphrase', ''), 'no placeholder left'
     assert '--expect-same partition-cd=rejoin --late-joiner D --hosted --out' in text
     assert '--expect-network bqpcoin-testnet-1 --expect-names S,A,B,C,D' in text
+    starts = [c for c in text.splitlines() if c.startswith('nohup /opt/bqpcoin/bqpcoin node ')]
+    assert len(starts) == 11 and all(' --min-chain-work 0 ' in c for c in starts), starts
     nid = 'ab' * 64
     with_id = plan(dict(full, network_id=nid))
     assert with_id.count(f'--expect-network-id {nid}') == 2, 'both reports pin the network ID'

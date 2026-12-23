@@ -341,12 +341,15 @@ encrypted wallet file, a JSON-RPC interface and command-line clients.
 The first testnet release candidate is **0.1.0-rc.1**, for the public
 testnet only: Linux binaries for x86-64 and ARM64, with consensus rules
 version 10. It covers running a node, its wallet and its miner. BTC claims
-are disabled, and mainnet is not launched.
+are disabled, and mainnet is not launched. It has no default seeds, so give
+a node at least one peer: `--seed NODEID@HOST:PORT`
+([docs/OPERATING.md](docs/OPERATING.md), "Run").
 
 The seed plumbing exists (identity-pinned default seeds, used only as a
-fallback), but mainnet's list is empty until launch nodes exist. A public
-testnet (`--network test`) runs mainnet's rules under its own name, genesis
-and signing domain, with BTC claims disabled on both. Two multi-node
+fallback), but the lists are empty: mainnet's until launch nodes exist, the
+testnet's until it has nodes that stay up. A public testnet
+(`--network test`) runs mainnet's rules under its own name, genesis and
+signing domain, with BTC claims disabled on both. Two multi-node
 rehearsals run in CI: `scripts/rehearsal.sh` on regtest, and
 `scripts/testnet_rehearsal.sh` under the testnet's rules (100-block
 maturity, ASERT difficulty) with a cheap PoW
