@@ -82,22 +82,26 @@ stays, because its exposure is narrow:
 
 | Scheme ID | Parameter set | Public key | Signature | NIST category | Mainnet |
 |---|---|---|---|---|---|
-| `0x01` | SLH-DSA-SHAKE-128f | 32 B | 17,088 B | 1 | No (testing) |
-| `0x04` | SLH-DSA-SHAKE-128s | 32 B | 7,856 B | 1 | **[decision]** |
+| `0x01` | SLH-DSA-SHAKE-128f | 32 B | 17,088 B | 1 | No (regtest only) |
+| `0x04` | SLH-DSA-SHAKE-128s | 32 B | 7,856 B | 1 | No (regtest only) |
 | `0x02` | SLH-DSA-SHAKE-192s | 48 B | 16,224 B | 3 | Yes |
 | `0x03` | SLH-DSA-SHAKE-256s | 64 B | 29,792 B | 5 | Yes (wallet default) |
 | `0x05` | LMS-SHAKE-192 (SP 800-208) + SLH-DSA-SHAKE-192s fallback | 96 B | 901 B one-time, 16,225 B fallback | 3 | Yes (opt-in) |
 
-**[decision] Should 128s be spendable on mainnet?** Your v0.1 table chose it
-for its 7.8 KB signatures, which is about 3.8× more transactions per block
-than 256s. NIST defines category 1 as "as hard as AES-128 key search",
-Grover included, so 128s is within the standard's post-quantum claims.
-On the other hand, your own two-adversary model gives adversary B Grover
-against the 128-bit preimage problems inside SLH-DSA, and the rest of the
-chain is sized at ≥ 170 bits. The code supports either choice: allowing
-128s on mainnet is a one-line change in `Params::mainnet()`. The address
-commits to the scheme, so outputs locked to 192s/256s are unaffected either
-way.
+**128s and 128f are regtest only.** The parameter freeze settled this
+(docs/MAINNET.md, "Signature schemes"; `tests/mainnet.rs` pins the
+spendable schemes). The case for 128s was its 7.8 KB signature: a block
+would hold about 3.7× as many payments as with 256s. NIST defines category
+1 as "as hard as AES-128 key search", Grover included, so 128s is within
+the standard's post-quantum claims. Two things weighed against it:
+* the two-adversary model gives adversary B Grover against the 128-bit
+  preimage problems inside SLH-DSA, while the rest of the chain is sized at
+  ≥ 170 bits;
+* the hybrid's one-time path (below) fits as many one-input payments in a
+  block, with a 901-byte signature and a category-3 fallback.
+
+Enabling 128s on mainnet would now take a consensus upgrade. Outputs locked
+to other schemes wouldn't change, because an address commits to its scheme.
 
 ### The stateful hybrid (`0x05`) **[built]**
 
@@ -718,24 +722,27 @@ guarantee's test fails without it (checked by mutation).
 |---|---|---|---|
 | 256s | 30.1 KB | ~550 | ~0.9 tx/s |
 | 192s | 16.5 KB | ~1,000 | ~1.7 tx/s |
-| 128s | 8.1 KB | ~2,050 | ~3.4 tx/s |
+| 128s (regtest only) | 8.1 KB | 2,048 signatures (budget) | ~3.4 tx/s |
 | Hybrid, one-time (LMS) | ~1.2 KB | 2,048 signatures (budget) | ~3.4 tx/s |
 
-(128s is not spendable on mainnet; its row is for comparison.)
+(The 128s row is a hypothetical comparison: only regtest allows it, §2.)
 
-**The signature budget** (consensus rules v10, `Params::max_block_signatures`
-= 2,048). One-time signatures are ~1 KB but verify about as slowly as
-SLH-DSA ones (~2–3 ms), so a 16 MiB block of them held ~15,700 and took
-30–46 s to verify on one core. A block may now carry at most 2,048
-signatures (one per key spend, plus each one a policy spend's clause
-carries), counted from the witnesses before anything is read. SLH-DSA
-spends never reach it. The projected worst case, for signature checks in
-any mix of spends, is now 4–6.4 s on one core (`tests/block_capacity.rs`,
-docs/MAINNET.md "Block capacity"). End to end (`bqpcoin qualify-block`:
-real distinct inputs, a cold database, decode to committed tip), the worst
-mix took 4.54 s on one core of the build container; the same run on the
-launch reference hardware is a launch gate (docs/LAUNCH.md). The mempool, the template and the wallet respect it,
-and so do policy spends (`tests/signature_budget.rs`,
+**The signature budget** (consensus rules v10,
+`Params::max_block_signatures` = 2,048). One-time signatures are ~1 KB but
+verify about as slowly as SLH-DSA ones (~2–3 ms), so a 16 MiB block of
+them held ~15,700 and took 30–46 s to verify on one core. A block may now
+carry at most 2,048 signatures (one per key spend, plus each one a policy
+spend's clause carries), counted from the witnesses before anything is
+read. 192s and 256s spends never reach it, because the block's 16 MiB fill
+first. (128s spends, if they were enabled, just would: 2,067 of the
+payments above fit by size.) The projected worst case, for signature
+checks in any mix of spends, is now 4–6.4 s on one core
+(`tests/block_capacity.rs`, docs/MAINNET.md "Block capacity"). End to end
+(`bqpcoin qualify-block`: real distinct inputs, a cold database, decode to
+committed tip), the worst mix took 4.54 s on one core of the build
+container; the same run on the launch reference hardware is a launch gate
+(docs/LAUNCH.md). The mempool, the template and the wallet respect it, and
+so do policy spends (`tests/signature_budget.rs`,
 `tests/wallet_policy.rs`).
 
 The structural fix is a **block-wide STARK proving that every SLH-DSA
@@ -751,13 +758,14 @@ trade-offs:
 
 ### Feasibility study (`src/sigagg/`, not consensus) **[measured]**
 
-**What a verification costs.** `sigagg::slh` is a reference
-SLH-DSA-SHAKE verifier written from the FIPS 205 algorithms (pure mode
-with a context string) that records every hash call. Tests check that it
-agrees with the `slh-dsa` crate on every parameter set, valid and
-tampered. Its transcripts give the exact work, in Keccak-f permutations,
-for a 64-byte sighash under the transaction context. The chain steps
-depend on the message's digits; everything else is fixed:
+**What a verification costs.** `sigagg::slh` is a reference SLH-DSA-SHAKE
+verifier written from the FIPS 205 algorithms (pure mode with a context
+string) that records every hash call. Tests check that it agrees with the
+`slh-dsa` crate on every parameter set, valid and tampered. (Only regtest
+allows 128s and 128f, §2; they are here for comparison.) Its transcripts
+give the exact work, in Keccak-f permutations, for a 64-byte sighash under
+the transaction context. The chain steps depend on the message's digits;
+everything else is fixed:
 
 | Parameter set | Permutations, 8 signatures (min / median / max; the median is the mean of the middle two) | Of which WOTS+ chain steps |
 |---|---|---|
@@ -827,7 +835,7 @@ about 1.6 MB of them:
 
 | Scheme | Signature | Signatures to break even | Permutations (median) | Trace (2,633 columns × 8 B) |
 |---|---|---|---|---|
-| 128s | 7,856 B | ~205 | ~450,000 | 2^24 rows: ~353 GB, ×4 extended |
+| 128s (regtest only) | 7,856 B | ~205 | ~450,000 | 2^24 rows: ~353 GB, ×4 extended |
 | 192s | 16,224 B | ~100 | ~305,000 | 2^23 rows: ~177 GB, ×4 extended |
 | 256s | 29,792 B | ~55 | ~247,000 | 2^23 rows: ~177 GB, ×4 extended |
 
@@ -893,21 +901,20 @@ core of a Xeon 8488C. We haven't reproduced them:
 
 **Verdict.** A block-wide STARK over SLH-DSA verification is **not viable
 on commodity hardware with the uni-STARK Keccak arithmetization measured
-here**: the break-even batch alone needs hundreds of GB of prover memory. A
-leaner SHAKE256-only proof is an open research question, not a plan. It
+here**: the break-even batch alone needs hundreds of GB of prover memory.
+A leaner SHAKE256-only proof is an open research question, not a plan. It
 would also keep the trade-offs above: prover latency on the miner's
 critical path, and a proof's soundness as a consensus assumption. For now,
-throughput comes from signature size:
-* allowing 128s on mainnet (§2, **[decision]**): 7.9 KB instead of
-  16.2 KB per input, about 2× the transactions per block;
-* the opt-in stateful hybrid with an SLH-DSA fallback key in the same
-  address (§2, **[built]**): 901-byte signatures instead of 16.2 KB, so a
-  one-input, two-output payment of 1,224 bytes instead of 16,499. The
-  signature budget caps this at about 2× the payments per block too.
-
-Both stop at the budget's 2,048 signatures, about 3.4 payments/s. Going
+throughput comes from smaller signatures: the opt-in stateful hybrid, with
+an SLH-DSA fallback key in the same address (§2, **[built]**). Its
+901-byte signatures make a one-input, two-output payment 1,224 bytes
+instead of 192s's 16,499. The signature budget stops the gain at about 2×
+the payments per block: 2,048 signatures, about 3.4 payments/s. Going
 further needs a larger budget, and so cheaper verification, which is what
 an aggregate proof would offer.
+
+128s isn't another way there. It is regtest only (§2), and its hypothetical
+8,115-byte payments would stop at the same budget.
 
 The prototype stays in the tree as measured evidence. It is not used by
 consensus.
@@ -1090,18 +1097,19 @@ gives 0.99995. The best stop compares every reachable peak (a later one
 can fall closer to an integer than the first), and the core counts only
 evaluations it completes in the window (1,704 at k = 18, not 1,704.5).
 
-**Decision: keep M = R = 2^17, provisionally.** In one fixed window at
-launch difficulty, an optimistic machine of 1.3×10^8 logical qubits has
-about a quarter of one core's chance of a block, and projected hardware
-completes no iteration at all. In the block race it does worse: 9.11%
-against one core's 45.42%, about a fifth, and projected hardware 0.000086%.
-Going higher buys little and doubles every node's sync cost. The race
-still sets no hard floor below which the PoW becomes unsafe: difficulty
-feedback, several quantum miners and propagation are open. The margin rests on the published
-Keccak-f costs, and the width and gate supply on fault-tolerant QRAM
-costing gates in proportion to its size; a cheap passive QRAM, which
-Jaques and Rattew judge unlikely, would change the latter. It remains a
-cost argument, not a proof of zero advantage.
+**Decision: keep M = R = 2^17,** frozen since for mainnet
+(docs/MAINNET.md). In one fixed window at launch difficulty, an optimistic
+machine of 1.3×10^8 logical qubits has about a quarter of one core's
+chance of a block, and projected hardware completes no iteration at all.
+In the block race it does worse: 9.11% against one core's 45.42%, about a
+fifth, and projected hardware 0.000086%. Going higher buys little and
+doubles every node's sync cost. The race still sets no hard floor below
+which the PoW becomes unsafe: difficulty feedback, several quantum miners
+and propagation are open. The margin rests on the published Keccak-f
+costs, and the width and gate supply on fault-tolerant QRAM costing gates
+in proportion to its size; a cheap passive QRAM, which Jaques and Rattew
+judge unlikely, would change the latter. It remains a cost argument, not a
+proof of zero advantage.
 
 ### "AI fairness"
 
@@ -1112,17 +1120,17 @@ addresses those directly. AI-driven cryptanalysis is a threat to
 
 ### Trade-offs
 
-* **[decision] Verification cost.** PoW is symmetric, so every node pays
-  ~176 ms per header. That is ~2.6 CPU-hours per year of chain (52,560
-  headers) to sync, and headers verify independently, so they can be checked
-  in parallel. Halving M and R halves the cost but weakens the Grover margin.
+* **Verification cost,** accepted with the frozen parameters
+  (docs/MAINNET.md). PoW is symmetric, so every node pays ~176 ms per
+  header. That is ~2.6 CPU-hours per year of chain (52,560 headers) to
+  sync, and headers verify independently, so they can be checked in
+  parallel. Halving M and R halves the cost but weakens the Grover margin.
   A further cost: an attacker can make a node evaluate PoW by sending
-  headers. Two defences are built. `submit_block` and
-  `precheck_headers` run every cheap check (parent known, continuity,
-  expected target, timestamp) *before* evaluating PoW. And the node verifies
-  header batches one header per core, banning the peer at the first
-  failure, so an attacker wastes at most one batch of our time per IP
-  address.
+  headers. Two defences are built. `submit_block` and `precheck_headers`
+  run every cheap check (parent known, continuity, expected target,
+  timestamp) *before* evaluating PoW. And the node verifies header batches
+  one header per core, banning the peer at the first failure, so an
+  attacker wastes at most one batch of our time per IP address.
 
   Two further bounds:
   * **Memory and threads.** Every network-triggered PoW check leases a
@@ -1253,12 +1261,11 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     removes Bitcoin's off-by-one between 2,016 blocks and 2,015 measured
     intervals.
 
-  **[decision]** Set this to the intended launch hash rate before any real
-  launch. The genesis timestamp no longer affects difficulty, but should
-  still be set at launch. The simulation below makes the stronger case for
-  a per-block difficulty algorithm, which adapts within hours or days
-  instead of 2,016-block periods ("ASERT" below simulates one); a
-  per-block rule still adjusts only when a block arrives.
+  The freeze kept the launch difficulty above, under ASERT
+  (docs/MAINNET.md). The genesis timestamp doesn't affect it, and is set at
+  launch. The simulation below made the case for a per-block rule, which
+  adapts within hours or days instead of 2,016-block periods, though still
+  only when a block arrives.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
@@ -1351,14 +1358,11 @@ drop, about one every 4.6 hours, with waits of up to about 5 days. The testnet r
 years from a 99.9% drop. Choosing the genesis target
 can't fix this; only the retarget rule can.
 
-**[decision]** Before a mainnet launch: replace the 2,016-block retarget
-with a per-block rule (for example an exponential, ASERT-style
-adjustment against each block's time) or at least a much shorter window,
-and rerun these scenarios against it (the simulator takes any `Params`; a
-new rule needs its own `next_target`). Then set the genesis target from
-measured hosted-testnet hash rate, erring low. Departures and strategic
-miners (timestamp manipulation, hash rate hopping when difficulty lags)
-are what the replacement rule should be judged on.
+**What this led to.** Mainnet and the testnet replaced the 2,016-block
+retarget with a per-block rule, ASERT, simulated in the same way below.
+The launch difficulty is frozen at 4,096 evaluations a block, about one
+core's worth (docs/MAINNET.md). Strategic miners (timestamp manipulation,
+hash rate hopping when difficulty lags) are still open (§8).
 
 ### ASERT **[built: consensus rules version 8]**
 
@@ -3528,7 +3532,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 
 | Subsystem | Primitive | Key / witness | Signature / proof / ciphertext | Assumption | Status |
 |---|---|---|---|---|---|
-| L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
+| L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s and 128f: regtest only) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
 | Difficulty | ASERT (aserti3-2d), 12-hour half-life, anchored at block 1; floor 16 evaluations a block (mainnet and testnet; regtest: 10-block window) | — | — | — | built (consensus rules version 8) |
@@ -3557,7 +3561,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
    (§4): estimated from published figures (`bqpcoin pow-quantum`), and
-   M = R = 2^17 kept provisionally, now with a block race (competing
+   M = R = 2^17 kept (frozen for mainnet), now with a block race (competing
    arrivals, measurement timing, restarts; §4, "The block race"). Still
    open: difficulty feedback, several quantum miners racing each other,
    and propagation in that race; tighter reversible-Keccak
