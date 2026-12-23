@@ -26,15 +26,16 @@ candidate; a tag with a `-` makes a pre-release). For each of Linux x86-64
 
 Then it waits (up to about 90 minutes) for ordinary CI on the commit to
 finish, since the tag push starts it too, and opens a **draft** release
-with both binaries, their `.sha256` and `.buildinfo`, `SHA256SUMS` (from
-the binaries' own bytes) and `QUALIFICATION.md`
-(`scripts/assemble_release.sh`, which runs
+with both binaries, their `.sha256` and `.buildinfo`, the license files
+("License files", below), `SHA256SUMS` (from the binaries' own bytes) and
+`QUALIFICATION.md` (`scripts/assemble_release.sh`, which runs
 `scripts/qualification_report.py report`). The report checks
 automatically:
 * the release has exactly the tag's two binaries,
   `bqpcoin-VERSION-x86_64-linux` and `bqpcoin-VERSION-aarch64-linux` for
-  tag `vVERSION`, with their sidecars; any other file is a failure and is
-  never attached;
+  tag `vVERSION`, with their sidecars, and the license files; any other
+  file is a failure and is never attached;
+* the license files are the same as in the tag's source;
 * each binary's own SHA-256 equals the digest its `.sha256` gives for that
   file name and its `.buildinfo` records, which also names a commit and
   the version;
@@ -54,18 +55,19 @@ automatically:
 It also lists the gates below. If the release itself can't be assembled
 (listing its files, computing `SHA256SUMS` or writing the attach list
 fails), no attach list is written, so nothing is drafted, and the report
-says why. A missing or malformed file never stops the report: if an automatic check fails, the draft still gets the report
-and the workflow fails. Re-running the release job (after CI finishes, or
-after fixing an artifact) refreshes the draft (`scripts/draft_release.sh`):
-it uploads the new set and deletes the release's own files (`bqpcoin-*`,
-`SHA256SUMS`, `QUALIFICATION.md`) that the new set lacks, so a draft never
-mixes two builds; files attached by hand stay. If the draft's files can't
-be listed, it stops without changing anything. A published release is
-never touched. Nothing in CI publishes a release.
+says why. A missing or malformed file never stops the report: if an
+automatic check fails, the draft still gets the report and the workflow
+fails. Re-running the release job (after CI finishes, or after fixing an
+artifact) refreshes the draft (`scripts/draft_release.sh`): it uploads
+the new set and deletes the release's own files (`bqpcoin-*`, the
+license files, `SHA256SUMS`, `QUALIFICATION.md`) that the new set lacks,
+so a draft never mixes two builds; files attached by hand stay. If the
+draft's files can't be listed, it stops without changing anything. A
+published release is never touched. Nothing in CI publishes a release.
 
 The ordinary CI also runs the reproducible build with the release
-toolchain on every push (the `reproducible` job), and the report's
-self-test.
+toolchain on every push and checks `THIRD-PARTY-LICENSES.txt` (the
+`reproducible` job), and runs the report's self-test.
 
 **Dry run.** Starting the workflow by hand (workflow_dispatch), on a
 branch or even a tag, builds, tests and attests it and uploads the
@@ -138,10 +140,30 @@ the draft:
 
 Then edit the draft's notes if needed and publish it.
 
+## License files
+
+Every release attaches `LICENSE-MIT` and `LICENSE-APACHE`, BQPCoin's own,
+and `THIRD-PARTY-LICENSES.txt`: the license and copyright notices of each
+crate in the binaries, of Rust's standard library and of the crates inside
+that, with every license text. It is generated from the license files in
+the packages themselves. After changing a dependency or the release
+toolchain, run this, and read what changed before committing it (CI fails
+while the file is out of date):
+
+```bash
+python3 scripts/third_party_licenses.py
+```
+
+It needs the release toolchain and its `rust-src` component, and prints the
+command to run if either is missing. A package with no license file is
+accepted only if it offers Apache-2.0 (today, Plonky3's `p3-*` crates): the
+script stops at any other, and a person has to settle its license first.
+
 ## Changing the release toolchain
 
 `RELEASE_TOOLCHAIN` in release.yml and the toolchain of the `reproducible`
-job in ci.yml move together. A new toolchain changes every binary's hash,
-so rebuilders need the new version. Check the LLVM workaround in
+job in ci.yml move together, and `THIRD-PARTY-LICENSES.txt` with them. A
+new toolchain changes every binary's hash, so rebuilders need the new
+version. Check the LLVM workaround in
 `.cargo/config.toml` still applies (it was found on 1.97) by running the
 release-mode suite.

@@ -27,23 +27,30 @@ scripts/assemble_release.sh):
 Automatic checks: each binary's own bytes hash to the digest its .sha256
 names (for that file name) and its .buildinfo records, with a version and
 commit, built twice and compared; both architectures; one commit and
-version; and every required CI job finished successfully on the commit
-(any other check run, except those --ignore names, must also have
-succeeded). The gates a person signs off follow: the hosted testnet
-rehearsal, an independent rebuild, the testnet seeds, scope and the open
-problems. A draft release is never published by CI.
+version; the license files (LICENSES) as in the source; and every required
+CI job finished successfully on the commit (any other check run, except
+those --ignore names, must also have succeeded). The gates a person signs
+off follow: the hosted testnet rehearsal, an independent rebuild, the
+testnet seeds, scope and the open problems. A draft release is never
+published by CI.
 """
 
+import filecmp
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCHES = ("x86_64", "aarch64")
+# Attached to every release: BQPCoin's own license, and those of the
+# third-party code in the binaries (scripts/third_party_licenses.py).
+LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt")
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
 REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain", "launch")
@@ -96,25 +103,35 @@ def expected_names(version):
 
 def release_files(dist, version):
     """The files to attach for VERSION that exist in DIST: each expected
-    binary and its .sha256 and .buildinfo. Nothing else in DIST is
-    attached (SHA256SUMS and QUALIFICATION.md are added by the caller)."""
-    out = []
-    for name in expected_names(version):
-        for f in (name, name + ".sha256", name + ".buildinfo"):
-            if os.path.isfile(os.path.join(dist, f)):
-                out.append(os.path.join(dist, f))
-    return out
+    binary and its .sha256 and .buildinfo, and the license files. Nothing
+    else in DIST is attached (SHA256SUMS and QUALIFICATION.md are added by
+    the caller)."""
+    names = [name + ext for name in expected_names(version) for ext in ("", ".sha256", ".buildinfo")]
+    return [os.path.join(dist, f) for f in (*names, *LICENSES) if os.path.isfile(os.path.join(dist, f))]
 
 
 def unexpected_files(dist, version):
     """Files in DIST that a release of VERSION wouldn't attach."""
-    allowed = {"SHA256SUMS", "QUALIFICATION.md"}
+    allowed = {"SHA256SUMS", "QUALIFICATION.md", *LICENSES}
     for name in expected_names(version):
         allowed |= {name, name + ".sha256", name + ".buildinfo"}
     try:
         return sorted(e for e in os.listdir(dist) if e not in allowed)
     except OSError:
         return []
+
+
+def license_problems(dist):
+    """What is wrong with DIST's license files: each must be there, byte for
+    byte as in the source tree this script is in (the release's tag)."""
+    out = []
+    for name in LICENSES:
+        try:
+            if not filecmp.cmp(os.path.join(dist, name), os.path.join(ROOT, name), shallow=False):
+                out.append(f"{name}: not the same as in the source")
+        except OSError:
+            out.append(f"{name}: missing or unreadable")
+    return out
 
 
 def collect(dist, names=None):
@@ -401,6 +418,8 @@ def build_report(
         one = False
     ci_ok, ci_lines, ci_problems = check_ci(checks, commit, required, ignore) if commit else (False, [], ["no single commit to check CI for"])
     failures += ci_problems
+    license_fails = license_problems(dist)
+    failures += license_fails
     genesis, genesis_time = mainnet_genesis(params_text)
     mainnet = is_mainnet_release(version)
     launch = is_launch_release(version)
@@ -476,6 +495,12 @@ def build_report(
         f"git checkout {commit or 'COMMIT'} && scripts/reproducible_build.sh --check",
         "```",
         "",
+        "## License",
+        "",
+        "BQPCoin is licensed under MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`). "
+        "`THIRD-PARTY-LICENSES.txt` gives the licenses of the third-party code in the binaries. "
+        "Keep these files with a binary you pass on.",
+        "",
         "## Checked automatically",
         "",
     ]
@@ -491,6 +516,7 @@ def build_report(
         + (f", the tag's ({expect_version}" + (f", {expect_commit[:12]}" if expect_commit else "") + "), and no other files"
            if expect_version else ""),
     )
+    item(not license_fails, f"License files attached, the same as in the source: {', '.join(f'`{n}`' for n in LICENSES)}")
     item(ci_ok, f"CI on this commit: the required jobs ({', '.join(required)}) and every other check run successful")
     item(
         genesis_ok,
@@ -566,6 +592,8 @@ def selftest():
 
     def make(dist, arches=ARCHES, reproduced=True, commit=commit, version="0.1.0", epoch=1_765_000_000):
         os.makedirs(dist, exist_ok=True)
+        for name in LICENSES:
+            shutil.copy(os.path.join(ROOT, name), dist)
         for arch in arches:
             name = f"bqpcoin-{version}-{arch}-linux"
             body = f"binary for {arch}".encode()
@@ -600,7 +628,7 @@ def selftest():
         good = make(os.path.join(t, "good"))
         md, fails = build_report(good, green, params)
         assert fails == [], fails
-        assert md.count("- [x]") == 5 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
+        assert md.count("- [x]") == 6 and "2 default seed(s)" in md and "Rust 1.97.0;" in md, md
         assert "Mainnet genesis: provisional; this is a testnet release" in md, md
         # A mainnet release (1.0.0 or later, candidates too) needs a final
         # mainnet genesis.
@@ -706,6 +734,17 @@ def selftest():
             md, fails = build_report(d, green, params)
             assert fails, label
             assert "- [ ] Binaries for" in md, (label, md)
+        # The license files: missing, cut short, or another tree's.
+        for label, change in {
+            "missing": lambda path: os.remove(path),
+            "empty": lambda path: write(path, b""),
+            "changed": lambda path: write(path, b"All rights reserved.\n"),
+        }.items():
+            for name in LICENSES:
+                d = mutated(f"license_{label}_{name}", lambda d: change(os.path.join(d, name)))
+                md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
+                assert len(fails) == 1 and fails[0].startswith(name + ": "), (label, fails)
+                assert "- [ ] License files attached" in md and "- [x] One commit" in md, md
         d = make(os.path.join(t, "unreproduced"), reproduced=False)
         md, fails = build_report(d, green, params)
         assert any("not built twice" in f for f in fails) and "- [ ] Each binary built twice" in md
@@ -824,7 +863,7 @@ def selftest():
         d = make(os.path.join(t, "older"), version="0.0.9")
         md, fails = build_report(d, green, params, expect_version="0.1.0", expect_commit=commit)
         assert any("no valid x86_64" in f for f in fails) and any("unexpected file" in f for f in fails), fails
-        assert release_files(d, "0.1.0") == []
+        assert release_files(d, "0.1.0") == [os.path.join(d, n) for n in LICENSES]
         md, fails = build_report(good, green, params, expect_version="0.1.0", expect_commit="e" * 40)
         assert any("not the tag's commit" in f for f in fails), fails
         assert build_report(good, green, params, expect_version="0.1.0", expect_commit=commit)[1] == []
@@ -857,6 +896,8 @@ def selftest():
             ("checks not JSON", lambda d: None, "not json", False),
         ]:
             d = mutated("assemble_" + re.sub(r"\W+", "_", label), change)
+            for name in LICENSES:
+                os.remove(os.path.join(d, name))
             r, report, listing = assemble(d, checks)
             assert report.startswith("# BQPCoin v0.1.0: release qualification"), (label, r.stderr, report)
             assert (r.returncode == 0) == ok, (label, r.returncode, r.stderr, report)
@@ -865,9 +906,11 @@ def selftest():
             attached = [os.path.basename(x) for x in (listing or "").split()]
             assert attached[-2:] == ["SHA256SUMS", "QUALIFICATION.md"], (label, attached)
             assert "bqpcoin-old-linux" not in sums and "bqpcoin-old-linux" not in attached, label
+            # Assembly itself brings the license files from the source.
+            assert set(LICENSES) <= set(attached) and "- [x] License files attached" in report, (label, report)
             if ok:
                 assert hashlib.sha256(b"binary for aarch64").hexdigest() + "  " + arm in sums, sums
-                assert len(attached) == 8, attached
+                assert len(attached) == 11, attached
 
         # A producer failing (listing the files, SHA256SUMS, writing the
         # list): no attach list at all, so nothing can be drafted; the report
@@ -901,8 +944,8 @@ def selftest():
             assert "## The release could not be assembled" in report and why in report, (label, report)
 
         # scripts/draft_release.sh against a stub gh: create, refresh a full
-        # draft with a partial set (the old ARM64 files go, a hand-attached
-        # file stays), and refuse a published release.
+        # draft with a partial set (the old ARM64 and license files go, a
+        # hand-attached file stays), and refuse a published release.
         draft = os.path.join(here, "draft_release.sh")
         log = os.path.join(t, "gh.log")
         stub(
@@ -914,10 +957,10 @@ def selftest():
             '  printf "%s\\n" $ASSETS\n'
             'fi\n'
         )
-        full = [f"{n}{s}" for n in expected_names("0.1.0") for s in ("", ".sha256", ".buildinfo")] + ["SHA256SUMS", "QUALIFICATION.md"]
+        full = [f"{n}{s}" for n in expected_names("0.1.0") for s in ("", ".sha256", ".buildinfo")] + [*LICENSES, "SHA256SUMS", "QUALIFICATION.md"]
         partial = os.path.join(t, "partial.txt")
         with open(partial, "w") as f:
-            f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n) + "\n")
+            f.write("\n".join(f"dist/{n}" for n in full if "aarch64" not in n and n not in LICENSES) + "\n")
 
         def draft_run(state, assets=(), listing=partial):
             open(log, "w").close()
@@ -931,7 +974,7 @@ def selftest():
         assert r.returncode == 0 and any(c.startswith("release create v0.1.0-rc.1 --draft --verify-tag --prerelease") for c in calls), calls
         r, calls = draft_run("draft", full + ["notes.pdf"])
         deleted = sorted(c.split()[3] for c in calls if c.startswith("release delete-asset"))
-        assert r.returncode == 0 and deleted == sorted(n for n in full if "aarch64" in n), calls
+        assert r.returncode == 0 and deleted == sorted(n for n in full if "aarch64" in n or n in LICENSES), calls
         assert not any("notes.pdf" in c for c in calls if "delete-asset" in c)
         assert any(c.startswith("release upload v0.1.0-rc.1 --clobber") for c in calls), calls
         assert any(c.startswith("release edit v0.1.0-rc.1 --notes-file dist/QUALIFICATION.md") for c in calls), calls

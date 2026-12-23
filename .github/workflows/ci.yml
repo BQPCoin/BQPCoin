@@ -23,6 +23,7 @@ jobs:
       - run: python3 scripts/asert_reference.py --check tests/asert.rs
       # The release qualification report on synthetic release directories.
       - run: python3 scripts/qualification_report.py selftest
+      - run: python3 scripts/third_party_licenses.py selftest
       - run: python3 scripts/launch_commit.py selftest
       - run: python3 scripts/hosted_plan.py selftest
       - run: python3 scripts/extract_kats.py selftest
@@ -96,7 +97,9 @@ jobs:
 
   # The release build (scripts/reproducible_build.sh) with the release
   # toolchain: built twice in different directories, byte-identical. The
-  # hash is printed, so a rebuild elsewhere can be compared with it.
+  # hash is printed, so a rebuild elsewhere can be compared with it. Also
+  # that THIRD-PARTY-LICENSES.txt, which releases attach, still matches the
+  # dependencies and this toolchain (rust-src: the standard library's own).
   reproducible:
     runs-on: ubuntu-24.04
     steps:
@@ -104,6 +107,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97.0"
+          components: rust-src
+      - run: python3 scripts/third_party_licenses.py --check
       - run: scripts/reproducible_build.sh --check dist
       - run: cat dist/*.buildinfo
 

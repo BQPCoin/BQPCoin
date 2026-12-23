@@ -440,6 +440,10 @@ BQPCoin is licensed under either of
 
 at your option.
 
+Release binaries also contain third-party code, all under permissive
+licenses: [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) has its
+notices and license texts, and every release includes it.
+
 Third-party test data under `tests/data/` keeps its own licenses, listed in
 [tests/data/kat/SOURCES.md](tests/data/kat/SOURCES.md) and
 [tests/data/aserti3-2d/LICENSE](tests/data/aserti3-2d/LICENSE).
