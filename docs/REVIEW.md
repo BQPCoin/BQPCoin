@@ -174,7 +174,8 @@ reason; adding one needs the same justification here.
 
 * **Licenses:** permissive only (MIT, Apache-2.0, Apache-2.0 WITH
   LLVM-exception, BSD-2/3-Clause, CC0, Unicode-3.0, Unlicense). BQPCoin
-  itself has no license chosen yet and is `publish = false`.
+  itself is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`) and is
+  `publish = false`.
 * **Duplicate versions** (listed above) are reported, not refused. Most
   are RustCrypto's generation change (`digest` 0.10 → 0.11 and the crates
   around it: SLH-DSA, SHAKE and the KEMs are on the new one, Argon2's

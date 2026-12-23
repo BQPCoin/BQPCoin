@@ -5,7 +5,8 @@ edition = "2024"
 description = "A post-quantum blockchain built on hash-based cryptography only, designed under the assumption P = BQP."
 repository = "https://github.com/BQPCoin/BQPCoin"
 rust-version = "1.93"
-# Not published to crates.io (and no license chosen yet).
+license = "MIT OR Apache-2.0"
+# Not published to crates.io.
 publish = false
 
 [features]
