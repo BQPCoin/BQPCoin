@@ -898,35 +898,46 @@ fn a_seed_name_is_looked_up_only_while_its_seed_is_missing() {
     );
 }
 
-/// What a seed tells whoever asks: a listening peer's address, and nothing
-/// of a seeds-only one it is just as connected to.
+/// What a seed tells whoever asks: the address of a peer that others can
+/// reach, and nothing of one they can't, though it is just as connected: a
+/// node that listens on loopback only (the CLI's default) on a network that
+/// isn't local, or a seeds-only one.
 #[test]
-fn a_seed_passes_on_nothing_about_a_seeds_only_node() {
-    let seed = node("so-tell-seed");
-    let hidden = node_with("so-tell-hidden", |c| {
-        c.seeds_only = true;
-        c.listen = None;
-        c.set_max_outbound(10);
-        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
-    });
-    assert!(eventually(|| has_peer(&seed, hidden.node_id())));
-    // Its block comes after its Version, so the seed has handled that too.
-    mine(&hidden, 1, reward());
-    assert!(same_tip(&seed, hidden.tip()));
-    let (_listening, at) = announce_newcomer(&seed, "so-tell-listening");
+fn a_seed_passes_on_only_peers_that_others_can_reach() {
+    type Setup = fn(&mut NodeConfig);
+    let quiet: [(&str, Setup); 2] = [
+        ("loopback-only", |c| c.accept_private_addrs = false),
+        ("seeds-only", |c| {
+            c.seeds_only = true;
+            c.listen = None;
+        }),
+    ];
+    for (kind, set_up) in quiet {
+        let seed = node(&format!("tell-seed-{kind}"));
+        let hidden = node_with(&format!("tell-{kind}"), |c| {
+            c.set_max_outbound(10);
+            c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+            set_up(c);
+        });
+        assert!(eventually(|| has_peer(&seed, hidden.node_id())), "{kind}");
+        // Its block comes after its Version, so the seed has handled that too.
+        mine(&hidden, 1, reward());
+        assert!(same_tip(&seed, hidden.tip()), "{kind}");
+        let (_reachable, at) = announce_newcomer(&seed, &format!("tell-reachable-{kind}"));
 
-    let (mut s, mut est) = raw_client(&seed, "so-tell-outsider");
-    let told: Vec<_> = send_and_collect(&mut s, &mut est, vec![Message::GetAddr], 1)
-        .into_iter()
-        .filter_map(|m| match m {
-            Message::Addr(list) => Some(list),
-            _ => None,
-        })
-        .flatten()
-        .map(|pa| pa.addr)
-        .collect();
-    assert_eq!(told, vec![at], "only the listening peer");
-    assert!(has_peer(&seed, hidden.node_id()), "still connected");
+        let (mut s, mut est) = raw_client(&seed, "tell-outsider");
+        let told: Vec<_> = send_and_collect(&mut s, &mut est, vec![Message::GetAddr], 1)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Addr(list) => Some(list),
+                _ => None,
+            })
+            .flatten()
+            .map(|pa| pa.addr)
+            .collect();
+        assert_eq!(told, vec![at], "{kind}: only the peer others can reach");
+        assert!(has_peer(&seed, hidden.node_id()), "{kind}: still connected");
+    }
 }
 
 /// A raw client, after completing the handshake with `n` and sending the
