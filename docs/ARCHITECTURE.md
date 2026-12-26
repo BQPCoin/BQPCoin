@@ -1844,6 +1844,10 @@ re-point an address at an identity that will never answer there.
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
   the IP address it actually sees, so nodes never self-report their IP.
+  Port 0 means "not listening": the receiver records and relays nothing. A
+  node announces 0 if it has no listener and, on a public network, if it
+  listens on loopback only (the CLI's default), where no peer could reach
+  it.
 * Outbound connections send `GetAddr`. It is answered **once per
   connection** with a random sample of about a quarter of the book (at
   most 1,000), so a peer can't enumerate it.

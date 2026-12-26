@@ -865,6 +865,19 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The listening port `Version` announces for a listener at `local` (0:
+/// not listening). Only this machine can reach a loopback listener, so it
+/// counts as none unless peers may be local (`accept_private_addrs`):
+/// announced, it would have peers record this node's address and pass it
+/// on, for others to dial in vain.
+fn announced_port(local: Option<SocketAddr>, local_peers: bool) -> u16 {
+    match local {
+        Some(a) if canonical_ip(a.ip()).is_loopback() && !local_peers => 0,
+        Some(a) => a.port(),
+        None => 0,
+    }
+}
+
 /// Write via a temporary file and rename, so a crash never leaves a
 /// truncated file.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1219,7 +1232,7 @@ impl Shared {
             best_height: st.chain.height(),
             best_hash: st.chain.tip(),
             user_agent: self.config.user_agent.clone(),
-            listen_port: self.local_addr.map_or(0, |a| a.port()),
+            listen_port: announced_port(self.local_addr, self.config.accept_private_addrs),
             block_relay_only,
         }
     }
@@ -3745,6 +3758,26 @@ mod tests {
         let c = vec![cand(1, 10, 1), cand(2, 20, 2)];
         assert_eq!(select_eviction(c, &[0; 32]), None);
         assert_eq!(select_eviction(vec![], &[0; 32]), None);
+    }
+
+    /// A port is announced only if a peer could reach it.
+    #[test]
+    fn announced_port_is_one_peers_can_reach() {
+        for (listener, public, local) in [
+            (None, 0, 0),
+            (Some("127.0.0.1:19333"), 0, 19333),
+            (Some("127.8.9.10:19333"), 0, 19333),
+            (Some("[::1]:19333"), 0, 19333),
+            (Some("[::ffff:127.0.0.1]:19333"), 0, 19333),
+            (Some("0.0.0.0:19333"), 19333, 19333),
+            (Some("[::]:19333"), 19333, 19333),
+            // Perhaps behind a one-to-one NAT, as on most cloud hosts.
+            (Some("10.0.0.5:19333"), 19333, 19333),
+        ] {
+            let at = listener.map(|a: &str| a.parse().unwrap());
+            assert_eq!(announced_port(at, false), public, "{listener:?}, public");
+            assert_eq!(announced_port(at, true), local, "{listener:?}, local peers");
+        }
     }
 
     /// `--max-outbound` caps every persistent outbound slot, block-relay

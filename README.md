@@ -340,7 +340,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/fetch_once.rs` | Several peers offering the same chain cost one download and one proof-of-work check per header; a silent peer delays a block once; one that disconnects or lacks the blocks frees them at once |
 | `tests/min_chain_work.rs` | Below the minimum chain work: no block is downloaded until a peer's headers prove it, forged headers are banned as they arrive, and honest chains of any length, announcements and reorganisations still sync |
 | `tests/handshake_slots.rs` | Peers stalling in the handshake (idle, trickling bytes, or silent after solving the puzzle) don't lock out an honest one; a burst of honest peers all connects; a trickling responder is given up on |
-| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds (used at once by a new node, only after a delay by one that knows peers), anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds (used at once by a new node, only after a delay by one that knows peers), the port a node announces, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
 
 ## Status
 

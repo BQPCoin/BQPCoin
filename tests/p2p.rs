@@ -684,6 +684,70 @@ fn reconnects_to_anchors_after_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
+// Staying out of address gossip
+// ---------------------------------------------------------------------------
+
+/// Start a node (on loopback unless `f` says otherwise) whose seed is a raw
+/// peer. Returns the port the node announces to it, and the node's own.
+fn announced_port(
+    tag: &str,
+    params: &Params,
+    f: impl FnOnce(&mut NodeConfig),
+) -> (u16, Option<u16>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let seed = identity(&format!("{tag}-raw-seed"));
+    let mut c = NodeConfig::new(params.clone(), identity(tag));
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.seeds = vec![(listener.local_addr().unwrap(), Some(seed.address()))];
+    f(&mut c);
+    let n = Node::start(c).unwrap();
+    let (mut s, _) = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let cfg = HandshakeConfig {
+        identity: &seed,
+        chain_id: params.network_id(),
+        identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
+    };
+    let mut est = handshake::respond(&mut s, &cfg).unwrap();
+    let first = Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap();
+    let Message::Version { listen_port, .. } = first else {
+        panic!("the first message was {first:?}");
+    };
+    (listen_port, n.local_addr().map(|a| a.port()))
+}
+
+/// Peers record the address of whoever announces a port and pass it on, so
+/// a node announces its port only if they could reach it: not when it
+/// doesn't listen, and not, on a public network, when only its own machine
+/// can connect.
+#[test]
+fn a_node_announces_only_a_port_its_peers_could_reach() {
+    let mut public = Params::testnet();
+    public.p2p_identity_scheme = SigScheme::SlhDsaShake128f;
+    public.p2p_puzzle_bits = 4;
+    let regtest = Params::regtest();
+
+    let (announced, own) = announced_port("ann-public", &public, |c| {
+        c.listen = Some("0.0.0.0:0".parse().unwrap());
+    });
+    assert_eq!(Some(announced), own, "reachable: announced");
+    let (announced, own) = announced_port("ann-loopback", &public, |_| {});
+    assert!(own.is_some_and(|p| p != 0), "it does listen");
+    assert_eq!(announced, 0, "for this machine only: not announced");
+
+    // Nodes of a local network do reach each other over loopback.
+    let (announced, own) = announced_port("ann-local", &public, |c| c.allow_local_peers());
+    assert_eq!(Some(announced), own, "--local-peers");
+    let (announced, own) = announced_port("ann-regtest", &regtest, |_| {});
+    assert_eq!(Some(announced), own, "regtest");
+
+    let (announced, own) = announced_port("ann-none", &regtest, |c| c.listen = None);
+    assert_eq!((announced, own), (0, None), "not listening");
+}
+
 /// A raw client, after completing the handshake with `n` and sending the
 /// `Version` that must open every link.
 fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Established) {

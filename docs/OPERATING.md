@@ -95,7 +95,8 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 
 * `--datadir` keeps the chain, identity, address book and wallet across
   restarts. Without it everything is in memory.
-* `--listen` defaults to loopback; `0.0.0.0:19333` accepts peers.
+* `--listen` defaults to loopback, where no peer can connect, so the node
+  announces no address; `0.0.0.0:19333` accepts peers.
 * **Seeds.** The release's qualification report says how many default
   testnet seeds the build has. While there are none, give at least one
   peer: `--seed NODEID@HOST:PORT` (repeatable). `NODEID` is the peer's
