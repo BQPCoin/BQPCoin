@@ -1845,9 +1845,9 @@ re-point an address at an identity that will never answer there.
 * `Version` carries the sender's listening port. The receiver pairs it with
   the IP address it actually sees, so nodes never self-report their IP.
   Port 0 means "not listening": the receiver records and relays nothing. A
-  node announces 0 if it has no listener and, on a public network, if it
-  listens on loopback only (the CLI's default), where no peer could reach
-  it.
+  node announces 0 if it has no listener ("Seeds only", below) and, on a
+  public network, if it listens on loopback only (the CLI's default),
+  where no peer could reach it.
 * Outbound connections send `GetAddr`. It is answered **once per
   connection** with a random sample of about a quarter of the book (at
   most 1,000), so a peer can't enumerate it.
@@ -1905,8 +1905,8 @@ change without forking anything). Every entry is identity-pinned,
 `NODEID@HOST:PORT`, the same form as `--seed`; a unit test checks each
 network's entries parse and carry an identity. An IP literal (IPv6 in
 brackets, stored bare) is pinned at start. A **name** is resolved by the
-node only when it needs seeds, in the background, and again every
-`NodeConfig::seed_retry` (60 s) while it still does: DNS that is down at
+node only when it needs seeds and a named one isn't connected, in the
+background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
 start, or addresses that change, don't leave a node isolated until a
 restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
 is a candidate pinned to the seed's identity, each with its own retry, so
@@ -1944,6 +1944,30 @@ persistent connections together: up to 2 of the N are block-relay-only,
 never more than half, and the rest are full-relay. With `--max-outbound 0`
 the node makes no automatic connections at all, feelers included; manual
 `--connect` still works.
+
+**Seeds only** (`--seeds-only`, `NodeConfig::seeds_only`). The IP address
+of a node that accepts connections is public: its peers record it and pass
+it on. This option is for a node that should stay out of that, such as one
+that only mines. The node
+* doesn't listen, so it announces port 0;
+* dials only its seeds (`--seed`, or the network's defaults) and any
+  `--connect` peer. It never dials an address it learned, so it uses no
+  anchors, address book or feelers: whoever it dials sees its address;
+* uses its seeds at once, without the fallback delay, and keeps a link to
+  each of them (up to `--max-outbound`), even two in one network group. The
+  one-per-group rule guards against addresses an attacker gossips, and here
+  every address is the operator's choice.
+
+Otherwise it is an ordinary peer, relaying blocks, transactions and other
+nodes' addresses, and its peers need not know of the option.
+
+Two limits. The seeds still see the address, and which blocks and
+transactions come from it first, and a dishonest one could publish either;
+only a VPN or the like hides the address from them too. And the node
+depends on them alone: if they are all down it has no peers, and if they
+collude they decide what it sees. It should have several.
+The CLI refuses the option without a seed, and with `--listen` or
+`--max-outbound 0`.
 
 **Block-relay-only connections.** The dialler sets a flag in its `Version`
 message, and both ends then treat the link as carrying headers and blocks

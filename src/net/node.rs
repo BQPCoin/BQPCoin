@@ -224,17 +224,25 @@ pub struct NodeConfig {
     /// Bootstrap peers, dialled when the address book has nothing better.
     pub seeds: Vec<(SocketAddr, Option<Address>)>,
     /// Bootstrap peers given by name. The node resolves them when it needs
-    /// seeds, and again every `seed_retry`, so DNS that is down at start,
-    /// or addresses that change, don't leave it isolated. Every address a
-    /// name resolves to (several, or IPv6 and IPv4) is a candidate, pinned
-    /// to the seed's identity; one identity is dialled through one address
-    /// at a time.
+    /// seeds and one of these isn't connected, and again every `seed_retry`
+    /// while that lasts, so DNS that is down at start, or addresses that
+    /// change, don't leave it isolated. Every address a name resolves to
+    /// (several, or IPv6 and IPv4) is a candidate, pinned to the seed's
+    /// identity; one identity is dialled through one address at a time.
     pub seed_names: Vec<SeedSpec>,
     /// How soon a seed address is dialled again, and a seed name resolved
     /// again.
     pub seed_retry: Duration,
     /// How seed names are resolved.
     pub seed_resolver: SeedResolver,
+    /// Keep this node's address out of gossip, by connecting only to the
+    /// seeds above (and manual `connect`s). It accepts no connections
+    /// (`listen` must be `None`), so `Version` announces no port and no
+    /// peer records or passes on its address; and it never dials an address
+    /// it learned (anchors, address book, feelers), since whoever it dials
+    /// sees its own. It links to every seed it has a slot for, even several
+    /// in one network group.
+    pub seeds_only: bool,
     /// A node that starts knowing peers (anchors or address-book entries)
     /// leaves the seeds alone for this long, so a restart doesn't lean on
     /// them. A node that starts knowing none uses them at once.
@@ -306,6 +314,7 @@ impl NodeConfig {
             seed_names: vec![],
             seed_retry: SEED_RETRY,
             seed_resolver: Arc::new(|s: &SeedSpec| s.resolve()),
+            seeds_only: false,
             // Local test networks run on loopback/private addresses, all in
             // one network group; public networks reject both.
             accept_private_addrs: local,
@@ -2740,19 +2749,22 @@ fn note_dial_failure(shared: &Shared, addr: SocketAddr, err: &NodeError) {
 
 /// Exclusions for any new outbound dial: connected and dialling peers,
 /// ourselves, and (with diversity on) the network groups already used.
+/// Diversity guards against addresses learned from peers; a seeds-only
+/// node dials none, and wants every seed the operator chose.
 fn dial_exclusions(shared: &Shared) -> Exclusions {
+    let diverse = shared.config.outbound_netgroup_diversity && !shared.config.seeds_only;
     let mut ex = Exclusions::default();
     for p in shared.peers.lock().unwrap().values() {
         ex.addrs.insert(p.info.addr);
         ex.addrs.extend(p.info.listen_addr);
         ex.node_ids.insert(p.info.identity);
-        if !p.info.inbound && shared.config.outbound_netgroup_diversity {
+        if !p.info.inbound && diverse {
             ex.groups.insert(netgroup(&p.info.addr.ip()));
         }
     }
     for (a, kind) in shared.dialing.lock().unwrap().iter() {
         ex.addrs.insert(*a);
-        if *kind != ConnKind::Feeler && shared.config.outbound_netgroup_diversity {
+        if *kind != ConnKind::Feeler && diverse {
             ex.groups.insert(netgroup(&a.ip()));
         }
     }
@@ -2800,8 +2812,11 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     };
     // Identities returned here are what was *learned*; connect_outbound
     // replaces them with any configured pin for the endpoint.
+    //
+    // A seeds-only node skips 1 and 2, the addresses it learned.
+    let learned = !shared.config.seeds_only;
     // 1. Anchors from the previous run, into block-relay slots first.
-    {
+    if learned {
         let mut anchors = shared.anchors.lock().unwrap();
         while let Some(a) = anchors.pop() {
             let ep = canonical_endpoint(a.addr);
@@ -2822,7 +2837,7 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     };
     // 2. The address book (entries always carry an ID).
     let now = now_secs();
-    if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
+    if learned && let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
         return Some((pa.addr, pa.node_id, kind));
     }
     // 3. Seeds, with a retry delay, and only as a fallback for a node
@@ -2830,7 +2845,12 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     if Instant::now() < shared.seeds_from {
         return None;
     }
-    resolve_seed_names(shared);
+    // Look names up only while a named seed isn't connected: a node with
+    // slots to spare would otherwise ask again every `seed_retry` for good.
+    let missing = |s: &SeedSpec| s.node_id.is_none_or(|id| !ex.node_ids.contains(&id));
+    if shared.config.seed_names.iter().any(missing) {
+        resolve_seed_names(shared);
+    }
     let mut candidates = shared.config.seeds.clone();
     candidates.extend(
         shared
@@ -2928,14 +2948,16 @@ fn resolve_seed_names(shared: &Arc<Shared>) {
     });
 }
 
-/// Pick a new-table entry to test with a feeler, if none is running.
+/// Pick a new-table entry to test with a feeler, if none is running. A
+/// seeds-only node dials no address it learned, so it makes no feelers.
 fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
-    if shared
-        .dialing
-        .lock()
-        .unwrap()
-        .values()
-        .any(|k| *k == ConnKind::Feeler)
+    if shared.config.seeds_only
+        || shared
+            .dialing
+            .lock()
+            .unwrap()
+            .values()
+            .any(|k| *k == ConnKind::Feeler)
     {
         return None;
     }
@@ -3045,6 +3067,11 @@ impl Node {
                 "transport records must fit a maximum-size block".into(),
             ));
         }
+        if config.seeds_only && config.listen.is_some() {
+            return Err(invalid(
+                "a seeds-only node accepts no connections, so it can't listen".into(),
+            ));
+        }
         let node_id = config.identity.address();
         let mut chain = match &config.data_dir {
             Some(dir) => Chain::open(config.params.clone(), &dir.join(CHAIN_DB_FILE))
@@ -3090,7 +3117,8 @@ impl Node {
             None => (AddrBook::new(accept_private), vec![]),
         };
         let mempool_max_bytes = config.mempool_max_bytes;
-        let seeds_from = if book.is_empty() && anchors.is_empty() {
+        // Seeds are a fallback only for a node that would dial what it knows.
+        let seeds_from = if config.seeds_only || (book.is_empty() && anchors.is_empty()) {
             Instant::now()
         } else {
             Instant::now() + config.seed_fallback_delay

@@ -55,7 +55,7 @@ USAGE:
                    --compare prints the comparison tables of ARCHITECTURE §4)
     bqpcoin node   [--network regtest|test|test-rehearsal|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
-                   [--no-default-seeds] [--local-peers]
+                   [--no-default-seeds] [--seeds-only] [--local-peers]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
@@ -124,6 +124,12 @@ USAGE:
     any --seed replaces them, and --no-default-seeds turns them off. For a
     private network, pass --no-default-seeds and --connect, with
     --max-outbound 0 to dial nothing else.
+
+    A node that accepts connections has its IP address passed on by its
+    peers, for others to dial. --seeds-only is for one that shouldn't: it
+    accepts none and connects only to its seeds (and any --connect peer),
+    never to an address it heard of, so only those peers see its address.
+    Give several seeds: with none of them up, the node has no peers.
 
     --min-chain-work N: while this node's chain has less work than N (in
     PoW evaluations, as getinfo's chain_work), it downloads blocks only from
@@ -1755,6 +1761,7 @@ fn run_node(args: &[String]) {
     let mut rpc_listen: Option<String> = None;
     let mut snapshot: Option<std::path::PathBuf> = None;
     let mut default_seeds = true;
+    let mut seeds_only = false;
     let mut local_peers = false;
     let mut utxo_cache_mib: Option<usize> = None;
     let mut min_chain_work: Option<u128> = None;
@@ -1774,6 +1781,7 @@ fn run_node(args: &[String]) {
             "--connect" => connects.push(val()),
             "--seed" => seeds.push(val()),
             "--no-default-seeds" => default_seeds = false,
+            "--seeds-only" => seeds_only = true,
             "--max-outbound" => max_outbound = Some(val().parse().unwrap_or_else(|_| usage())),
             "--identity-seed" => seed = Some(val()),
             "--datadir" => datadir = Some(val().into()),
@@ -1794,6 +1802,19 @@ fn run_node(args: &[String]) {
                 }))
             }
             _ => usage(),
+        }
+    }
+    // A seeds-only node that listened would be announced after all, and one
+    // that can't dial a seed would never have a peer.
+    if seeds_only {
+        if listen.is_some() {
+            arg_error("node: --seeds-only accepts no connections, so it doesn't take --listen");
+        }
+        if max_outbound == Some(0) {
+            arg_error("node: --seeds-only can't reach its seeds with --max-outbound 0");
+        }
+        if seeds.is_empty() && !(default_seeds && !params.default_seeds.is_empty()) {
+            arg_error("node: --seeds-only needs at least one --seed NODEID@HOST:PORT");
         }
     }
     let resolve = |s: &str| -> SocketAddr {
@@ -1823,12 +1844,15 @@ fn run_node(args: &[String]) {
         (None, None) => KeyPair::generate(scheme),
     };
     let mut cfg = NodeConfig::new(params.clone(), identity);
-    cfg.listen = Some(resolve(
-        listen
-            .as_deref()
-            .unwrap_or(&format!("127.0.0.1:{}", params.default_port)),
-    ));
-    let requested_port = cfg.listen.map(|a| a.port()).unwrap_or(0);
+    cfg.seeds_only = seeds_only;
+    cfg.listen = (!seeds_only).then(|| {
+        resolve(
+            listen
+                .as_deref()
+                .unwrap_or(&format!("127.0.0.1:{}", params.default_port)),
+        )
+    });
+    let requested_port = cfg.listen.map(|a| a.port());
     cfg.verbose = verbose;
     cfg.data_dir = datadir.clone();
     // Several nodes of a public network on one machine (a rehearsal):
@@ -1886,11 +1910,13 @@ fn run_node(args: &[String]) {
     let mut rpc = datadir.as_ref().map(|d| {
         // By default the RPC takes the port after the P2P one, so nodes
         // given distinct --listen ports get distinct RPC ports too (an
-        // ephemeral P2P port gets an ephemeral RPC port). The address is
-        // recorded in the data directory, where the client finds it.
-        let p2p_port = node.local_addr().map(|a| a.port()).unwrap_or(0);
+        // ephemeral P2P port gets an ephemeral RPC port), and one that
+        // doesn't listen gets the port after the network's usual one. The
+        // address is recorded in the data directory, where the client finds
+        // it.
+        let p2p_port = node.local_addr().map_or(params.default_port, |a| a.port());
         let rpc_port = match requested_port {
-            0 => 0,
+            Some(0) => 0,
             _ => p2p_port.checked_add(1).unwrap_or(0),
         };
         let listen = resolve(
@@ -1911,7 +1937,10 @@ fn run_node(args: &[String]) {
     say!("network   {}", params.network);
     say!("seeds     {}", node_seeds);
     say!("node id   {}", node.node_id());
-    say!("listening {}", node.local_addr().unwrap());
+    match node.local_addr() {
+        Some(a) => say!("listening {a}"),
+        None => say!("listening no (--seeds-only)"),
+    }
     match &datadir {
         Some(d) => say!("datadir   {}", d.display()),
         None if seed.is_none() => {

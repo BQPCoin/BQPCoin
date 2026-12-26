@@ -114,6 +114,23 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks.
+* **Seeds only.** Peers pass on the IP address of a node that accepts
+  connections, and any node also connects to addresses it hears of, which
+  shows them its own. A node that should do neither, such as one that only
+  mines, takes `--seeds-only` in place of `--listen`:
+
+  ```bash
+  bqpcoin node --network test --datadir /var/lib/bqpcoin --seeds-only \
+    --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT
+  ```
+
+  It accepts no connections and connects only to those seeds. Give several:
+  while none of them answers it has no peers, and a miner then extends a
+  chain nobody else sees. The seeds still see its address; a VPN hides it
+  from them too. An address announced earlier stays in other nodes' address
+  books for up to 30 days, next to the node's identity. So before moving
+  such a node behind a VPN, give it a new identity: stop it and delete
+  `identity.key` from its data directory (the wallet and chain stay).
 * **Stopping**: `bqpcoin rpc stop` or SIGTERM. Both save the mempool and
   close the database cleanly.
 

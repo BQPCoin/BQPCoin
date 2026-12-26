@@ -16,7 +16,9 @@
 //! Seeds are the last resort: anchors from the previous run and the
 //! address book are dialled first, and a node that already knows peers
 //! waits [`NodeConfig::seed_fallback_delay`](super::node::NodeConfig)
-//! before using a seed at all.
+//! before using a seed at all. A seeds-only node
+//! ([`NodeConfig::seeds_only`](super::node::NodeConfig)) is the exception:
+//! it dials nothing else.
 
 use crate::crypto::Address;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};

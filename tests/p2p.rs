@@ -748,6 +748,187 @@ fn a_node_announces_only_a_port_its_peers_could_reach() {
     assert_eq!((announced, own), (0, None), "not listening");
 }
 
+/// Listening would get a seeds-only node announced after all.
+#[test]
+fn a_seeds_only_node_refuses_to_listen() {
+    let mut c = NodeConfig::new(Params::regtest(), identity("so-listen"));
+    c.seeds_only = true;
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    let e = Node::start(c).map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+}
+
+/// A node that knows an anchor and an address-book entry goes to those and
+/// leaves its seed alone for now. The same node, seeds-only, goes to its
+/// seed at once and to nothing it learned, not even for a feeler.
+#[test]
+fn a_seeds_only_node_dials_only_its_seeds() {
+    use bqpcoin::encoding::Writer;
+    use bqpcoin::net::addrman::PeerAddr;
+    for seeds_only in [false, true] {
+        let peer = |t: &str| node(&format!("so-{t}-{seeds_only}"));
+        let (anchor, booked, seed) = (peer("anchor"), peer("booked"), peer("seed"));
+        let entry = |n: &Node| PeerAddr {
+            addr: n.local_addr().unwrap(),
+            node_id: Some(n.node_id()),
+            last_seen: now_secs(),
+        };
+        let (n, dir) = node_with_book("so-dials", vec![entry(&booked)], |c| {
+            let mut w = Writer::new();
+            w.varint(1);
+            entry(&anchor).encode(&mut w);
+            let anchors = c.data_dir.as_ref().unwrap().join("anchors.dat");
+            std::fs::write(anchors, w.finish()).unwrap();
+            c.set_max_outbound(10);
+            c.feeler_interval = Some(Duration::from_millis(100));
+            c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+            c.seed_fallback_delay = Duration::from_secs(3600);
+            if seeds_only {
+                c.seeds_only = true;
+                c.listen = None;
+            }
+        });
+        if !seeds_only {
+            assert!(
+                eventually(|| has_peer(&n, anchor.node_id()) && has_peer(&n, booked.node_id())),
+                "a normal node dials what it knows"
+            );
+            assert!(!has_peer(&n, seed.node_id()), "and leaves the seed alone");
+        } else {
+            assert!(eventually(|| has_peer(&n, seed.node_id())), "its seed");
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(n.peers().len(), 1, "and no one else");
+            assert!(anchor.peers().is_empty() && booked.peers().is_empty());
+            let (_, verified, _) = n.address_status(&booked.local_addr().unwrap()).unwrap();
+            assert!(!verified, "never dialled, not even by a feeler");
+        }
+        drop(n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A seeds-only node links to each of its seeds, though they share a
+/// network group; relays blocks and transactions both ways; and dials a
+/// seed again when the link drops.
+#[test]
+fn a_seeds_only_node_stays_linked_to_every_seed() {
+    let (s1, s2) = (node("so-link-1"), node("so-link-2"));
+    let n = node_with("so-link", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.outbound_netgroup_diversity = true; // as on a public network
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = [&s1, &s2]
+            .map(|s| (s.local_addr().unwrap(), Some(s.node_id())))
+            .to_vec();
+    });
+    let link = |s: &Node| {
+        let id = s.node_id();
+        n.peers().iter().find(|p| p.identity == id).map(|p| p.id)
+    };
+    assert!(
+        eventually(|| link(&s1).is_some() && link(&s2).is_some()),
+        "both seeds"
+    );
+
+    let alice = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
+    mine(&n, 4, alice.primary_address());
+    assert!(
+        same_tip(&s1, n.tip()) && same_tip(&s2, n.tip()),
+        "its blocks"
+    );
+    mine(&s1, 1, reward());
+    assert!(same_tip(&n, s1.tip()), "a seed's block");
+    let tx = n
+        .with_state(|st| alice.pay(&st.chain, identity("so-payee").address(), COIN, 0))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    for s in [&s1, &s2] {
+        assert!(
+            s.wait_until(WAIT, |st| st.mempool.contains(&txid)),
+            "its transaction"
+        );
+    }
+
+    let before = link(&s1).unwrap();
+    let at_seed = s1
+        .peers()
+        .iter()
+        .find(|p| p.identity == n.node_id())
+        .unwrap()
+        .id;
+    s1.disconnect(at_seed);
+    assert!(
+        eventually(|| link(&s1).is_some_and(|id| id != before)),
+        "dialled again after a drop"
+    );
+}
+
+/// A seeds-only node with fewer seeds than slots looks their names up only
+/// while one of them is missing, not every `seed_retry` for good.
+#[test]
+fn a_seed_name_is_looked_up_only_while_its_seed_is_missing() {
+    use std::sync::atomic::Ordering;
+    let seed = node("so-names-seed");
+    let ep = seed.local_addr().unwrap();
+    let mut calls = None;
+    let n = node_with("so-names", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seed_retry = Duration::from_millis(300);
+        calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep])]));
+    });
+    let calls = calls.unwrap();
+    assert!(eventually(|| has_peer(&n, seed.node_id())));
+    // One that was already under way may still be counted.
+    std::thread::sleep(Duration::from_millis(300));
+    let before = calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "connected: no lookups"
+    );
+    drop(seed);
+    assert!(
+        eventually(|| calls.load(Ordering::SeqCst) > before + 1),
+        "missing: looked up again, and again"
+    );
+}
+
+/// What a seed tells whoever asks: a listening peer's address, and nothing
+/// of a seeds-only one it is just as connected to.
+#[test]
+fn a_seed_passes_on_nothing_about_a_seeds_only_node() {
+    let seed = node("so-tell-seed");
+    let hidden = node_with("so-tell-hidden", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+    });
+    assert!(eventually(|| has_peer(&seed, hidden.node_id())));
+    // Its block comes after its Version, so the seed has handled that too.
+    mine(&hidden, 1, reward());
+    assert!(same_tip(&seed, hidden.tip()));
+    let (_listening, at) = announce_newcomer(&seed, "so-tell-listening");
+
+    let (mut s, mut est) = raw_client(&seed, "so-tell-outsider");
+    let told: Vec<_> = send_and_collect(&mut s, &mut est, vec![Message::GetAddr], 1)
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::Addr(list) => Some(list),
+            _ => None,
+        })
+        .flatten()
+        .map(|pa| pa.addr)
+        .collect();
+    assert_eq!(told, vec![at], "only the listening peer");
+    assert!(has_peer(&seed, hidden.node_id()), "still connected");
+}
+
 /// A raw client, after completing the handshake with `n` and sending the
 /// `Version` that must open every link.
 fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Established) {
