@@ -1646,7 +1646,8 @@ Its properties:
 * Signatures use a P2P-only FIPS 205 context string, so they can never be
   confused with transaction signatures.
 * No downgrade: only the network's identity scheme is accepted.
-* Self-connections and duplicate identities are refused.
+* Self-connections are refused, and a node keeps one link per identity
+  ("One link per identity" in §5b says which).
 
 A mainnet handshake takes **~2.7 s**: two sequential SLH-DSA-192s
 signatures. That is acceptable for long-lived peer connections.
@@ -1938,6 +1939,19 @@ handshake then fails rather than connecting to someone else.
 
 It keeps **at most one outbound connection per network group** and never
 dials an address or identity it is already connected to, or itself.
+
+**One link per identity.** A node that finds it has dialled a peer it is
+already linked to drops the new link itself, before sending its `Version`.
+So when a `Version` arrives on an inbound link from an identity the node
+already lists, that peer has lost the listed link (a power cut, a change of
+network) and the close never got through. The new link takes the old one's
+place, and nobody is evicted for it. Versions up to 0.1.0-rc.1 refuse it
+instead, until the old link times out: up to 5 minutes, in which a peer
+that knows no others is alone. The exception is two nodes that dial each
+other at once, since each has registered its own link by then: while a link
+the node dialled is younger than the handshake timeout, an inbound one from
+that peer is refused. An identity belongs to one node at a time: two that
+run with the same one keep taking each other's place.
 
 The operator's `--max-outbound N` (default 10) caps all of these
 persistent connections together: up to 2 of the N are block-relay-only,

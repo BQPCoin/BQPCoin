@@ -154,10 +154,93 @@ fn identity_pinning_and_duplicates() {
         other => panic!("expected UnexpectedPeer, got {other:?}"),
     }
     connect(&b, &a);
+    assert!(eventually(|| has_peer(&a, b.node_id())));
+    let link = a.peers()[0].id;
     assert!(matches!(
         b.connect(a.local_addr().unwrap(), Some(a.node_id())),
         Err(NodeError::AlreadyConnected(_))
     ));
+    // b gave its second link up before a `Version`, so a keeps the first.
+    mine(&a, 1, reward());
+    assert!(same_tip(&b, a.tip()));
+    assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [link]);
+}
+
+/// A node whose link died without closing (it lost power, say) comes back
+/// before its peer has noticed. It is let in at once, in the old link's
+/// place: a full peer puts nobody else out for it.
+#[test]
+fn a_node_that_comes_back_replaces_its_dead_link() {
+    use std::io::Read;
+    let a = node_with("back-a", |c| c.max_inbound = 2);
+    // As far as `a` can tell, this one is up, only quiet.
+    let (mut dead, _) = raw_client(&a, "back-b");
+    let id = identity("back-b").address();
+    let link = || a.peers().iter().find(|p| p.identity == id).map(|p| p.id);
+    assert!(eventually(|| link().is_some()));
+    let old = link().unwrap();
+    // The newest link, so the one a full peer would give up for a newcomer.
+    let other = node("back-other");
+    connect(&other, &a);
+    assert!(eventually(|| has_peer(&a, other.node_id())));
+
+    let b = node("back-b");
+    connect(&b, &a);
+    assert!(
+        eventually(|| link().is_some_and(|l| l != old)),
+        "the new link"
+    );
+    assert_eq!(a.peers().len(), 2, "in place of the old one");
+    assert!(has_peer(&a, other.node_id()), "and of no other");
+    mine(&b, 1, reward());
+    assert!(same_tip(&a, b.tip()));
+    assert!(
+        dead.read_to_end(&mut vec![]).is_ok(),
+        "the old one is closed"
+    );
+}
+
+/// Two nodes that dial each other at once have each registered their own
+/// dial when the other's arrives, so that isn't a sign that the peer lost
+/// the link: it is refused. Once the link we dialled is older than a
+/// handshake may take, it is, and the peer's own link takes over.
+#[test]
+fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
+    let limit = Duration::from_secs(6);
+    let a = node_with("cross-a", |c| c.handshake_timeout = limit);
+    // The peer `a` dials: it answers the handshake and is never heard again.
+    let peer = identity("cross-b");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let silent = std::thread::spawn(move || {
+        let params = Params::regtest();
+        let (mut s, _) = listener.accept().unwrap();
+        let cfg = HandshakeConfig {
+            identity: &identity("cross-b"),
+            chain_id: params.network_id(),
+            identity_scheme: params.p2p_identity_scheme,
+            puzzle_bits: params.p2p_puzzle_bits,
+            admission: None,
+        };
+        let est = handshake::respond(&mut s, &cfg).unwrap();
+        (s, est)
+    });
+    let old = a.connect(at, Some(peer.address())).unwrap().id;
+    let dialled = std::time::Instant::now();
+    let _silent = silent.join().unwrap();
+
+    let b = node("cross-b");
+    connect(&b, &a);
+    assert!(eventually(|| b.peers().is_empty()), "refused by a");
+    assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [old]);
+
+    std::thread::sleep(limit.saturating_sub(dialled.elapsed()));
+    connect(&b, &a);
+    assert!(
+        eventually(|| a.peers().iter().all(|p| p.inbound && p.id != old)),
+        "taken in place of a's own"
+    );
+    assert_eq!((a.peers().len(), b.peers().len()), (1, 1));
 }
 
 /// A raw client completes the handshake, then sends a header that passes

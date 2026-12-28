@@ -2391,12 +2391,31 @@ fn run_peer(
         if shared.shutdown.load(Ordering::Relaxed) {
             return Err(NodeError::ShuttingDown);
         }
-        if peers.values().any(|p| p.info.identity == identity) {
+        // One link per identity. A node sends its `Version` only on a link
+        // it has registered, and we wait for an inbound peer's. So if one
+        // we already list gets here, it has given its old link up: it lost
+        // power, or its network changed, and we never saw the link close.
+        // The new link replaces it, or the peer would be refused until the
+        // old one timed out.
+        //
+        // The exception is two nodes that dial each other at once: each has
+        // registered its own dial when the other's arrives. The old link is
+        // then one we dialled, whose `Version` the peer may still be
+        // waiting for, so not older than a handshake may take.
+        let old = peers.values().find(|p| p.info.identity == identity);
+        let crossed = |p: &PeerHandle| {
+            !p.info.inbound && p.connected_at.elapsed() < shared.config.handshake_timeout
+        };
+        if old.is_some_and(|p| !inbound || crossed(p)) {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(NodeError::AlreadyConnected(identity));
         }
+        let old = old.map(|p| p.info.id);
         if inbound {
-            let inbound_now = peers.values().filter(|p| p.info.inbound).count();
+            let inbound_now = peers
+                .values()
+                .filter(|p| p.info.inbound && Some(p.info.id) != old)
+                .count();
             if inbound_now >= shared.config.max_inbound {
                 // Full: this newcomer has completed a handshake (paid for
                 // the puzzle and a signature), so it may displace an
@@ -2425,6 +2444,15 @@ fn run_peer(
                     }
                 }
             }
+        }
+        if let Some(p) = old.and_then(|id| peers.remove(&id)) {
+            let _ = p.stream.shutdown(Shutdown::Both);
+            log!(
+                shared,
+                "peer {} ({}) connected again, from {addr}: old link closed",
+                p.info.id,
+                p.info.addr
+            );
         }
         peers.insert(
             id,
