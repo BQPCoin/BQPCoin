@@ -1911,7 +1911,8 @@ background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
 start, or addresses that change, don't leave a node isolated until a
 restart. Each name is looked up on its own, so a slow one holds up no other.
 The exception is an address that two names have: the first of them keeps it
-until its own next lookup is over.
+until its own next lookup is over. At most 16 lookups run at once, whatever
+the length of the list, and the names that have waited longest go first.
 An answer is good for those 60 s from the end of its own lookup, and an
 older one isn't dialled until the name has been looked up again: a seed that
 was connected for days may have moved, and dialling its old address would

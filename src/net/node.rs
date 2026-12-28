@@ -2965,11 +2965,20 @@ impl SeedNames {
 /// maintenance loop dials one address each 200 ms.
 const MIN_SEED_ANSWER_AGE: Duration = Duration::from_secs(1);
 
+/// How many seed names are looked up at once. A lookup that gets no answer
+/// holds a thread and a socket for many seconds, and an operator may name
+/// any number of seeds: a thousand such lookups would take all the files a
+/// process may usually open, and leave none for peers and RPC.
+const MAX_SEED_LOOKUPS: usize = 16;
+
 /// The dial candidates from the seed names: every address of each name
 /// whose seed isn't connected.
 ///
 /// The names are looked up only while there is such a one, and again every
-/// `seed_retry`. An answer older than that gives no candidates until the
+/// `seed_retry`, at most [`MAX_SEED_LOOKUPS`] at once. Those that have
+/// waited longest go first, so that in a long list each gets its turn.
+///
+/// An answer older than `seed_retry` gives no candidates until the
 /// name's next lookup is over: a seed that was connected for days may have
 /// moved since, and dialling the address it had would show ours to whoever
 /// has it now.
@@ -2991,15 +3000,26 @@ fn named_candidates(shared: &Arc<Shared>, ex: &Exclusions) -> Vec<(SocketAddr, O
         return candidates;
     }
     let good_for = shared.config.seed_retry.max(MIN_SEED_ANSWER_AGE);
-    for (i, name) in names.names.iter_mut().enumerate() {
+    let mut due = vec![];
+    for (i, name) in names.names.iter().enumerate() {
         if name.asked.is_some_and(|t| t.elapsed() < good_for) {
             if missing[i] {
                 candidates.extend(name.usable.iter().map(|a| (*a, specs[i].node_id)));
             }
-        } else if !std::mem::replace(&mut name.asking, true) {
-            let sh = shared.clone();
-            thread::spawn(move || look_up_seed_name(&sh, i));
+        } else if !name.asking {
+            due.push(i);
         }
+    }
+    // Never asked for (`None`) is the longest wait.
+    due.sort_by_key(|i| names.names[*i].asked);
+    let running = names.names.iter().filter(|n| n.asking).count();
+    for i in due
+        .into_iter()
+        .take(MAX_SEED_LOOKUPS.saturating_sub(running))
+    {
+        names.names[i].asking = true;
+        let sh = shared.clone();
+        thread::spawn(move || look_up_seed_name(&sh, i));
     }
     candidates
 }
@@ -3779,6 +3799,46 @@ mod tests {
         n.names[0].addrs = vec![y];
         let both = (vec![vec![y], vec![x], vec![x]], [(y, a), (x, b)].into());
         assert_eq!(now(&mut n, &[]), both, "once the first has moved");
+    }
+
+    /// However long the list of seed names, only so many are looked up at
+    /// once. Those that have waited longest go first, so each gets its turn,
+    /// even when a lookup takes longer than an answer is good for.
+    #[test]
+    fn a_long_list_of_seed_names_is_looked_up_a_few_at_a_time() {
+        const NAMES: usize = 2 * MAX_SEED_LOOKUPS + 1;
+        // How many lookups are running, the most that were, and the names
+        // that were asked for.
+        let seen = Arc::new(Mutex::new((0, 0, HashSet::new())));
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"long-list");
+        let mut c = NodeConfig::new(Params::regtest(), id);
+        c.seed_retry = Duration::ZERO;
+        c.seed_names = (0..NAMES)
+            .map(|i| SeedSpec {
+                node_id: None,
+                host: format!("{i}.test"),
+                port: 1,
+            })
+            .collect();
+        let lookups = seen.clone();
+        c.seed_resolver = Arc::new(move |s: &SeedSpec| {
+            {
+                let (running, most, asked) = &mut *lookups.lock().unwrap();
+                *running += 1;
+                *most = (*most).max(*running);
+                asked.insert(s.host.clone());
+            }
+            thread::sleep(MIN_SEED_ANSWER_AGE + Duration::from_millis(200));
+            lookups.lock().unwrap().0 -= 1;
+            Ok(vec![])
+        });
+        let _node = Node::start(c).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while seen.lock().unwrap().2.len() < NAMES {
+            assert!(Instant::now() < end, "a name never gets its turn");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(seen.lock().unwrap().1, MAX_SEED_LOOKUPS);
     }
 
     fn stale() -> Address {
