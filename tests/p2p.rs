@@ -200,21 +200,23 @@ fn a_node_that_comes_back_replaces_its_dead_link() {
     );
 }
 
-/// Have `a` dial a peer that answers the handshake and is never heard again.
-/// Returns the link's number in `a`, when it was made, and the peer's end.
-fn dial_silent_peer(
-    a: &Node,
+/// A peer that answers one handshake and is never heard again, and where it
+/// listens. The thread gives its end of the link, and the listener, which
+/// has every later connection waiting.
+#[allow(clippy::type_complexity)]
+fn silent_peer(
     tag: &str,
 ) -> (
-    u64,
-    std::time::Instant,
-    (TcpStream, bqpcoin::net::handshake::Established),
+    std::net::SocketAddr,
+    std::thread::JoinHandle<(
+        (TcpStream, bqpcoin::net::handshake::Established),
+        std::net::TcpListener,
+    )>,
 ) {
     let me = identity(tag);
-    let id = me.address();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    let silent = std::thread::spawn(move || {
+    let answering = std::thread::spawn(move || {
         let params = Params::regtest();
         let (mut s, _) = listener.accept().unwrap();
         let cfg = HandshakeConfig {
@@ -225,11 +227,25 @@ fn dial_silent_peer(
             admission: None,
         };
         let est = handshake::respond(&mut s, &cfg).unwrap();
-        (s, est)
+        ((s, est), listener)
     });
-    let link = a.connect(at, Some(id)).unwrap().id;
+    (at, answering)
+}
+
+/// Have `a` dial a [`silent_peer`]. Returns the link's number in `a`, when
+/// it was made, and the peer's end.
+fn dial_silent_peer(
+    a: &Node,
+    tag: &str,
+) -> (
+    u64,
+    std::time::Instant,
+    (TcpStream, bqpcoin::net::handshake::Established),
+) {
+    let (at, answering) = silent_peer(tag);
+    let link = a.connect(at, Some(identity(tag).address())).unwrap().id;
     let made = std::time::Instant::now();
-    (link, made, silent.join().unwrap())
+    (link, made, answering.join().unwrap().0)
 }
 
 /// Two nodes that dial each other at once have each registered their own
@@ -800,26 +816,23 @@ fn a_seeds_last_address_gives_way_to_a_newer_answer() {
     assert!(eventually(|| has_peer(&n, sb.node_id())), "B at X");
 }
 
-/// Whether a node dials a seed's old address when the answer that gave it
-/// has expired. While the name gives no new one (DNS is down), an ordinary
-/// node does: the seed is most likely still there. A seeds-only node
-/// doesn't, however long it takes: the seed may have moved, and whoever has
-/// the address now would see the node's. Neither does if the answer is that
-/// the name has no address. Both connect once there is an address again.
+/// A seed has moved, and the answer that gave its old address has expired.
+/// While lookups fail (DNS is down), an ordinary node dials that address
+/// again: the seed is most likely still there. A seeds-only node doesn't,
+/// however often they fail, since whoever has the address now would see the
+/// node's. Neither does if the answer is that the name has no address. Each
+/// connects at the new address once DNS gives it.
 #[test]
 fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer() {
     use bqpcoin::net::seeds::SeedSpec;
     use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering};
-    for (kind, seeds_only, then, dials) in [
-        ("ordinary-down", false, None, true),
-        ("ordinary-gone", false, Some(vec![]), false),
-        ("only-down", true, None, false),
-        ("only-gone", true, Some(vec![]), false),
-    ] {
-        let seed = node(&format!("seed-last-{kind}"));
-        let there = Some(vec![seed.local_addr().unwrap()]);
+    let case = |kind: &str, seeds_only: bool, then: Option<Vec<_>>, dials: bool| {
+        // The seed before its move, and after.
+        let tag = format!("seed-last-{kind}");
+        let (at, answering) = silent_peer(&tag);
+        let moved = node(&tag);
         // What lookups give (`None`: no answer), and how many there were.
-        let answer = Arc::new(Mutex::new(there.clone()));
+        let answer = Arc::new(Mutex::new(Some(vec![at])));
         let calls = Arc::new(AtomicUsize::new(0));
         let (given, asked) = (answer.clone(), calls.clone());
         let n = node_with(&format!("seed-last-n-{kind}"), |c| {
@@ -831,7 +844,7 @@ fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer
             c.set_max_outbound(10);
             c.seed_retry = Duration::from_millis(300);
             c.seed_names = vec![SeedSpec {
-                node_id: Some(seed.node_id()),
+                node_id: Some(moved.node_id()),
                 host: "seed.test".into(),
                 port: 1,
             }];
@@ -841,28 +854,88 @@ fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer
                 given.ok_or_else(|| std::io::Error::other("DNS is down"))
             });
         });
-        let linked = || has_peer(&seed, n.node_id());
-        assert!(eventually(linked), "{kind}: at first");
+        let (link, old) = answering.join().unwrap();
+        assert!(eventually(|| has_peer(&n, moved.node_id())), "{kind}");
+        // Whether anybody has tried to connect to the old address since.
+        old.set_nonblocking(true).unwrap();
+        let tried = || old.accept().is_ok();
         *answer.lock().unwrap() = then;
         // Longer than an answer is good for.
         std::thread::sleep(Duration::from_millis(1500));
+        assert!(!tried(), "{kind}: while linked");
         let before = calls.load(Ordering::SeqCst);
-        seed.disconnect(seed.peers()[0].id);
+        drop(link);
         if dials {
-            assert!(eventually(linked), "{kind}: where it was");
+            assert!(eventually(tried), "{kind}: where it was");
             assert!(calls.load(Ordering::SeqCst) > before, "after a lookup");
         } else {
-            // Two more lookups: for all the time between them, the first
-            // one's outcome was there to go by.
+            // Three more lookups: for all the time between them, the
+            // outcome of one was there to go by.
             assert!(
                 eventually(|| calls.load(Ordering::SeqCst) > before + 2),
                 "{kind}: still missing, so looked up again and again"
             );
-            assert!(!linked() && n.peers().is_empty(), "{kind}: not dialled");
-            *answer.lock().unwrap() = there;
-            assert!(eventually(linked), "{kind}: with an address again");
+            assert!(!tried(), "{kind}: during the outage");
         }
+        *answer.lock().unwrap() = Some(vec![moved.local_addr().unwrap()]);
+        assert!(
+            eventually(|| has_peer(&moved, n.node_id())),
+            "{kind}: at its new address"
+        );
+        assert!(dials || !tried(), "{kind}: never at the old one");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| case("ordinary-down", false, None, true));
+        s.spawn(|| case("ordinary-gone", false, Some(vec![]), false));
+        s.spawn(|| case("only-down", true, None, false));
+        s.spawn(|| case("only-gone", true, Some(vec![]), false));
+    });
+}
+
+/// While one seed's name gives no answer, a seeds-only node goes on with
+/// the seeds it can still find: those given by address, and names that do
+/// have an answer.
+#[test]
+fn a_seeds_only_node_still_dials_the_seeds_it_can_find() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+    let [fixed, up, lost] = ["find-fixed", "find-up", "find-lost"].map(node);
+    let (up_at, lost_at) = (up.local_addr().unwrap(), lost.local_addr().unwrap());
+    let down = Arc::new(AtomicBool::new(false));
+    let is_down = down.clone();
+    let n = node_with("find-n", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = vec![(fixed.local_addr().unwrap(), Some(fixed.node_id()))];
+        c.seed_names = [("lost.test", &lost), ("up.test", &up)]
+            .map(|(host, seed)| SeedSpec {
+                node_id: Some(seed.node_id()),
+                host: host.into(),
+                port: 1,
+            })
+            .to_vec();
+        c.seed_resolver = Arc::new(move |s: &SeedSpec| match s.host.as_str() {
+            "up.test" => Ok(vec![up_at]),
+            _ if is_down.load(Ordering::SeqCst) => Err(std::io::Error::other("DNS is down")),
+            _ => Ok(vec![lost_at]),
+        });
+    });
+    let linked = |s: &Node| has_peer(s, n.node_id());
+    assert!(eventually(|| linked(&fixed)
+        && linked(&up)
+        && linked(&lost)));
+    down.store(true, Ordering::SeqCst);
+    // Longer than an answer is good for.
+    std::thread::sleep(Duration::from_millis(1500));
+    for s in [&fixed, &up, &lost] {
+        s.disconnect(s.peers()[0].id);
     }
+    assert!(eventually(|| linked(&fixed) && linked(&up)), "both back");
+    assert!(!linked(&lost), "not without an answer");
+    down.store(false, Ordering::SeqCst);
+    assert!(eventually(|| linked(&lost)), "with one");
 }
 
 /// A configured (literal) pin wins over a seed name on a real conflict:

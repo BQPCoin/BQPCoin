@@ -153,9 +153,11 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
      identity").
   2. Start the new node, and point the name at it.
   3. Keep the old server, with its node stopped, for the record's TTL and 3
-     more days before you give it up. DNS caches hand out its address for
-     the TTL, and some for days longer when they can't reach the name's own
-     servers (RFC 8767 suggests 1 to 3).
+     more days before you give it up. The TTL alone isn't enough: a DNS
+     cache that can't reach the name's own servers may hand out the old
+     address for days longer (RFC 8767 suggests 1 to 3). No wait is a
+     guarantee, though. A cache can be set to keep it for longer, and an
+     ordinary node tries it for as long as its own lookups fail.
 
   A node that was given the address itself needs its `--seed` changed
   before the old server is given up.
