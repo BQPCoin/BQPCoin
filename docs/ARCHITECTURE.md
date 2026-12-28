@@ -1646,7 +1646,8 @@ Its properties:
 * Signatures use a P2P-only FIPS 205 context string, so they can never be
   confused with transaction signatures.
 * No downgrade: only the network's identity scheme is accepted.
-* Self-connections and duplicate identities are refused.
+* Self-connections are refused, and a node keeps one link per identity
+  ("One link per identity" in §5b says which).
 
 A mainnet handshake takes **~2.7 s**: two sequential SLH-DSA-192s
 signatures. That is acceptable for long-lived peer connections.
@@ -1844,6 +1845,10 @@ re-point an address at an identity that will never answer there.
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
   the IP address it actually sees, so nodes never self-report their IP.
+  Port 0 means "not listening": the receiver records and relays nothing. A
+  node announces 0 if it has no listener ("Seeds only", below) and, on a
+  public network, if it listens on loopback only (the CLI's default),
+  where no peer could reach it.
 * Outbound connections send `GetAddr`. It is answered **once per
   connection** with a random sample of about a quarter of the book (at
   most 1,000), so a peer can't enumerate it.
@@ -1901,15 +1906,21 @@ change without forking anything). Every entry is identity-pinned,
 `NODEID@HOST:PORT`, the same form as `--seed`; a unit test checks each
 network's entries parse and carry an identity. An IP literal (IPv6 in
 brackets, stored bare) is pinned at start. A **name** is resolved by the
-node only when it needs seeds, in the background, and again every
-`NodeConfig::seed_retry` (60 s) while it still does: DNS that is down at
+node only when it needs seeds and a named one isn't connected, in the
+background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
 start, or addresses that change, don't leave a node isolated until a
-restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
-is a candidate pinned to the seed's identity, each with its own retry, so
-a dead first answer doesn't block a live second one; one identity is
-dialled through one address at a time, and a second link to it would be
-refused as a duplicate anyway. The identity pins a name's answers imply
-are rebuilt from each round's answers and published with its
+restart. Answers older than that aren't dialled until the names have been
+looked up again: a seed that was connected for days may have moved, and
+dialling its old address would show the node's own to whoever has it now.
+A name that can't be looked up (DNS is down) keeps the addresses it had,
+as the seed is most likely still there, except on a seeds-only node
+(below). "No such name" is an answer, and leaves it none.
+**Every address** a name resolves to (several, or IPv6 and
+IPv4) is a candidate pinned to the seed's identity, each with its own
+retry, so a dead first answer doesn't block a live second one. One seed is
+dialled through one address at a time; one named without its identity
+counts as connected if any of its addresses is. The identity pins a name's
+answers imply are rebuilt from each round's answers and published with its
 candidates, so a pin leaves with the answer that produced it: when DNS
 moves one seed off an endpoint and another onto it, the new one's
 identity is accepted there. Configured pins (`--seed` IP literals) last
@@ -1935,11 +1946,68 @@ handshake then fails rather than connecting to someone else.
 It keeps **at most one outbound connection per network group** and never
 dials an address or identity it is already connected to, or itself.
 
+**One link per identity.** A node that finds it has dialled a peer it is
+already linked to drops the new link itself, before sending its `Version`.
+So when a `Version` arrives on an inbound link from an identity the node
+already lists, that peer has lost the listed link (a power cut, a change of
+network) and the close never got through. The node closes that link and
+admits the new one as it would any other. If the old link was inbound, that
+leaves its slot free, and nobody is evicted. If the node had dialled it, the
+new one needs an inbound slot of its own. When all are taken, it evicts a
+peer as any newcomer does ("Inbound eviction" below), or is refused if all
+are protected.
+
+Versions up to 0.1.0-rc.1 refuse the new link instead, until the old one
+times out: up to 5 minutes, in which a peer that knows no others is alone.
+
+The exception is two nodes that dial each other at once, since each has
+registered its own link by then: while a link the node dialled is younger
+than the handshake timeout, an inbound one from that peer is refused. An
+identity belongs to one node at a time: two that run with the same one keep
+taking each other's place.
+
 The operator's `--max-outbound N` (default 10) caps all of these
 persistent connections together: up to 2 of the N are block-relay-only,
-never more than half, and the rest are full-relay. With `--max-outbound 0`
+never more than half (and none on a seeds-only node, below), and the rest
+are full-relay. With `--max-outbound 0`
 the node makes no automatic connections at all, feelers included; manual
 `--connect` still works.
+
+**Seeds only** (`--seeds-only`, `NodeConfig::seeds_only`). The IP address
+of a node that accepts connections is public: its peers record it and pass
+it on. This option is for a node that should stay out of that, such as one
+that only mines. The node
+* doesn't listen, so it announces port 0;
+* dials only its seeds (`--seed`, or the network's defaults) and any
+  `--connect` peer. It never dials an address it learned, so it uses no
+  anchors, address book or feelers: whoever it dials sees its address;
+* dials a seed given by name only on a fresh DNS answer, for `seed_retry`
+  (60 s) after the lookup. While DNS is down it dials none of them: a seed
+  that has moved may have left its old address to somebody else, who would
+  see the node's;
+* uses its seeds at once, without the fallback delay, and keeps a link to
+  each of them (up to `--max-outbound`), even two in one network group. The
+  one-per-group rule guards against addresses an attacker gossips, and here
+  every address is the operator's choice;
+* makes all its links full-relay: it has no other peers to carry the
+  transactions that a block-relay-only link doesn't.
+
+Otherwise it is an ordinary peer, relaying blocks, transactions and other
+nodes' addresses, and its peers need not know of the option.
+
+Three limits. The seeds still see the address, and which blocks and
+transactions come from it first, and a dishonest one could publish either;
+only a VPN or the like hides the address from them too. The node depends on
+them alone: if they are all down it has no peers, and if they collude they
+decide what it sees. It should have several. And with seeds given by name it
+depends on DNS. While that is down the links it has stay up, but one that
+drops is not replaced. If DNS gives an address that is somebody else's,
+because a cache is out of date or the name has changed hands, they see the
+node's (see "Moving a seed" in docs/OPERATING.md). A seed given by address
+needs no DNS, but then nothing tells the node that it has moved.
+
+The CLI refuses the option without a seed, and with `--listen` or
+`--max-outbound 0`.
 
 **Block-relay-only connections.** The dialler sets a flag in its `Version`
 message, and both ends then treat the link as carrying headers and blocks

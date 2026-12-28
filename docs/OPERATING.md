@@ -95,7 +95,8 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 
 * `--datadir` keeps the chain, identity, address book and wallet across
   restarts. Without it everything is in memory.
-* `--listen` defaults to loopback; `0.0.0.0:19333` accepts peers.
+* `--listen` defaults to loopback, where no peer can connect, so the node
+  announces no address; `0.0.0.0:19333` accepts peers.
 * **Seeds.** The release's qualification report says how many default
   testnet seeds the build has. While there are none, give at least one
   peer: `--seed NODEID@HOST:PORT` (repeatable). `NODEID` is the peer's
@@ -113,6 +114,53 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks.
+* **Seeds only.** Peers pass on the IP address of a node that accepts
+  connections, and any node also connects to addresses it hears of, which
+  shows them its own. A node that should do neither, such as one that only
+  mines, takes `--seeds-only` in place of `--listen`:
+
+  ```bash
+  bqpcoin node --network test --datadir /var/lib/bqpcoin --seeds-only \
+    --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT
+  ```
+
+  It accepts no connections and connects only to those seeds. Give several:
+  while none of them answers it has no peers, and a miner then extends a
+  chain nobody else sees. The seeds still see its address, and so does any
+  `--connect` peer; a VPN hides it from them too. If the network changes
+  while the node runs (a VPN comes up, say), restart it: it can take 5
+  minutes to notice that its links are dead.
+
+  While DNS is down the node keeps the links it has, but can't reconnect to
+  a seed given by name. It doesn't try the seed's last address, as an
+  ordinary node would: the seed may have moved, and whoever has that
+  address now would see the node's.
+
+  An address announced earlier stays in other nodes' address books for up
+  to 30 days, next to the node's identity. So before moving such a node
+  behind a VPN, give it a new identity (the wallet and chain stay):
+  1. Stop it, and note the `node id` it printed on start.
+  2. Delete `identity.key` from its data directory. If it is started with
+     `--identity-seed`, which wins over that file, also remove the option
+     or change its text.
+  3. Start it behind the VPN, and check that it prints another `node id`.
+* **Moving a seed.** Nodes that know it by name dial the address DNS gives.
+  Once the old server is given up, its address may become someone else's,
+  who would see the address of any `--seeds-only` node that still dials it.
+  (Other nodes show theirs to strangers anyway.) So:
+  1. Stop the old node, and copy its `identity.key` to the new server: the
+     two must not run at once (ARCHITECTURE.md §5b, "One link per
+     identity").
+  2. Start the new node, and point the name at it.
+  3. Keep the old server, with its node stopped, for the record's TTL and 3
+     more days before you give it up. The TTL alone isn't enough: a DNS
+     cache that can't reach the name's own servers may hand out the old
+     address for days longer (RFC 8767 suggests 1 to 3). No wait is a
+     guarantee, though. A cache can be set to keep it for longer, and an
+     ordinary node tries it for as long as its own lookups fail.
+
+  A node that was given the address itself needs its `--seed` changed
+  before the old server is given up.
 * **Stopping**: `bqpcoin rpc stop` or SIGTERM. Both save the mempool and
   close the database cleanly.
 

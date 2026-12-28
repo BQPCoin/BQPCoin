@@ -154,10 +154,171 @@ fn identity_pinning_and_duplicates() {
         other => panic!("expected UnexpectedPeer, got {other:?}"),
     }
     connect(&b, &a);
+    assert!(eventually(|| has_peer(&a, b.node_id())));
+    let link = a.peers()[0].id;
     assert!(matches!(
         b.connect(a.local_addr().unwrap(), Some(a.node_id())),
         Err(NodeError::AlreadyConnected(_))
     ));
+    // b gave its second link up before a `Version`, so a keeps the first.
+    mine(&a, 1, reward());
+    assert!(same_tip(&b, a.tip()));
+    assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [link]);
+}
+
+/// A node whose link died without closing (it lost power, say) comes back
+/// before its peer has noticed. It is let in at once, in the old link's
+/// place: a full peer puts nobody else out for it.
+#[test]
+fn a_node_that_comes_back_replaces_its_dead_link() {
+    use std::io::Read;
+    let a = node_with("back-a", |c| c.max_inbound = 2);
+    // As far as `a` can tell, this one is up, only quiet.
+    let (mut dead, _) = raw_client(&a, "back-b");
+    let id = identity("back-b").address();
+    let link = || a.peers().iter().find(|p| p.identity == id).map(|p| p.id);
+    assert!(eventually(|| link().is_some()));
+    let old = link().unwrap();
+    // The newest link, so the one a full peer would give up for a newcomer.
+    let other = node("back-other");
+    connect(&other, &a);
+    assert!(eventually(|| has_peer(&a, other.node_id())));
+
+    let b = node("back-b");
+    connect(&b, &a);
+    assert!(
+        eventually(|| link().is_some_and(|l| l != old)),
+        "the new link"
+    );
+    assert_eq!(a.peers().len(), 2, "in place of the old one");
+    assert!(has_peer(&a, other.node_id()), "and of no other");
+    mine(&b, 1, reward());
+    assert!(same_tip(&a, b.tip()));
+    assert!(
+        dead.read_to_end(&mut vec![]).is_ok(),
+        "the old one is closed"
+    );
+}
+
+/// A peer that answers one handshake and is never heard again, and where it
+/// listens. The thread gives its end of the link, and the listener, which
+/// has every later connection waiting.
+#[allow(clippy::type_complexity)]
+fn silent_peer(
+    tag: &str,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<(
+        (TcpStream, bqpcoin::net::handshake::Established),
+        std::net::TcpListener,
+    )>,
+) {
+    let me = identity(tag);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let answering = std::thread::spawn(move || {
+        let params = Params::regtest();
+        let (mut s, _) = listener.accept().unwrap();
+        let cfg = HandshakeConfig {
+            identity: &me,
+            chain_id: params.network_id(),
+            identity_scheme: params.p2p_identity_scheme,
+            puzzle_bits: params.p2p_puzzle_bits,
+            admission: None,
+        };
+        let est = handshake::respond(&mut s, &cfg).unwrap();
+        ((s, est), listener)
+    });
+    (at, answering)
+}
+
+/// Have `a` dial a [`silent_peer`]. Returns the link's number in `a`, when
+/// it was made, and the peer's end.
+fn dial_silent_peer(
+    a: &Node,
+    tag: &str,
+) -> (
+    u64,
+    std::time::Instant,
+    (TcpStream, bqpcoin::net::handshake::Established),
+) {
+    let (at, answering) = silent_peer(tag);
+    let link = a.connect(at, Some(identity(tag).address())).unwrap().id;
+    let made = std::time::Instant::now();
+    (link, made, answering.join().unwrap().0)
+}
+
+/// Two nodes that dial each other at once have each registered their own
+/// dial when the other's arrives, so that isn't a sign that the peer lost
+/// the link: it is refused. Once the link we dialled is older than a
+/// handshake may take, it is, and the peer's own link takes over.
+#[test]
+fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
+    let limit = Duration::from_secs(6);
+    let a = node_with("cross-a", |c| c.handshake_timeout = limit);
+    let (old, dialled, _silent) = dial_silent_peer(&a, "cross-b");
+
+    let b = node("cross-b");
+    connect(&b, &a);
+    assert!(eventually(|| b.peers().is_empty()), "refused by a");
+    assert_eq!(a.peers().iter().map(|p| p.id).collect::<Vec<_>>(), [old]);
+
+    std::thread::sleep(limit.saturating_sub(dialled.elapsed()));
+    connect(&b, &a);
+    assert!(
+        eventually(|| a.peers().iter().all(|p| p.inbound && p.id != old)),
+        "taken in place of a's own"
+    );
+    assert_eq!((a.peers().len(), b.peers().len()), (1, 1));
+}
+
+/// A peer that comes back in place of a link we dialled needs an inbound
+/// slot, as any newcomer does. If none is free it evicts the peer that a
+/// newcomer would, or is refused if all are protected. Its dead link is
+/// closed in both cases.
+#[test]
+fn a_link_in_place_of_one_we_dialled_needs_an_inbound_slot() {
+    let limit = Duration::from_secs(6);
+    // Of two peers in one network group, the older is protected.
+    for (slots, admitted) in [(2, true), (1, false)] {
+        let a = node_with(&format!("slot-a-{slots}"), |c| {
+            c.handshake_timeout = limit;
+            c.max_inbound = slots;
+        });
+        let tag = format!("slot-b-{slots}");
+        let (old, dialled, _silent) = dial_silent_peer(&a, &tag);
+        let others: Vec<Node> = (0..slots)
+            .map(|i| {
+                let peer = node(&format!("slot-c-{slots}-{i}"));
+                connect(&peer, &a);
+                assert!(eventually(|| has_peer(&a, peer.node_id())));
+                peer
+            })
+            .collect();
+        std::thread::sleep(limit.saturating_sub(dialled.elapsed()));
+
+        let b = node(&tag);
+        connect(&b, &a);
+        assert!(
+            eventually(|| a.peers().iter().all(|p| p.id != old)),
+            "the dead link is closed (admitted: {admitted})"
+        );
+        if admitted {
+            assert!(has_peer(&a, b.node_id()), "in a slot of its own");
+        } else {
+            assert!(eventually(|| b.peers().is_empty()), "refused");
+        }
+        let kept: Vec<bool> = others.iter().map(|p| has_peer(&a, p.node_id())).collect();
+        assert_eq!(
+            kept,
+            if admitted {
+                vec![true, false]
+            } else {
+                vec![true]
+            }
+        );
+        assert_eq!(a.peers().len(), slots, "and never one too many");
+    }
 }
 
 /// A raw client completes the handshake, then sends a header that passes
@@ -545,17 +706,29 @@ fn a_seed_at_two_addresses_is_connected_once() {
         format!("127.0.0.1:{port}").parse().unwrap(),
         format!("127.0.0.2:{port}").parse().unwrap(),
     ];
-    let a = node_with("seed-two-a", |c| {
-        c.target_outbound = 2;
-        c.seed_retry = Duration::from_millis(300);
-        named_seed(c, seed.node_id(), vec![Ok(addrs)]);
-    });
-    assert!(eventually(|| has_peer(&a, seed.node_id())));
-    std::thread::sleep(Duration::from_secs(2));
-    // Still exactly one link: no duplicate, and no ban (which would have
-    // dropped it).
-    assert_eq!(a.peers().len(), 1);
-    assert_eq!(seed.peers().len(), 1);
+    for pinned in [true, false] {
+        let a = node_with(&format!("seed-two-a-{pinned}"), |c| {
+            c.target_outbound = 2;
+            c.seed_retry = Duration::from_millis(300);
+            named_seed(c, seed.node_id(), vec![Ok(addrs.clone())]);
+            if !pinned {
+                c.seed_names[0].node_id = None;
+            }
+        });
+        assert!(eventually(|| has_peer(&a, seed.node_id())));
+        assert!(eventually(|| has_peer(&seed, a.node_id())));
+        let link = seed.peers()[0].id;
+        std::thread::sleep(Duration::from_secs(2));
+        // Still exactly one link, and the same: no duplicate, and no ban
+        // (which would have dropped it).
+        assert_eq!(a.peers().len(), 1);
+        assert_eq!(
+            seed.peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [link]
+        );
+        drop(a);
+        assert!(eventually(|| seed.peers().is_empty()));
+    }
 }
 
 /// A seed name, its identity, and its resolver's answers in turn.
@@ -622,6 +795,149 @@ fn a_seed_endpoint_handed_to_another_seed_follows_the_answers() {
     );
 }
 
+/// The same, but A's name gives no answer any more. A keeps the address it
+/// had only as long as no other seed's name has it.
+#[test]
+fn a_seeds_last_address_gives_way_to_a_newer_answer() {
+    let sb = node("seed-kept-b");
+    let x = sb.local_addr().unwrap();
+    let gone = identity("seed-kept-a").address();
+    let n = node_with("seed-kept-n", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        seed_names(
+            c,
+            vec![
+                ("a.test", gone, vec![Some(vec![x]), None]),
+                ("b.test", sb.node_id(), vec![None, Some(vec![x])]),
+            ],
+        );
+    });
+    assert!(eventually(|| has_peer(&n, sb.node_id())), "B at X");
+}
+
+/// A seed has moved, and the answer that gave its old address has expired.
+/// While lookups fail (DNS is down), an ordinary node dials that address
+/// again: the seed is most likely still there. A seeds-only node doesn't,
+/// however often they fail, since whoever has the address now would see the
+/// node's. Neither does if the answer is that the name has no address. Each
+/// connects at the new address once DNS gives it.
+#[test]
+fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering};
+    let case = |kind: &str, seeds_only: bool, then: Option<Vec<_>>, dials: bool| {
+        // The seed before its move, and after.
+        let tag = format!("seed-last-{kind}");
+        let (at, answering) = silent_peer(&tag);
+        let moved = node(&tag);
+        // What lookups give (`None`: no answer), and how many there were.
+        let answer = Arc::new(Mutex::new(Some(vec![at])));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (given, asked) = (answer.clone(), calls.clone());
+        let n = node_with(&format!("seed-last-n-{kind}"), |c| {
+            c.seeds_only = seeds_only;
+            c.listen = None;
+            // Its address book takes no loopback address, so the seed's
+            // can come from the name alone.
+            c.accept_private_addrs = false;
+            c.set_max_outbound(10);
+            c.seed_retry = Duration::from_millis(300);
+            c.seed_names = vec![SeedSpec {
+                node_id: Some(moved.node_id()),
+                host: "seed.test".into(),
+                port: 1,
+            }];
+            c.seed_resolver = Arc::new(move |_| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let given = given.lock().unwrap().clone();
+                given.ok_or_else(|| std::io::Error::other("DNS is down"))
+            });
+        });
+        let (link, old) = answering.join().unwrap();
+        assert!(eventually(|| has_peer(&n, moved.node_id())), "{kind}");
+        // Whether anybody has tried to connect to the old address since.
+        old.set_nonblocking(true).unwrap();
+        let tried = || old.accept().is_ok();
+        *answer.lock().unwrap() = then;
+        // Longer than an answer is good for.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!tried(), "{kind}: while linked");
+        let before = calls.load(Ordering::SeqCst);
+        drop(link);
+        if dials {
+            assert!(eventually(tried), "{kind}: where it was");
+            assert!(calls.load(Ordering::SeqCst) > before, "after a lookup");
+        } else {
+            // Three more lookups: for all the time between them, the
+            // outcome of one was there to go by.
+            assert!(
+                eventually(|| calls.load(Ordering::SeqCst) > before + 2),
+                "{kind}: still missing, so looked up again and again"
+            );
+            assert!(!tried(), "{kind}: during the outage");
+        }
+        *answer.lock().unwrap() = Some(vec![moved.local_addr().unwrap()]);
+        assert!(
+            eventually(|| has_peer(&moved, n.node_id())),
+            "{kind}: at its new address"
+        );
+        assert!(dials || !tried(), "{kind}: never at the old one");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| case("ordinary-down", false, None, true));
+        s.spawn(|| case("ordinary-gone", false, Some(vec![]), false));
+        s.spawn(|| case("only-down", true, None, false));
+        s.spawn(|| case("only-gone", true, Some(vec![]), false));
+    });
+}
+
+/// While one seed's name gives no answer, a seeds-only node goes on with
+/// the seeds it can still find: those given by address, and names that do
+/// have an answer.
+#[test]
+fn a_seeds_only_node_still_dials_the_seeds_it_can_find() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+    let [fixed, up, lost] = ["find-fixed", "find-up", "find-lost"].map(node);
+    let (up_at, lost_at) = (up.local_addr().unwrap(), lost.local_addr().unwrap());
+    let down = Arc::new(AtomicBool::new(false));
+    let is_down = down.clone();
+    let n = node_with("find-n", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = vec![(fixed.local_addr().unwrap(), Some(fixed.node_id()))];
+        c.seed_names = [("lost.test", &lost), ("up.test", &up)]
+            .map(|(host, seed)| SeedSpec {
+                node_id: Some(seed.node_id()),
+                host: host.into(),
+                port: 1,
+            })
+            .to_vec();
+        c.seed_resolver = Arc::new(move |s: &SeedSpec| match s.host.as_str() {
+            "up.test" => Ok(vec![up_at]),
+            _ if is_down.load(Ordering::SeqCst) => Err(std::io::Error::other("DNS is down")),
+            _ => Ok(vec![lost_at]),
+        });
+    });
+    let linked = |s: &Node| has_peer(s, n.node_id());
+    assert!(eventually(|| linked(&fixed)
+        && linked(&up)
+        && linked(&lost)));
+    down.store(true, Ordering::SeqCst);
+    // Longer than an answer is good for.
+    std::thread::sleep(Duration::from_millis(1500));
+    for s in [&fixed, &up, &lost] {
+        s.disconnect(s.peers()[0].id);
+    }
+    assert!(eventually(|| linked(&fixed) && linked(&up)), "both back");
+    assert!(!linked(&lost), "not without an answer");
+    down.store(false, Ordering::SeqCst);
+    assert!(eventually(|| linked(&lost)), "with one");
+}
+
 /// A configured (literal) pin wins over a seed name on a real conflict:
 /// the name's answer for that endpoint is skipped.
 #[test]
@@ -682,6 +998,324 @@ fn reconnects_to_anchors_after_restart() {
     assert!(!dir.join("anchors.dat").exists(), "anchors are used once");
     drop(b);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Staying out of address gossip
+// ---------------------------------------------------------------------------
+
+/// Start a node (on loopback unless `f` says otherwise) whose seed is a raw
+/// peer. Returns the port the node announces to it, and the node's own.
+fn announced_port(
+    tag: &str,
+    params: &Params,
+    f: impl FnOnce(&mut NodeConfig),
+) -> (u16, Option<u16>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let seed = identity(&format!("{tag}-raw-seed"));
+    let mut c = NodeConfig::new(params.clone(), identity(tag));
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.seeds = vec![(listener.local_addr().unwrap(), Some(seed.address()))];
+    f(&mut c);
+    let n = Node::start(c).unwrap();
+    let (mut s, _) = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let cfg = HandshakeConfig {
+        identity: &seed,
+        chain_id: params.network_id(),
+        identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
+    };
+    let mut est = handshake::respond(&mut s, &cfg).unwrap();
+    let first = Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap();
+    let Message::Version { listen_port, .. } = first else {
+        panic!("the first message was {first:?}");
+    };
+    (listen_port, n.local_addr().map(|a| a.port()))
+}
+
+/// Peers record the address of whoever announces a port and pass it on, so
+/// a node announces its port only if they could reach it: not when it
+/// doesn't listen, and not, on a public network, when only its own machine
+/// can connect.
+#[test]
+fn a_node_announces_only_a_port_its_peers_could_reach() {
+    let mut public = Params::testnet();
+    public.p2p_identity_scheme = SigScheme::SlhDsaShake128f;
+    public.p2p_puzzle_bits = 4;
+    let regtest = Params::regtest();
+
+    let (announced, own) = announced_port("ann-public", &public, |c| {
+        c.listen = Some("0.0.0.0:0".parse().unwrap());
+    });
+    assert_eq!(Some(announced), own, "reachable: announced");
+    let (announced, own) = announced_port("ann-loopback", &public, |_| {});
+    assert!(own.is_some_and(|p| p != 0), "it does listen");
+    assert_eq!(announced, 0, "for this machine only: not announced");
+
+    // Nodes of a local network do reach each other over loopback.
+    let (announced, own) = announced_port("ann-local", &public, |c| c.allow_local_peers());
+    assert_eq!(Some(announced), own, "--local-peers");
+    let (announced, own) = announced_port("ann-regtest", &regtest, |_| {});
+    assert_eq!(Some(announced), own, "regtest");
+
+    let (announced, own) = announced_port("ann-none", &regtest, |c| c.listen = None);
+    assert_eq!((announced, own), (0, None), "not listening");
+}
+
+/// Listening would get a seeds-only node announced after all.
+#[test]
+fn a_seeds_only_node_refuses_to_listen() {
+    let mut c = NodeConfig::new(Params::regtest(), identity("so-listen"));
+    c.seeds_only = true;
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    let e = Node::start(c).map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+}
+
+/// A node that knows an anchor and an address-book entry goes to those and
+/// leaves its seed alone for now. The same node, seeds-only, goes to its
+/// seed at once and to nothing it learned, not even for a feeler.
+#[test]
+fn a_seeds_only_node_dials_only_its_seeds() {
+    use bqpcoin::encoding::Writer;
+    use bqpcoin::net::addrman::PeerAddr;
+    for seeds_only in [false, true] {
+        let peer = |t: &str| node(&format!("so-{t}-{seeds_only}"));
+        let (anchor, booked, seed) = (peer("anchor"), peer("booked"), peer("seed"));
+        let entry = |n: &Node| PeerAddr {
+            addr: n.local_addr().unwrap(),
+            node_id: Some(n.node_id()),
+            last_seen: now_secs(),
+        };
+        let (n, dir) = node_with_book("so-dials", vec![entry(&booked)], |c| {
+            let mut w = Writer::new();
+            w.varint(1);
+            entry(&anchor).encode(&mut w);
+            let anchors = c.data_dir.as_ref().unwrap().join("anchors.dat");
+            std::fs::write(anchors, w.finish()).unwrap();
+            c.set_max_outbound(10);
+            c.feeler_interval = Some(Duration::from_millis(100));
+            c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+            c.seed_fallback_delay = Duration::from_secs(3600);
+            if seeds_only {
+                c.seeds_only = true;
+                c.listen = None;
+            }
+        });
+        if !seeds_only {
+            assert!(
+                eventually(|| has_peer(&n, anchor.node_id()) && has_peer(&n, booked.node_id())),
+                "a normal node dials what it knows"
+            );
+            assert!(!has_peer(&n, seed.node_id()), "and leaves the seed alone");
+        } else {
+            assert!(eventually(|| has_peer(&n, seed.node_id())), "its seed");
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(n.peers().len(), 1, "and no one else");
+            assert!(anchor.peers().is_empty() && booked.peers().is_empty());
+            let (_, verified, _) = n.address_status(&booked.local_addr().unwrap()).unwrap();
+            assert!(!verified, "never dialled, not even by a feeler");
+        }
+        drop(n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A seeds-only node links to each of its seeds, though they share a
+/// network group; relays blocks and transactions both ways; and dials a
+/// seed again when the link drops.
+#[test]
+fn a_seeds_only_node_stays_linked_to_every_seed() {
+    let (s1, s2) = (node("so-link-1"), node("so-link-2"));
+    let n = node_with("so-link", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        // No more than seeds. Another node would make one of these links
+        // block-relay-only, which carries no transactions.
+        c.set_max_outbound(2);
+        c.outbound_netgroup_diversity = true; // as on a public network
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = [&s1, &s2]
+            .map(|s| (s.local_addr().unwrap(), Some(s.node_id())))
+            .to_vec();
+    });
+    let link = |s: &Node| {
+        let id = s.node_id();
+        n.peers().iter().find(|p| p.identity == id).map(|p| p.id)
+    };
+    assert!(
+        eventually(|| link(&s1).is_some() && link(&s2).is_some()),
+        "both seeds"
+    );
+
+    let alice = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
+    mine(&n, 4, alice.primary_address());
+    assert!(
+        same_tip(&s1, n.tip()) && same_tip(&s2, n.tip()),
+        "its blocks"
+    );
+    mine(&s1, 1, reward());
+    assert!(same_tip(&n, s1.tip()), "a seed's block");
+    let tx = n
+        .with_state(|st| alice.pay(&st.chain, identity("so-payee").address(), COIN, 0))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    for s in [&s1, &s2] {
+        assert!(
+            s.wait_until(WAIT, |st| st.mempool.contains(&txid)),
+            "its transaction"
+        );
+    }
+
+    let before = link(&s1).unwrap();
+    let at_seed = s1
+        .peers()
+        .iter()
+        .find(|p| p.identity == n.node_id())
+        .unwrap()
+        .id;
+    s1.disconnect(at_seed);
+    assert!(
+        eventually(|| link(&s1).is_some_and(|id| id != before)),
+        "dialled again after a drop"
+    );
+}
+
+/// A seeds-only node with fewer seeds than slots looks their names up only
+/// while one of them is missing, not every `seed_retry` for good.
+#[test]
+fn a_seed_name_is_looked_up_only_while_its_seed_is_missing() {
+    use std::sync::atomic::Ordering;
+    for pinned in [true, false] {
+        let seed = node(&format!("so-names-seed-{pinned}"));
+        let ep = seed.local_addr().unwrap();
+        let mut calls = None;
+        let n = node_with(&format!("so-names-{pinned}"), |c| {
+            c.seeds_only = true;
+            c.listen = None;
+            c.set_max_outbound(10);
+            c.seed_retry = Duration::from_millis(300);
+            calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep])]));
+            if !pinned {
+                c.seed_names[0].node_id = None;
+            }
+        });
+        let calls = calls.unwrap();
+        assert!(eventually(|| has_peer(&n, seed.node_id())));
+        // One that was already under way may still be counted.
+        std::thread::sleep(Duration::from_millis(300));
+        let before = calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "connected: no lookups (pinned: {pinned})"
+        );
+        drop(seed);
+        assert!(
+            eventually(|| calls.load(Ordering::SeqCst) > before + 1),
+            "missing: looked up again, and again (pinned: {pinned})"
+        );
+    }
+}
+
+/// A seed moved while a node was linked to it for long: whoever has its old
+/// address by now shouldn't see the node's. When the link drops, the node
+/// waits for the name's new answer, however long that takes, and dials only
+/// that. Meanwhile it still dials a seed given by address.
+#[test]
+fn a_seeds_old_address_is_not_dialled_before_its_name_is_looked_up_again() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering, mpsc};
+    // One identity at two addresses: the seed before its move, and after.
+    let (old, new) = (node("so-moved"), node("so-moved"));
+    let fixed = node("so-fixed");
+    let (from, to) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+    // Lookups answer `from` before the move. After it they report that they
+    // were asked, and answer `to` only once `answer` is dropped.
+    let moved = Arc::new(AtomicBool::new(false));
+    let (asked, was_asked) = mpsc::channel();
+    let (answer, held) = mpsc::channel::<()>();
+    let (has_moved, held) = (moved.clone(), Mutex::new(held));
+    let n = node_with("so-moved-n", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = vec![(fixed.local_addr().unwrap(), Some(fixed.node_id()))];
+        c.seed_names = vec![SeedSpec {
+            node_id: Some(old.node_id()),
+            host: "seed.test".into(),
+            port: 1,
+        }];
+        c.seed_resolver = Arc::new(move |_| {
+            if !has_moved.load(Ordering::SeqCst) {
+                return Ok(vec![from]);
+            }
+            let _ = asked.send(());
+            let _ = held.lock().unwrap().recv();
+            Ok(vec![to])
+        });
+    });
+    let linked = |s: &Node| has_peer(s, n.node_id());
+    assert!(eventually(|| linked(&old) && linked(&fixed)));
+    // Longer than an answer is good for.
+    std::thread::sleep(Duration::from_millis(1500));
+    moved.store(true, Ordering::SeqCst);
+    for s in [&old, &fixed] {
+        s.disconnect(s.peers()[0].id);
+    }
+    was_asked.recv_timeout(SHORT_WAIT).expect("looked up again");
+    assert!(eventually(|| linked(&fixed)), "given by address");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!linked(&old) && !linked(&new), "still waiting");
+    drop(answer);
+    assert!(eventually(|| linked(&new)), "at its new address");
+    assert!(!linked(&old), "never again at the old one");
+}
+
+/// What a seed tells whoever asks: the address of a peer that others can
+/// reach, and nothing of one they can't, though it is just as connected: a
+/// node that listens on loopback only (the CLI's default) on a network that
+/// isn't local, or a seeds-only one.
+#[test]
+fn a_seed_passes_on_only_peers_that_others_can_reach() {
+    type Setup = fn(&mut NodeConfig);
+    let quiet: [(&str, Setup); 2] = [
+        ("loopback-only", |c| c.accept_private_addrs = false),
+        ("seeds-only", |c| {
+            c.seeds_only = true;
+            c.listen = None;
+        }),
+    ];
+    for (kind, set_up) in quiet {
+        let seed = node(&format!("tell-seed-{kind}"));
+        let hidden = node_with(&format!("tell-{kind}"), |c| {
+            c.set_max_outbound(10);
+            c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+            set_up(c);
+        });
+        assert!(eventually(|| has_peer(&seed, hidden.node_id())), "{kind}");
+        // Its block comes after its Version, so the seed has handled that too.
+        mine(&hidden, 1, reward());
+        assert!(same_tip(&seed, hidden.tip()), "{kind}");
+        let (_reachable, at) = announce_newcomer(&seed, &format!("tell-reachable-{kind}"));
+
+        let (mut s, mut est) = raw_client(&seed, "tell-outsider");
+        let told: Vec<_> = send_and_collect(&mut s, &mut est, vec![Message::GetAddr], 1)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Addr(list) => Some(list),
+                _ => None,
+            })
+            .flatten()
+            .map(|pa| pa.addr)
+            .collect();
+        assert_eq!(told, vec![at], "{kind}: only the peer others can reach");
+        assert!(has_peer(&seed, hidden.node_id()), "{kind}: still connected");
+    }
 }
 
 /// A raw client, after completing the handshake with `n` and sending the

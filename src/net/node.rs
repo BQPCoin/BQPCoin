@@ -190,7 +190,8 @@ pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
 /// Resolves a seed's name to its addresses (DNS by default; replaceable
-/// for tests).
+/// for tests). No addresses is an answer: the name has none (any more). An
+/// error is the lack of one, and the node goes on with the last it had.
 pub type SeedResolver = Arc<dyn Fn(&SeedSpec) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 pub struct NodeConfig {
@@ -224,17 +225,31 @@ pub struct NodeConfig {
     /// Bootstrap peers, dialled when the address book has nothing better.
     pub seeds: Vec<(SocketAddr, Option<Address>)>,
     /// Bootstrap peers given by name. The node resolves them when it needs
-    /// seeds, and again every `seed_retry`, so DNS that is down at start,
-    /// or addresses that change, don't leave it isolated. Every address a
-    /// name resolves to (several, or IPv6 and IPv4) is a candidate, pinned
-    /// to the seed's identity; one identity is dialled through one address
-    /// at a time.
+    /// seeds and one of these isn't connected, and again every `seed_retry`
+    /// while that lasts, so DNS that is down at start, or addresses that
+    /// change, don't leave it isolated. Every address a name resolves to
+    /// (several, or IPv6 and IPv4) is a candidate, pinned to the seed's
+    /// identity; one seed is dialled through one address at a time. An
+    /// answer older than `seed_retry` isn't dialled until the name has been
+    /// looked up again. If that gives no answer the name keeps its last
+    /// one, except on a seeds-only node.
     pub seed_names: Vec<SeedSpec>,
     /// How soon a seed address is dialled again, and a seed name resolved
-    /// again.
+    /// again (a name, no sooner than a second).
     pub seed_retry: Duration,
     /// How seed names are resolved.
     pub seed_resolver: SeedResolver,
+    /// Keep this node's address out of gossip, by connecting only to the
+    /// seeds above (and manual `connect`s). It accepts no connections
+    /// (`listen` must be `None`), so `Version` announces no port and no
+    /// peer records or passes on its address; and it never dials an address
+    /// it learned (anchors, address book, feelers), since whoever it dials
+    /// sees its own. It links to every seed it has a slot for, even several
+    /// in one network group, and uses `target_block_relay`'s slots for
+    /// full-relay links too: it has no other peers to carry transactions.
+    /// While DNS is down it dials no seed given by name, since one that has
+    /// moved may have left its old address to somebody else.
+    pub seeds_only: bool,
     /// A node that starts knowing peers (anchors or address-book entries)
     /// leaves the seeds alone for this long, so a restart doesn't lean on
     /// them. A node that starts knowing none uses them at once.
@@ -306,6 +321,7 @@ impl NodeConfig {
             seed_names: vec![],
             seed_retry: SEED_RETRY,
             seed_resolver: Arc::new(|s: &SeedSpec| s.resolve()),
+            seeds_only: false,
             // Local test networks run on loopback/private addresses, all in
             // one network group; public networks reject both.
             accept_private_addrs: local,
@@ -816,13 +832,7 @@ struct Shared {
     /// Seeds may be dialled from this moment: at start for a node that
     /// knew no peers, after `seed_fallback_delay` otherwise.
     seeds_from: Instant,
-    /// What the seed names last resolved to: their candidates and the pins
-    /// derived from them, replaced together on each resolution (so a pin
-    /// leaves with the answer that produced it).
-    seed_answers: Mutex<SeedAnswers>,
-    /// When the seed names were last resolved, and whether that's running.
-    seed_resolved: Mutex<Option<Instant>>,
-    seed_resolving: AtomicBool,
+    seed_names: Mutex<SeedNames>,
     /// Operator-configured identity pins, keyed by canonical endpoint, for
     /// the life of the configuration. They win over DNS-derived ones.
     pins: HashMap<SocketAddr, Address>,
@@ -863,6 +873,19 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The listening port `Version` announces for a listener at `local` (0:
+/// not listening). Only this machine can reach a loopback listener, so it
+/// counts as none unless peers may be local (`accept_private_addrs`):
+/// announced, it would have peers record this node's address and pass it
+/// on, for others to dial in vain.
+fn announced_port(local: Option<SocketAddr>, local_peers: bool) -> u16 {
+    match local {
+        Some(a) if canonical_ip(a.ip()).is_loopback() && !local_peers => 0,
+        Some(a) => a.port(),
+        None => 0,
+    }
 }
 
 /// Write via a temporary file and rename, so a crash never leaves a
@@ -1107,13 +1130,13 @@ impl Shared {
         Ok(Some(hash))
     }
 
-    /// The identity pinned for `ep`: configured first, then the current
-    /// seed-name answers.
+    /// The identity pinned for `ep`: configured first, then by the seed
+    /// names' answers.
     fn pin(&self, ep: &SocketAddr) -> Option<Address> {
         self.pins
             .get(ep)
             .copied()
-            .or_else(|| self.seed_answers.lock().unwrap().pins.get(ep).copied())
+            .or_else(|| self.seed_names.lock().unwrap().pins.get(ep).copied())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1219,7 +1242,7 @@ impl Shared {
             best_height: st.chain.height(),
             best_hash: st.chain.tip(),
             user_agent: self.config.user_agent.clone(),
-            listen_port: self.local_addr.map_or(0, |a| a.port()),
+            listen_port: announced_port(self.local_addr, self.config.accept_private_addrs),
             block_relay_only,
         }
     }
@@ -2369,10 +2392,37 @@ fn run_peer(
         if shared.shutdown.load(Ordering::Relaxed) {
             return Err(NodeError::ShuttingDown);
         }
-        if peers.values().any(|p| p.info.identity == identity) {
+        // One link per identity. A node sends its `Version` only on a link
+        // it has registered, and we wait for an inbound peer's. So if one
+        // we already list gets here, it has given its old link up: it lost
+        // power, or its network changed, and we never saw the link close.
+        // We close it now, or the peer would be refused until it timed out.
+        //
+        // The exception is two nodes that dial each other at once: each has
+        // registered its own dial when the other's arrives. The old link is
+        // then one we dialled, whose `Version` the peer may still be
+        // waiting for, so not older than a handshake may take.
+        let old = peers.values().find(|p| p.info.identity == identity);
+        let crossed = |p: &PeerHandle| {
+            !p.info.inbound && p.connected_at.elapsed() < shared.config.handshake_timeout
+        };
+        if old.is_some_and(|p| !inbound || crossed(p)) {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(NodeError::AlreadyConnected(identity));
         }
+        let old = old.map(|p| p.info.id);
+        if let Some(p) = old.and_then(|id| peers.remove(&id)) {
+            let _ = p.stream.shutdown(Shutdown::Both);
+            log!(
+                shared,
+                "peer {} ({}) connected again, from {addr}: old link closed",
+                p.info.id,
+                p.info.addr
+            );
+        }
+        // Then the new link is admitted like any other. If the old one was
+        // inbound, that leaves its slot free. If we had dialled it, the new
+        // one needs a slot that another peer may have to give up.
         if inbound {
             let inbound_now = peers.values().filter(|p| p.info.inbound).count();
             if inbound_now >= shared.config.max_inbound {
@@ -2727,19 +2777,22 @@ fn note_dial_failure(shared: &Shared, addr: SocketAddr, err: &NodeError) {
 
 /// Exclusions for any new outbound dial: connected and dialling peers,
 /// ourselves, and (with diversity on) the network groups already used.
+/// Diversity guards against addresses learned from peers; a seeds-only
+/// node dials none, and wants every seed the operator chose.
 fn dial_exclusions(shared: &Shared) -> Exclusions {
+    let diverse = shared.config.outbound_netgroup_diversity && !shared.config.seeds_only;
     let mut ex = Exclusions::default();
     for p in shared.peers.lock().unwrap().values() {
         ex.addrs.insert(p.info.addr);
         ex.addrs.extend(p.info.listen_addr);
         ex.node_ids.insert(p.info.identity);
-        if !p.info.inbound && shared.config.outbound_netgroup_diversity {
+        if !p.info.inbound && diverse {
             ex.groups.insert(netgroup(&p.info.addr.ip()));
         }
     }
     for (a, kind) in shared.dialing.lock().unwrap().iter() {
         ex.addrs.insert(*a);
-        if *kind != ConnKind::Feeler && shared.config.outbound_netgroup_diversity {
+        if *kind != ConnKind::Feeler && diverse {
             ex.groups.insert(netgroup(&a.ip()));
         }
     }
@@ -2774,8 +2827,17 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
         .iter()
         .filter(|k| **k == ConnKind::BlockRelay)
         .count();
-    let need_full = full < shared.config.target_outbound;
-    let need_block = block < shared.config.target_block_relay;
+    let (mut full_slots, mut block_slots) = (
+        shared.config.target_outbound,
+        shared.config.target_block_relay,
+    );
+    // A seeds-only node has no other peers to carry its transactions, so
+    // none of its links may be one for blocks only.
+    if shared.config.seeds_only {
+        full_slots += std::mem::take(&mut block_slots);
+    }
+    let need_full = full < full_slots;
+    let need_block = block < block_slots;
     if !need_full && !need_block {
         return None;
     }
@@ -2787,8 +2849,11 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     };
     // Identities returned here are what was *learned*; connect_outbound
     // replaces them with any configured pin for the endpoint.
+    //
+    // A seeds-only node skips 1 and 2, the addresses it learned.
+    let learned = !shared.config.seeds_only;
     // 1. Anchors from the previous run, into block-relay slots first.
-    {
+    if learned {
         let mut anchors = shared.anchors.lock().unwrap();
         while let Some(a) = anchors.pop() {
             let ep = canonical_endpoint(a.addr);
@@ -2809,7 +2874,7 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     };
     // 2. The address book (entries always carry an ID).
     let now = now_secs();
-    if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
+    if learned && let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
         return Some((pa.addr, pa.node_id, kind));
     }
     // 3. Seeds, with a retry delay, and only as a fallback for a node
@@ -2817,17 +2882,8 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     if Instant::now() < shared.seeds_from {
         return None;
     }
-    resolve_seed_names(shared);
     let mut candidates = shared.config.seeds.clone();
-    candidates.extend(
-        shared
-            .seed_answers
-            .lock()
-            .unwrap()
-            .candidates
-            .iter()
-            .copied(),
-    );
+    candidates.extend(named_candidates(shared, &ex));
     // One dial per identity at a time: a seed reachable at several
     // addresses (IPv6 and IPv4, say) is tried through one of them.
     let busy: HashSet<Address> = {
@@ -2852,77 +2908,141 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     None
 }
 
-/// One round of seed-name answers: dial candidates and the identity pins
-/// they imply, published together.
+/// What the seed names resolve to: replaced as a whole by each round of
+/// lookups.
 #[derive(Default)]
-struct SeedAnswers {
-    candidates: Vec<(SocketAddr, Option<Address>)>,
+struct SeedNames {
+    /// Each name's addresses, in the order of [`NodeConfig::seed_names`].
+    answers: Vec<Vec<SocketAddr>>,
+    /// The identities those addresses are pinned to.
     pins: HashMap<SocketAddr, Address>,
+    /// When the last round ended.
+    asked: Option<Instant>,
+    /// Whether a round is running.
+    asking: bool,
 }
 
-/// Resolve the seed names in the background, if due (never yet, or
-/// `seed_retry` since the last time) and not already running. Each
-/// resolution replaces the last; a name that fails is logged and tried
-/// again next time.
-fn resolve_seed_names(shared: &Arc<Shared>) {
-    if shared.config.seed_names.is_empty() {
-        return;
+/// However short `seed_retry` is, a round's answers are good for this long:
+/// the maintenance loop takes up one of them each 200 ms.
+const MIN_SEED_ANSWER_AGE: Duration = Duration::from_secs(1);
+
+/// The dial candidates from the seed names: every address of each name
+/// whose seed isn't connected.
+///
+/// The names are looked up only while there is such a one, and again every
+/// `seed_retry`. Answers older than that give no candidates until a new
+/// lookup is over: a seed that was connected for days may have moved since,
+/// and dialling the address it had would show ours to whoever has it now.
+fn named_candidates(shared: &Arc<Shared>, ex: &Exclusions) -> Vec<(SocketAddr, Option<Address>)> {
+    let mut names = shared.seed_names.lock().unwrap();
+    // A name stands for one seed. Without its identity to go by, it is the
+    // one connected if any of its addresses is.
+    let missing: Vec<_> = shared
+        .config
+        .seed_names
+        .iter()
+        .zip(&names.answers)
+        .filter(|(spec, addrs)| match spec.node_id {
+            Some(id) => !ex.node_ids.contains(&id),
+            None => !addrs.iter().any(|a| ex.addrs.contains(a)),
+        })
+        .collect();
+    if missing.is_empty() {
+        return vec![];
     }
-    let mut last = shared.seed_resolved.lock().unwrap();
-    if last.is_some_and(|t| t.elapsed() < shared.config.seed_retry)
-        || shared.seed_resolving.swap(true, Ordering::SeqCst)
-    {
-        return;
+    let good_for = shared.config.seed_retry.max(MIN_SEED_ANSWER_AGE);
+    if names.asked.is_some_and(|t| t.elapsed() < good_for) {
+        return missing
+            .into_iter()
+            .flat_map(|(spec, addrs)| addrs.iter().map(|a| (*a, spec.node_id)))
+            .collect();
     }
-    *last = Some(Instant::now());
-    drop(last);
-    let sh = shared.clone();
-    thread::spawn(move || {
-        // Built from scratch from this round's answers: a pin derived from
-        // an address a name no longer resolves to is gone with it.
-        let mut answers = SeedAnswers::default();
-        for spec in &sh.config.seed_names {
-            match (sh.config.seed_resolver)(spec) {
-                Ok(addrs) => {
-                    for a in addrs {
-                        let ep = canonical_endpoint(a);
-                        if let Some(id) = spec.node_id {
-                            let taken = sh
-                                .pins
-                                .get(&ep)
-                                .or_else(|| answers.pins.get(&ep))
-                                .is_some_and(|p| *p != id);
-                            if taken {
-                                log!(
-                                    sh,
-                                    "seed {}: {ep} is pinned to another node; skipped",
-                                    spec.host
-                                );
-                                continue;
-                            }
-                            answers.pins.insert(ep, id);
-                        }
-                        if !answers.candidates.contains(&(ep, spec.node_id)) {
-                            answers.candidates.push((ep, spec.node_id));
-                        }
-                    }
+    if !std::mem::replace(&mut names.asking, true) {
+        let sh = shared.clone();
+        thread::spawn(move || look_up_seed_names(&sh));
+    }
+    vec![]
+}
+
+/// One round of lookups. A name with an answer gets the addresses in it
+/// (none, if the name is gone). A name without one, because DNS is down
+/// say, keeps those it had: the seed is most likely still there. But on a
+/// seeds-only node it has none until there is an answer: if the seed has
+/// moved, whoever has its old address now must not see the node's.
+fn look_up_seed_names(sh: &Shared) {
+    let specs = &sh.config.seed_names;
+    let found: Vec<_> = specs
+        .iter()
+        .map(|spec| (sh.config.seed_resolver)(spec))
+        .collect();
+    let mut answers = vec![vec![]; specs.len()];
+    let last = if sh.config.seeds_only {
+        answers.clone()
+    } else {
+        sh.seed_names.lock().unwrap().answers.clone()
+    };
+    // Built from scratch, so a pin derived from an address a name no longer
+    // has is gone with it. Names with an answer go first: an address that
+    // is another seed's now isn't kept for the seed that had it.
+    let mut pins: HashMap<SocketAddr, Address> = HashMap::new();
+    let (new, old): (Vec<usize>, Vec<usize>) = (0..specs.len()).partition(|i| found[*i].is_ok());
+    for i in new.into_iter().chain(old) {
+        let spec = &specs[i];
+        let addrs = match &found[i] {
+            Ok(addrs) => {
+                if addrs.is_empty() {
+                    log!(sh, "seed {}:{} has no address", spec.host, spec.port);
                 }
-                Err(e) => log!(sh, "seed {}:{} not resolved: {e}", spec.host, spec.port),
+                addrs
+            }
+            Err(e) => {
+                log!(
+                    sh,
+                    "seed {}:{} not resolved: {e} (it keeps {} address(es))",
+                    spec.host,
+                    spec.port,
+                    last[i].len()
+                );
+                &last[i]
+            }
+        };
+        for a in addrs {
+            let ep = canonical_endpoint(*a);
+            if let Some(id) = spec.node_id {
+                let pin = sh.pins.get(&ep).or_else(|| pins.get(&ep));
+                if pin.is_some_and(|p| *p != id) {
+                    log!(
+                        sh,
+                        "seed {}: {ep} is pinned to another node; skipped",
+                        spec.host
+                    );
+                    continue;
+                }
+                pins.insert(ep, id);
+            }
+            if !answers[i].contains(&ep) {
+                answers[i].push(ep);
             }
         }
-        *sh.seed_answers.lock().unwrap() = answers;
-        sh.seed_resolving.store(false, Ordering::SeqCst);
-    });
+    }
+    *sh.seed_names.lock().unwrap() = SeedNames {
+        answers,
+        pins,
+        asked: Some(Instant::now()),
+        asking: false,
+    };
 }
 
-/// Pick a new-table entry to test with a feeler, if none is running.
+/// Pick a new-table entry to test with a feeler, if none is running. A
+/// seeds-only node dials no address it learned, so it makes no feelers.
 fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
-    if shared
-        .dialing
-        .lock()
-        .unwrap()
-        .values()
-        .any(|k| *k == ConnKind::Feeler)
+    if shared.config.seeds_only
+        || shared
+            .dialing
+            .lock()
+            .unwrap()
+            .values()
+            .any(|k| *k == ConnKind::Feeler)
     {
         return None;
     }
@@ -3032,6 +3152,11 @@ impl Node {
                 "transport records must fit a maximum-size block".into(),
             ));
         }
+        if config.seeds_only && config.listen.is_some() {
+            return Err(invalid(
+                "a seeds-only node accepts no connections, so it can't listen".into(),
+            ));
+        }
         let node_id = config.identity.address();
         let mut chain = match &config.data_dir {
             Some(dir) => Chain::open(config.params.clone(), &dir.join(CHAIN_DB_FILE))
@@ -3077,7 +3202,8 @@ impl Node {
             None => (AddrBook::new(accept_private), vec![]),
         };
         let mempool_max_bytes = config.mempool_max_bytes;
-        let seeds_from = if book.is_empty() && anchors.is_empty() {
+        // Seeds are a fallback only for a node that would dial what it knows.
+        let seeds_from = if config.seeds_only || (book.is_empty() && anchors.is_empty()) {
             Instant::now()
         } else {
             Instant::now() + config.seed_fallback_delay
@@ -3087,6 +3213,10 @@ impl Node {
             config.max_handshake_signatures,
         );
         let downloads = Downloads::new(config.block_wait, config.params.max_block_bytes);
+        let seed_names = SeedNames {
+            answers: vec![vec![]; config.seed_names.len()],
+            ..Default::default()
+        };
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -3120,9 +3250,7 @@ impl Node {
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             seeds_from,
-            seed_answers: Mutex::new(SeedAnswers::default()),
-            seed_resolved: Mutex::new(None),
-            seed_resolving: AtomicBool::new(false),
+            seed_names: Mutex::new(seed_names),
             pins,
             admission: handshake::Admission::new(),
             local_addr,
@@ -3745,6 +3873,26 @@ mod tests {
         let c = vec![cand(1, 10, 1), cand(2, 20, 2)];
         assert_eq!(select_eviction(c, &[0; 32]), None);
         assert_eq!(select_eviction(vec![], &[0; 32]), None);
+    }
+
+    /// A port is announced only if a peer could reach it.
+    #[test]
+    fn announced_port_is_one_peers_can_reach() {
+        for (listener, public, local) in [
+            (None, 0, 0),
+            (Some("127.0.0.1:19333"), 0, 19333),
+            (Some("127.8.9.10:19333"), 0, 19333),
+            (Some("[::1]:19333"), 0, 19333),
+            (Some("[::ffff:127.0.0.1]:19333"), 0, 19333),
+            (Some("0.0.0.0:19333"), 19333, 19333),
+            (Some("[::]:19333"), 19333, 19333),
+            // Perhaps behind a one-to-one NAT, as on most cloud hosts.
+            (Some("10.0.0.5:19333"), 19333, 19333),
+        ] {
+            let at = listener.map(|a: &str| a.parse().unwrap());
+            assert_eq!(announced_port(at, false), public, "{listener:?}, public");
+            assert_eq!(announced_port(at, true), local, "{listener:?}, local peers");
+        }
     }
 
     /// `--max-outbound` caps every persistent outbound slot, block-relay

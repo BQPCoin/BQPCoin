@@ -331,6 +331,83 @@ fn the_seed_choice_is_reported() {
     );
 }
 
+/// `--seeds-only`: the node says it isn't listening, and its RPC still
+/// works. Options that would defeat it, or leave it with no one to connect
+/// to, are refused before anything is created.
+#[test]
+fn a_seeds_only_node_starts_without_a_listener() {
+    let d = dir("seeds-only");
+    let node = |extra: &[&str]| {
+        let mut c = Command::new(BIN);
+        c.args(["node", "--seeds-only", "--rpc", "127.0.0.1:0"])
+            .args(extra)
+            .arg("--datadir")
+            .arg(&d);
+        c
+    };
+    // The error of a node that refuses to start. One that does start is
+    // stopped, so the test fails instead of waiting for it.
+    let refusal = |args: &[&str]| -> String {
+        let mut child = node(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        err
+    };
+    let seed = ["--seed", "127.0.0.1:1"];
+    for (args, expect) in [
+        (
+            [&seed[..], &["--listen", "127.0.0.1:0"]].concat(),
+            "doesn't take --listen",
+        ),
+        (
+            [&seed[..], &["--max-outbound", "0"]].concat(),
+            "can't reach its seeds with --max-outbound 0",
+        ),
+        (vec![], "needs at least one --seed"),
+        (vec!["--no-default-seeds"], "needs at least one --seed"),
+        (
+            vec!["--connect", "127.0.0.1:1"],
+            "needs at least one --seed",
+        ),
+    ] {
+        let err = refusal(&args);
+        assert!(err.contains(expect), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing created");
+
+    let mut child = node(&seed)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut line = |name: &str| -> String {
+        lines
+            .by_ref()
+            .map(|l| l.unwrap())
+            .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()))
+            .unwrap_or_else(|| panic!("the node printed its {name} line"))
+    };
+    let rpc = line("rpc");
+    assert_eq!(line("seeds"), "1 given");
+    assert_eq!(line("listening"), "no (--seeds-only)");
+    std::thread::spawn(move || for _ in lines {});
+    assert_eq!(call(&d, &rpc, "getinfo", json!([]))["peers"], json!(0));
+    call(&d, &rpc, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A client command, given a data directory: its exit status and stderr.
 fn client(dir: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(BIN)
