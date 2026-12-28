@@ -1913,8 +1913,9 @@ restart. Answers older than that aren't dialled until the names have been
 looked up again: a seed that was connected for days may have moved, and
 dialling its old address would show the node's own to whoever has it now.
 A name that can't be looked up (DNS is down) keeps the addresses it had,
-as the seed is most likely still there. "No such name" is an answer, and
-leaves it none. **Every address** a name resolves to (several, or IPv6 and
+as the seed is most likely still there, except on a seeds-only node
+(below). "No such name" is an answer, and leaves it none.
+**Every address** a name resolves to (several, or IPv6 and
 IPv4) is a candidate pinned to the seed's identity, each with its own
 retry, so a dead first answer doesn't block a live second one. One seed is
 dialled through one address at a time; one named without its identity
@@ -1973,6 +1974,10 @@ that only mines. The node
 * dials only its seeds (`--seed`, or the network's defaults) and any
   `--connect` peer. It never dials an address it learned, so it uses no
   anchors, address book or feelers: whoever it dials sees its address;
+* dials a seed given by name only on a fresh DNS answer, for `seed_retry`
+  (60 s) after the lookup. While DNS is down it dials none of them: a seed
+  that has moved may have left its old address to somebody else, who would
+  see the node's;
 * uses its seeds at once, without the fallback delay, and keeps a link to
   each of them (up to `--max-outbound`), even two in one network group. The
   one-per-group rule guards against addresses an attacker gossips, and here
@@ -1987,10 +1992,13 @@ Three limits. The seeds still see the address, and which blocks and
 transactions come from it first, and a dishonest one could publish either;
 only a VPN or the like hides the address from them too. The node depends on
 them alone: if they are all down it has no peers, and if they collude they
-decide what it sees. It should have several. And a seed given by name is
-where DNS says it is or, while DNS is down, where it last was: if the seed
-has moved and that address is someone else's, they see the node's (see
-"Moving a seed" in docs/OPERATING.md).
+decide what it sees. It should have several. And with seeds given by name it
+depends on DNS. While that is down the links it has stay up, but one that
+drops is not replaced. If DNS gives an address that is somebody else's,
+because a cache is out of date or the name has changed hands, they see the
+node's (see "Moving a seed" in docs/OPERATING.md). A seed given by address
+needs no DNS, but then nothing tells the node that it has moved.
+
 The CLI refuses the option without a seed, and with `--listen` or
 `--max-outbound 0`.
 

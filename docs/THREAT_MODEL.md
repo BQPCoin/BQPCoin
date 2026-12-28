@@ -129,8 +129,9 @@ privacy:
 * **The IP address of a node that accepts connections is public.** Its
   peers record it and pass it on, so anyone can collect such addresses.
   With `--seeds-only` a node accepts none and connects only to its seeds
-  (and any `--connect` peer), so only they see its address
-  (ARCHITECTURE.md §5b, "Seeds only").
+  (and any `--connect` peer), so only they see its address, or whoever DNS
+  names in the place of a seed given by name (ARCHITECTURE.md §5b, "Seeds
+  only").
 * **A BTC claim hides only the Bitcoin key.** The output claimed, the
   amount and the address it pays are public.
 

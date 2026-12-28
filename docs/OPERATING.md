@@ -131,6 +131,11 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   while the node runs (a VPN comes up, say), restart it: it can take 5
   minutes to notice that its links are dead.
 
+  While DNS is down the node keeps the links it has, but can't reconnect to
+  a seed given by name. It doesn't try the seed's last address, as an
+  ordinary node would: the seed may have moved, and whoever has that
+  address now would see the node's.
+
   An address announced earlier stays in other nodes' address books for up
   to 30 days, next to the node's identity. So before moving such a node
   behind a VPN, give it a new identity (the wallet and chain stay):
@@ -139,18 +144,21 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
      `--identity-seed`, which wins over that file, also remove the option
      or change its text.
   3. Start it behind the VPN, and check that it prints another `node id`.
-* **Moving a seed.** Nodes that know it by name dial the address DNS gives,
-  and once the old server is given up, its address may become someone
-  else's, who would then see theirs. So:
+* **Moving a seed.** Nodes that know it by name dial the address DNS gives.
+  Once the old server is given up, its address may become someone else's,
+  who would see the address of any `--seeds-only` node that still dials it.
+  (Other nodes show theirs to strangers anyway.) So:
   1. Stop the old node, and copy its `identity.key` to the new server: the
      two must not run at once (ARCHITECTURE.md §5b, "One link per
      identity").
   2. Start the new node, and point the name at it.
-  3. Give up the old server only once DNS caches have dropped its address,
-     which takes the record's TTL.
+  3. Keep the old server, with its node stopped, for the record's TTL and 3
+     more days before you give it up. DNS caches hand out its address for
+     the TTL, and some for days longer when they can't reach the name's own
+     servers (RFC 8767 suggests 1 to 3).
 
   A node that was given the address itself needs its `--seed` changed
-  before step 3.
+  before the old server is given up.
 * **Stopping**: `bqpcoin rpc stop` or SIGTERM. Both save the mempool and
   close the database cleanly.
 

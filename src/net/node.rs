@@ -231,7 +231,8 @@ pub struct NodeConfig {
     /// (several, or IPv6 and IPv4) is a candidate, pinned to the seed's
     /// identity; one seed is dialled through one address at a time. An
     /// answer older than `seed_retry` isn't dialled until the name has been
-    /// looked up again; a name that can't be keeps its last one.
+    /// looked up again. If that gives no answer the name keeps its last
+    /// one, except on a seeds-only node.
     pub seed_names: Vec<SeedSpec>,
     /// How soon a seed address is dialled again, and a seed name resolved
     /// again (a name, no sooner than a second).
@@ -246,6 +247,8 @@ pub struct NodeConfig {
     /// sees its own. It links to every seed it has a slot for, even several
     /// in one network group, and uses `target_block_relay`'s slots for
     /// full-relay links too: it has no other peers to carry transactions.
+    /// While DNS is down it dials no seed given by name, since one that has
+    /// moved may have left its old address to somebody else.
     pub seeds_only: bool,
     /// A node that starts knowing peers (anchors or address-book entries)
     /// leaves the seeds alone for this long, so a restart doesn't lean on
@@ -2964,15 +2967,21 @@ fn named_candidates(shared: &Arc<Shared>, ex: &Exclusions) -> Vec<(SocketAddr, O
 
 /// One round of lookups. A name with an answer gets the addresses in it
 /// (none, if the name is gone). A name without one, because DNS is down
-/// say, keeps those it had: the seed is most likely still there.
+/// say, keeps those it had: the seed is most likely still there. But on a
+/// seeds-only node it has none until there is an answer: if the seed has
+/// moved, whoever has its old address now must not see the node's.
 fn look_up_seed_names(sh: &Shared) {
     let specs = &sh.config.seed_names;
     let found: Vec<_> = specs
         .iter()
         .map(|spec| (sh.config.seed_resolver)(spec))
         .collect();
-    let last = sh.seed_names.lock().unwrap().answers.clone();
     let mut answers = vec![vec![]; specs.len()];
+    let last = if sh.config.seeds_only {
+        answers.clone()
+    } else {
+        sh.seed_names.lock().unwrap().answers.clone()
+    };
     // Built from scratch, so a pin derived from an address a name no longer
     // has is gone with it. Names with an answer go first: an address that
     // is another seed's now isn't kept for the seed that had it.
@@ -2990,7 +2999,7 @@ fn look_up_seed_names(sh: &Shared) {
             Err(e) => {
                 log!(
                     sh,
-                    "seed {}:{} not resolved: {e} (it had {} address(es))",
+                    "seed {}:{} not resolved: {e} (it keeps {} address(es))",
                     spec.host,
                     spec.port,
                     last[i].len()

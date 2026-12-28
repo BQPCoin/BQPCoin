@@ -738,39 +738,67 @@ fn a_seeds_last_address_gives_way_to_a_newer_answer() {
     assert!(eventually(|| has_peer(&n, sb.node_id())), "B at X");
 }
 
-/// A seed whose name gives no answer (DNS is down) is dialled where it
-/// was. One whose name has no address any more is not.
+/// Whether a node dials a seed's old address when the answer that gave it
+/// has expired. While the name gives no new one (DNS is down), an ordinary
+/// node does: the seed is most likely still there. A seeds-only node
+/// doesn't, however long it takes: the seed may have moved, and whoever has
+/// the address now would see the node's. Neither does if the answer is that
+/// the name has no address. Both connect once there is an address again.
 #[test]
-fn a_seed_keeps_its_address_while_its_name_gives_no_answer() {
-    use std::sync::atomic::Ordering;
-    let down = Err(std::io::Error::other("DNS is down"));
-    for (kind, then) in [("no-answer", down), ("no-address", Ok(vec![]))] {
-        let keeps = then.is_err();
+fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering};
+    for (kind, seeds_only, then, dials) in [
+        ("ordinary-down", false, None, true),
+        ("ordinary-gone", false, Some(vec![]), false),
+        ("only-down", true, None, false),
+        ("only-gone", true, Some(vec![]), false),
+    ] {
         let seed = node(&format!("seed-last-{kind}"));
-        let ep = seed.local_addr().unwrap();
-        let mut calls = None;
+        let there = Some(vec![seed.local_addr().unwrap()]);
+        // What lookups give (`None`: no answer), and how many there were.
+        let answer = Arc::new(Mutex::new(there.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (given, asked) = (answer.clone(), calls.clone());
         let n = node_with(&format!("seed-last-n-{kind}"), |c| {
-            c.seeds_only = true;
+            c.seeds_only = seeds_only;
             c.listen = None;
+            // Its address book takes no loopback address, so the seed's
+            // can come from the name alone.
+            c.accept_private_addrs = false;
             c.set_max_outbound(10);
             c.seed_retry = Duration::from_millis(300);
-            calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep]), then]));
+            c.seed_names = vec![SeedSpec {
+                node_id: Some(seed.node_id()),
+                host: "seed.test".into(),
+                port: 1,
+            }];
+            c.seed_resolver = Arc::new(move |_| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let given = given.lock().unwrap().clone();
+                given.ok_or_else(|| std::io::Error::other("DNS is down"))
+            });
         });
-        let calls = calls.unwrap();
-        assert!(eventually(|| has_peer(&seed, n.node_id())));
+        let linked = || has_peer(&seed, n.node_id());
+        assert!(eventually(linked), "{kind}: at first");
+        *answer.lock().unwrap() = then;
         // Longer than an answer is good for.
         std::thread::sleep(Duration::from_millis(1500));
         let before = calls.load(Ordering::SeqCst);
         seed.disconnect(seed.peers()[0].id);
-        if keeps {
-            assert!(eventually(|| has_peer(&seed, n.node_id())), "{kind}");
+        if dials {
+            assert!(eventually(linked), "{kind}: where it was");
             assert!(calls.load(Ordering::SeqCst) > before, "after a lookup");
         } else {
+            // Two more lookups: for all the time between them, the first
+            // one's outcome was there to go by.
             assert!(
-                eventually(|| calls.load(Ordering::SeqCst) > before + 1),
-                "{kind}"
+                eventually(|| calls.load(Ordering::SeqCst) > before + 2),
+                "{kind}: still missing, so looked up again and again"
             );
-            assert!(seed.peers().is_empty() && n.peers().is_empty(), "{kind}");
+            assert!(!linked() && n.peers().is_empty(), "{kind}: not dialled");
+            *answer.lock().unwrap() = there;
+            assert!(eventually(linked), "{kind}: with an address again");
         }
     }
 }
