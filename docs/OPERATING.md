@@ -126,11 +126,31 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 
   It accepts no connections and connects only to those seeds. Give several:
   while none of them answers it has no peers, and a miner then extends a
-  chain nobody else sees. The seeds still see its address; a VPN hides it
-  from them too. An address announced earlier stays in other nodes' address
-  books for up to 30 days, next to the node's identity. So before moving
-  such a node behind a VPN, give it a new identity: stop it and delete
-  `identity.key` from its data directory (the wallet and chain stay).
+  chain nobody else sees. The seeds still see its address, and so does any
+  `--connect` peer; a VPN hides it from them too. If the network changes
+  while the node runs (a VPN comes up, say), restart it: it can take 5
+  minutes to notice that its links are dead.
+
+  An address announced earlier stays in other nodes' address books for up
+  to 30 days, next to the node's identity. So before moving such a node
+  behind a VPN, give it a new identity (the wallet and chain stay):
+  1. Stop it, and note the `node id` it printed on start.
+  2. Delete `identity.key` from its data directory. If it is started with
+     `--identity-seed`, which wins over that file, also remove the option
+     or change its text.
+  3. Start it behind the VPN, and check that it prints another `node id`.
+* **Moving a seed.** Nodes that know it by name dial the address DNS gives,
+  and once the old server is given up, its address may become someone
+  else's, who would then see theirs. So:
+  1. Stop the old node, and copy its `identity.key` to the new server: the
+     two must not run at once (ARCHITECTURE.md §5b, "One link per
+     identity").
+  2. Start the new node, and point the name at it.
+  3. Give up the old server only once DNS caches have dropped its address,
+     which takes the record's TTL.
+
+  A node that was given the address itself needs its `--seed` changed
+  before step 3.
 * **Stopping**: `bqpcoin rpc stop` or SIGTERM. Both save the mempool and
   close the database cleanly.
 

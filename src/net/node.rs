@@ -190,7 +190,8 @@ pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
 /// Resolves a seed's name to its addresses (DNS by default; replaceable
-/// for tests).
+/// for tests). No addresses is an answer: the name has none (any more). An
+/// error is the lack of one, and the node goes on with the last it had.
 pub type SeedResolver = Arc<dyn Fn(&SeedSpec) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 pub struct NodeConfig {
@@ -228,10 +229,12 @@ pub struct NodeConfig {
     /// while that lasts, so DNS that is down at start, or addresses that
     /// change, don't leave it isolated. Every address a name resolves to
     /// (several, or IPv6 and IPv4) is a candidate, pinned to the seed's
-    /// identity; one identity is dialled through one address at a time.
+    /// identity; one seed is dialled through one address at a time. An
+    /// answer older than `seed_retry` isn't dialled until the name has been
+    /// looked up again; a name that can't be keeps its last one.
     pub seed_names: Vec<SeedSpec>,
     /// How soon a seed address is dialled again, and a seed name resolved
-    /// again.
+    /// again (a name, no sooner than a second).
     pub seed_retry: Duration,
     /// How seed names are resolved.
     pub seed_resolver: SeedResolver,
@@ -241,7 +244,8 @@ pub struct NodeConfig {
     /// peer records or passes on its address; and it never dials an address
     /// it learned (anchors, address book, feelers), since whoever it dials
     /// sees its own. It links to every seed it has a slot for, even several
-    /// in one network group.
+    /// in one network group, and uses `target_block_relay`'s slots for
+    /// full-relay links too: it has no other peers to carry transactions.
     pub seeds_only: bool,
     /// A node that starts knowing peers (anchors or address-book entries)
     /// leaves the seeds alone for this long, so a restart doesn't lean on
@@ -825,13 +829,7 @@ struct Shared {
     /// Seeds may be dialled from this moment: at start for a node that
     /// knew no peers, after `seed_fallback_delay` otherwise.
     seeds_from: Instant,
-    /// What the seed names last resolved to: their candidates and the pins
-    /// derived from them, replaced together on each resolution (so a pin
-    /// leaves with the answer that produced it).
-    seed_answers: Mutex<SeedAnswers>,
-    /// When the seed names were last resolved, and whether that's running.
-    seed_resolved: Mutex<Option<Instant>>,
-    seed_resolving: AtomicBool,
+    seed_names: Mutex<SeedNames>,
     /// Operator-configured identity pins, keyed by canonical endpoint, for
     /// the life of the configuration. They win over DNS-derived ones.
     pins: HashMap<SocketAddr, Address>,
@@ -1129,13 +1127,13 @@ impl Shared {
         Ok(Some(hash))
     }
 
-    /// The identity pinned for `ep`: configured first, then the current
-    /// seed-name answers.
+    /// The identity pinned for `ep`: configured first, then by the seed
+    /// names' answers.
     fn pin(&self, ep: &SocketAddr) -> Option<Address> {
         self.pins
             .get(ep)
             .copied()
-            .or_else(|| self.seed_answers.lock().unwrap().pins.get(ep).copied())
+            .or_else(|| self.seed_names.lock().unwrap().pins.get(ep).copied())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -2827,8 +2825,17 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
         .iter()
         .filter(|k| **k == ConnKind::BlockRelay)
         .count();
-    let need_full = full < shared.config.target_outbound;
-    let need_block = block < shared.config.target_block_relay;
+    let (mut full_slots, mut block_slots) = (
+        shared.config.target_outbound,
+        shared.config.target_block_relay,
+    );
+    // A seeds-only node has no other peers to carry its transactions, so
+    // none of its links may be one for blocks only.
+    if shared.config.seeds_only {
+        full_slots += std::mem::take(&mut block_slots);
+    }
+    let need_full = full < full_slots;
+    let need_block = block < block_slots;
     if !need_full && !need_block {
         return None;
     }
@@ -2873,22 +2880,8 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     if Instant::now() < shared.seeds_from {
         return None;
     }
-    // Look names up only while a named seed isn't connected: a node with
-    // slots to spare would otherwise ask again every `seed_retry` for good.
-    let missing = |s: &SeedSpec| s.node_id.is_none_or(|id| !ex.node_ids.contains(&id));
-    if shared.config.seed_names.iter().any(missing) {
-        resolve_seed_names(shared);
-    }
     let mut candidates = shared.config.seeds.clone();
-    candidates.extend(
-        shared
-            .seed_answers
-            .lock()
-            .unwrap()
-            .candidates
-            .iter()
-            .copied(),
-    );
+    candidates.extend(named_candidates(shared, &ex));
     // One dial per identity at a time: a seed reachable at several
     // addresses (IPv6 and IPv4, say) is tried through one of them.
     let busy: HashSet<Address> = {
@@ -2913,67 +2906,123 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     None
 }
 
-/// One round of seed-name answers: dial candidates and the identity pins
-/// they imply, published together.
+/// What the seed names resolve to: replaced as a whole by each round of
+/// lookups.
 #[derive(Default)]
-struct SeedAnswers {
-    candidates: Vec<(SocketAddr, Option<Address>)>,
+struct SeedNames {
+    /// Each name's addresses, in the order of [`NodeConfig::seed_names`].
+    answers: Vec<Vec<SocketAddr>>,
+    /// The identities those addresses are pinned to.
     pins: HashMap<SocketAddr, Address>,
+    /// When the last round ended.
+    asked: Option<Instant>,
+    /// Whether a round is running.
+    asking: bool,
 }
 
-/// Resolve the seed names in the background, if due (never yet, or
-/// `seed_retry` since the last time) and not already running. Each
-/// resolution replaces the last; a name that fails is logged and tried
-/// again next time.
-fn resolve_seed_names(shared: &Arc<Shared>) {
-    if shared.config.seed_names.is_empty() {
-        return;
+/// However short `seed_retry` is, a round's answers are good for this long:
+/// the maintenance loop takes up one of them each 200 ms.
+const MIN_SEED_ANSWER_AGE: Duration = Duration::from_secs(1);
+
+/// The dial candidates from the seed names: every address of each name
+/// whose seed isn't connected.
+///
+/// The names are looked up only while there is such a one, and again every
+/// `seed_retry`. Answers older than that give no candidates until a new
+/// lookup is over: a seed that was connected for days may have moved since,
+/// and dialling the address it had would show ours to whoever has it now.
+fn named_candidates(shared: &Arc<Shared>, ex: &Exclusions) -> Vec<(SocketAddr, Option<Address>)> {
+    let mut names = shared.seed_names.lock().unwrap();
+    // A name stands for one seed. Without its identity to go by, it is the
+    // one connected if any of its addresses is.
+    let missing: Vec<_> = shared
+        .config
+        .seed_names
+        .iter()
+        .zip(&names.answers)
+        .filter(|(spec, addrs)| match spec.node_id {
+            Some(id) => !ex.node_ids.contains(&id),
+            None => !addrs.iter().any(|a| ex.addrs.contains(a)),
+        })
+        .collect();
+    if missing.is_empty() {
+        return vec![];
     }
-    let mut last = shared.seed_resolved.lock().unwrap();
-    if last.is_some_and(|t| t.elapsed() < shared.config.seed_retry)
-        || shared.seed_resolving.swap(true, Ordering::SeqCst)
-    {
-        return;
+    let good_for = shared.config.seed_retry.max(MIN_SEED_ANSWER_AGE);
+    if names.asked.is_some_and(|t| t.elapsed() < good_for) {
+        return missing
+            .into_iter()
+            .flat_map(|(spec, addrs)| addrs.iter().map(|a| (*a, spec.node_id)))
+            .collect();
     }
-    *last = Some(Instant::now());
-    drop(last);
-    let sh = shared.clone();
-    thread::spawn(move || {
-        // Built from scratch from this round's answers: a pin derived from
-        // an address a name no longer resolves to is gone with it.
-        let mut answers = SeedAnswers::default();
-        for spec in &sh.config.seed_names {
-            match (sh.config.seed_resolver)(spec) {
-                Ok(addrs) => {
-                    for a in addrs {
-                        let ep = canonical_endpoint(a);
-                        if let Some(id) = spec.node_id {
-                            let taken = sh
-                                .pins
-                                .get(&ep)
-                                .or_else(|| answers.pins.get(&ep))
-                                .is_some_and(|p| *p != id);
-                            if taken {
-                                log!(
-                                    sh,
-                                    "seed {}: {ep} is pinned to another node; skipped",
-                                    spec.host
-                                );
-                                continue;
-                            }
-                            answers.pins.insert(ep, id);
-                        }
-                        if !answers.candidates.contains(&(ep, spec.node_id)) {
-                            answers.candidates.push((ep, spec.node_id));
-                        }
-                    }
+    if !std::mem::replace(&mut names.asking, true) {
+        let sh = shared.clone();
+        thread::spawn(move || look_up_seed_names(&sh));
+    }
+    vec![]
+}
+
+/// One round of lookups. A name with an answer gets the addresses in it
+/// (none, if the name is gone). A name without one, because DNS is down
+/// say, keeps those it had: the seed is most likely still there.
+fn look_up_seed_names(sh: &Shared) {
+    let specs = &sh.config.seed_names;
+    let found: Vec<_> = specs
+        .iter()
+        .map(|spec| (sh.config.seed_resolver)(spec))
+        .collect();
+    let last = sh.seed_names.lock().unwrap().answers.clone();
+    let mut answers = vec![vec![]; specs.len()];
+    // Built from scratch, so a pin derived from an address a name no longer
+    // has is gone with it. Names with an answer go first: an address that
+    // is another seed's now isn't kept for the seed that had it.
+    let mut pins: HashMap<SocketAddr, Address> = HashMap::new();
+    let (new, old): (Vec<usize>, Vec<usize>) = (0..specs.len()).partition(|i| found[*i].is_ok());
+    for i in new.into_iter().chain(old) {
+        let spec = &specs[i];
+        let addrs = match &found[i] {
+            Ok(addrs) => {
+                if addrs.is_empty() {
+                    log!(sh, "seed {}:{} has no address", spec.host, spec.port);
                 }
-                Err(e) => log!(sh, "seed {}:{} not resolved: {e}", spec.host, spec.port),
+                addrs
+            }
+            Err(e) => {
+                log!(
+                    sh,
+                    "seed {}:{} not resolved: {e} (it had {} address(es))",
+                    spec.host,
+                    spec.port,
+                    last[i].len()
+                );
+                &last[i]
+            }
+        };
+        for a in addrs {
+            let ep = canonical_endpoint(*a);
+            if let Some(id) = spec.node_id {
+                let pin = sh.pins.get(&ep).or_else(|| pins.get(&ep));
+                if pin.is_some_and(|p| *p != id) {
+                    log!(
+                        sh,
+                        "seed {}: {ep} is pinned to another node; skipped",
+                        spec.host
+                    );
+                    continue;
+                }
+                pins.insert(ep, id);
+            }
+            if !answers[i].contains(&ep) {
+                answers[i].push(ep);
             }
         }
-        *sh.seed_answers.lock().unwrap() = answers;
-        sh.seed_resolving.store(false, Ordering::SeqCst);
-    });
+    }
+    *sh.seed_names.lock().unwrap() = SeedNames {
+        answers,
+        pins,
+        asked: Some(Instant::now()),
+        asking: false,
+    };
 }
 
 /// Pick a new-table entry to test with a feeler, if none is running. A
@@ -3156,6 +3205,10 @@ impl Node {
             config.max_handshake_signatures,
         );
         let downloads = Downloads::new(config.block_wait, config.params.max_block_bytes);
+        let seed_names = SeedNames {
+            answers: vec![vec![]; config.seed_names.len()],
+            ..Default::default()
+        };
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -3189,9 +3242,7 @@ impl Node {
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             seeds_from,
-            seed_answers: Mutex::new(SeedAnswers::default()),
-            seed_resolved: Mutex::new(None),
-            seed_resolving: AtomicBool::new(false),
+            seed_names: Mutex::new(seed_names),
             pins,
             admission: handshake::Admission::new(),
             local_addr,

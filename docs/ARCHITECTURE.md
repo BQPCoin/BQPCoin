@@ -1909,12 +1909,17 @@ brackets, stored bare) is pinned at start. A **name** is resolved by the
 node only when it needs seeds and a named one isn't connected, in the
 background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
 start, or addresses that change, don't leave a node isolated until a
-restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
-is a candidate pinned to the seed's identity, each with its own retry, so
-a dead first answer doesn't block a live second one; one identity is
-dialled through one address at a time, and a second link to it would be
-refused as a duplicate anyway. The identity pins a name's answers imply
-are rebuilt from each round's answers and published with its
+restart. Answers older than that aren't dialled until the names have been
+looked up again: a seed that was connected for days may have moved, and
+dialling its old address would show the node's own to whoever has it now.
+A name that can't be looked up (DNS is down) keeps the addresses it had,
+as the seed is most likely still there. "No such name" is an answer, and
+leaves it none. **Every address** a name resolves to (several, or IPv6 and
+IPv4) is a candidate pinned to the seed's identity, each with its own
+retry, so a dead first answer doesn't block a live second one. One seed is
+dialled through one address at a time; one named without its identity
+counts as connected if any of its addresses is. The identity pins a name's
+answers imply are rebuilt from each round's answers and published with its
 candidates, so a pin leaves with the answer that produced it: when DNS
 moves one seed off an endpoint and another onto it, the new one's
 identity is accepted there. Configured pins (`--seed` IP literals) last
@@ -1955,7 +1960,8 @@ run with the same one keep taking each other's place.
 
 The operator's `--max-outbound N` (default 10) caps all of these
 persistent connections together: up to 2 of the N are block-relay-only,
-never more than half, and the rest are full-relay. With `--max-outbound 0`
+never more than half (and none on a seeds-only node, below), and the rest
+are full-relay. With `--max-outbound 0`
 the node makes no automatic connections at all, feelers included; manual
 `--connect` still works.
 
@@ -1970,16 +1976,21 @@ that only mines. The node
 * uses its seeds at once, without the fallback delay, and keeps a link to
   each of them (up to `--max-outbound`), even two in one network group. The
   one-per-group rule guards against addresses an attacker gossips, and here
-  every address is the operator's choice.
+  every address is the operator's choice;
+* makes all its links full-relay: it has no other peers to carry the
+  transactions that a block-relay-only link doesn't.
 
 Otherwise it is an ordinary peer, relaying blocks, transactions and other
 nodes' addresses, and its peers need not know of the option.
 
-Two limits. The seeds still see the address, and which blocks and
+Three limits. The seeds still see the address, and which blocks and
 transactions come from it first, and a dishonest one could publish either;
-only a VPN or the like hides the address from them too. And the node
-depends on them alone: if they are all down it has no peers, and if they
-collude they decide what it sees. It should have several.
+only a VPN or the like hides the address from them too. The node depends on
+them alone: if they are all down it has no peers, and if they collude they
+decide what it sees. It should have several. And a seed given by name is
+where DNS says it is or, while DNS is down, where it last was: if the seed
+has moved and that address is someone else's, they see the node's (see
+"Moving a seed" in docs/OPERATING.md).
 The CLI refuses the option without a seed, and with `--listen` or
 `--max-outbound 0`.
 

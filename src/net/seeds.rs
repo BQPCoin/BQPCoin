@@ -12,7 +12,8 @@
 //! given by name is resolved by the node when it needs seeds, and again
 //! every `NodeConfig::seed_retry`, so DNS that is down at start or
 //! addresses that change don't leave it isolated; every address a name
-//! resolves to is a candidate, pinned to the seed's identity.
+//! resolves to is a candidate, pinned to the seed's identity. A name that
+//! can't be looked up keeps the addresses it had.
 //! Seeds are the last resort: anchors from the previous run and the
 //! address book are dialled first, and a node that already knows peers
 //! waits [`NodeConfig::seed_fallback_delay`](super::node::NodeConfig)
@@ -93,19 +94,46 @@ impl SeedSpec {
 
     /// Every address the host resolves to, in the resolver's order,
     /// without repeats. All of them are dial candidates for this seed (a
-    /// name may have several, or both IPv6 and IPv4).
+    /// name may have several, or both IPv6 and IPv4). None if the answer is
+    /// that the name has no address; an error if there was no answer.
     pub fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
+        let found = match (self.host.as_str(), self.port).to_socket_addrs() {
+            Ok(found) => found,
+            Err(e) if says_no_address(&e) => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
         let mut out: Vec<SocketAddr> = vec![];
-        for a in (self.host.as_str(), self.port).to_socket_addrs()? {
+        for a in found {
             if !out.contains(&a) {
                 out.push(a);
             }
         }
-        if out.is_empty() {
-            return Err(std::io::Error::other("no address"));
-        }
         Ok(out)
     }
+}
+
+/// Whether a failed lookup is an answer all the same: that the name doesn't
+/// exist, or has no address. The other failures (no network, a resolver
+/// that fails or stays silent) say nothing about the name. The standard
+/// library gives them all one error kind, with the C library's text for
+/// what went wrong, so this goes by that text.
+#[cfg(target_os = "linux")]
+fn says_no_address(e: &std::io::Error) -> bool {
+    let e = e.to_string();
+    [libc::EAI_NONAME, libc::EAI_NODATA]
+        .into_iter()
+        .any(|code| {
+            // SAFETY: `gai_strerror` takes any code and returns a static,
+            // NUL-terminated string.
+            let text = unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(code)) };
+            e.ends_with(&*text.to_string_lossy())
+        })
+}
+
+/// Elsewhere a failed lookup is never taken for an answer.
+#[cfg(not(target_os = "linux"))]
+fn says_no_address(_: &std::io::Error) -> bool {
+    false
 }
 
 /// Parse a network's default seed list. A bad entry is a bug in the
@@ -201,12 +229,27 @@ mod tests {
     fn ipv6_seeds_resolve() {
         let s = SeedSpec::parse(&format!("{}@[::1]:9333", id().encode())).unwrap();
         assert_eq!(s.resolve().unwrap(), vec!["[::1]:9333".parse().unwrap()]);
-        assert!(
-            SeedSpec::parse("nonexistent.invalid:9333")
-                .unwrap()
-                .resolve()
-                .is_err()
-        );
+        // No such name: an answer without addresses, or no answer at all
+        // where this machine has no DNS.
+        let none = SeedSpec::parse("nonexistent.invalid:9333").unwrap();
+        assert!(none.resolve().map_or(true, |found| found.is_empty()));
+    }
+
+    /// "There is no such name" is an answer, unlike a lookup that got none
+    /// (glibc's texts, as the standard library reports them).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn no_such_name_is_an_answer_and_an_outage_is_not() {
+        let says_none = |text: &str| {
+            says_no_address(&std::io::Error::other(format!(
+                "failed to lookup address information: {text}"
+            )))
+        };
+        assert!(says_none("Name or service not known"));
+        assert!(says_none("No address associated with hostname"));
+        assert!(!says_none("Temporary failure in name resolution"));
+        assert!(!says_none("Non-recoverable failure in name resolution"));
+        assert!(!says_no_address(&std::io::Error::other("anything else")));
     }
 
     /// `--seed` replaces the defaults rather than adding to them, and

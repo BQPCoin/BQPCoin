@@ -111,7 +111,8 @@ USAGE:
 
     Peer discovery keeps up to --max-outbound (default 10) outbound peers:
     8 full-relay and 2 block-relay-only (block-relay-only peers are at most
-    half of N). It also makes a short feeler connection every 2 minutes.
+    half of N, and none with --seeds-only). It also makes a short feeler
+    connection every 2 minutes.
     --max-outbound 0 disables all automatic connections, feelers included.
     Peers are dialled from the address book with their identities pinned.
     --seed adds bootstrap peers; --connect dials a peer immediately. With

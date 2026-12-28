@@ -628,17 +628,29 @@ fn a_seed_at_two_addresses_is_connected_once() {
         format!("127.0.0.1:{port}").parse().unwrap(),
         format!("127.0.0.2:{port}").parse().unwrap(),
     ];
-    let a = node_with("seed-two-a", |c| {
-        c.target_outbound = 2;
-        c.seed_retry = Duration::from_millis(300);
-        named_seed(c, seed.node_id(), vec![Ok(addrs)]);
-    });
-    assert!(eventually(|| has_peer(&a, seed.node_id())));
-    std::thread::sleep(Duration::from_secs(2));
-    // Still exactly one link: no duplicate, and no ban (which would have
-    // dropped it).
-    assert_eq!(a.peers().len(), 1);
-    assert_eq!(seed.peers().len(), 1);
+    for pinned in [true, false] {
+        let a = node_with(&format!("seed-two-a-{pinned}"), |c| {
+            c.target_outbound = 2;
+            c.seed_retry = Duration::from_millis(300);
+            named_seed(c, seed.node_id(), vec![Ok(addrs.clone())]);
+            if !pinned {
+                c.seed_names[0].node_id = None;
+            }
+        });
+        assert!(eventually(|| has_peer(&a, seed.node_id())));
+        assert!(eventually(|| has_peer(&seed, a.node_id())));
+        let link = seed.peers()[0].id;
+        std::thread::sleep(Duration::from_secs(2));
+        // Still exactly one link, and the same: no duplicate, and no ban
+        // (which would have dropped it).
+        assert_eq!(a.peers().len(), 1);
+        assert_eq!(
+            seed.peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [link]
+        );
+        drop(a);
+        assert!(eventually(|| seed.peers().is_empty()));
+    }
 }
 
 /// A seed name, its identity, and its resolver's answers in turn.
@@ -703,6 +715,64 @@ fn a_seed_endpoint_handed_to_another_seed_follows_the_answers() {
         eventually(|| has_peer(&n, sb.node_id())),
         "B at X, once A's old pin is gone"
     );
+}
+
+/// The same, but A's name gives no answer any more. A keeps the address it
+/// had only as long as no other seed's name has it.
+#[test]
+fn a_seeds_last_address_gives_way_to_a_newer_answer() {
+    let sb = node("seed-kept-b");
+    let x = sb.local_addr().unwrap();
+    let gone = identity("seed-kept-a").address();
+    let n = node_with("seed-kept-n", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        seed_names(
+            c,
+            vec![
+                ("a.test", gone, vec![Some(vec![x]), None]),
+                ("b.test", sb.node_id(), vec![None, Some(vec![x])]),
+            ],
+        );
+    });
+    assert!(eventually(|| has_peer(&n, sb.node_id())), "B at X");
+}
+
+/// A seed whose name gives no answer (DNS is down) is dialled where it
+/// was. One whose name has no address any more is not.
+#[test]
+fn a_seed_keeps_its_address_while_its_name_gives_no_answer() {
+    use std::sync::atomic::Ordering;
+    let down = Err(std::io::Error::other("DNS is down"));
+    for (kind, then) in [("no-answer", down), ("no-address", Ok(vec![]))] {
+        let keeps = then.is_err();
+        let seed = node(&format!("seed-last-{kind}"));
+        let ep = seed.local_addr().unwrap();
+        let mut calls = None;
+        let n = node_with(&format!("seed-last-n-{kind}"), |c| {
+            c.seeds_only = true;
+            c.listen = None;
+            c.set_max_outbound(10);
+            c.seed_retry = Duration::from_millis(300);
+            calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep]), then]));
+        });
+        let calls = calls.unwrap();
+        assert!(eventually(|| has_peer(&seed, n.node_id())));
+        // Longer than an answer is good for.
+        std::thread::sleep(Duration::from_millis(1500));
+        let before = calls.load(Ordering::SeqCst);
+        seed.disconnect(seed.peers()[0].id);
+        if keeps {
+            assert!(eventually(|| has_peer(&seed, n.node_id())), "{kind}");
+            assert!(calls.load(Ordering::SeqCst) > before, "after a lookup");
+        } else {
+            assert!(
+                eventually(|| calls.load(Ordering::SeqCst) > before + 1),
+                "{kind}"
+            );
+            assert!(seed.peers().is_empty() && n.peers().is_empty(), "{kind}");
+        }
+    }
 }
 
 /// A configured (literal) pin wins over a seed name on a real conflict:
@@ -899,7 +969,9 @@ fn a_seeds_only_node_stays_linked_to_every_seed() {
     let n = node_with("so-link", |c| {
         c.seeds_only = true;
         c.listen = None;
-        c.set_max_outbound(10);
+        // No more than seeds. Another node would make one of these links
+        // block-relay-only, which carries no transactions.
+        c.set_max_outbound(2);
         c.outbound_netgroup_diversity = true; // as on a public network
         c.seed_retry = Duration::from_millis(300);
         c.seeds = [&s1, &s2]
@@ -953,32 +1025,92 @@ fn a_seeds_only_node_stays_linked_to_every_seed() {
 #[test]
 fn a_seed_name_is_looked_up_only_while_its_seed_is_missing() {
     use std::sync::atomic::Ordering;
-    let seed = node("so-names-seed");
-    let ep = seed.local_addr().unwrap();
-    let mut calls = None;
-    let n = node_with("so-names", |c| {
+    for pinned in [true, false] {
+        let seed = node(&format!("so-names-seed-{pinned}"));
+        let ep = seed.local_addr().unwrap();
+        let mut calls = None;
+        let n = node_with(&format!("so-names-{pinned}"), |c| {
+            c.seeds_only = true;
+            c.listen = None;
+            c.set_max_outbound(10);
+            c.seed_retry = Duration::from_millis(300);
+            calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep])]));
+            if !pinned {
+                c.seed_names[0].node_id = None;
+            }
+        });
+        let calls = calls.unwrap();
+        assert!(eventually(|| has_peer(&n, seed.node_id())));
+        // One that was already under way may still be counted.
+        std::thread::sleep(Duration::from_millis(300));
+        let before = calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "connected: no lookups (pinned: {pinned})"
+        );
+        drop(seed);
+        assert!(
+            eventually(|| calls.load(Ordering::SeqCst) > before + 1),
+            "missing: looked up again, and again (pinned: {pinned})"
+        );
+    }
+}
+
+/// A seed moved while a node was linked to it for long: whoever has its old
+/// address by now shouldn't see the node's. When the link drops, the node
+/// waits for the name's new answer, however long that takes, and dials only
+/// that. Meanwhile it still dials a seed given by address.
+#[test]
+fn a_seeds_old_address_is_not_dialled_before_its_name_is_looked_up_again() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering, mpsc};
+    // One identity at two addresses: the seed before its move, and after.
+    let (old, new) = (node("so-moved"), node("so-moved"));
+    let fixed = node("so-fixed");
+    let (from, to) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+    // Lookups answer `from` before the move. After it they report that they
+    // were asked, and answer `to` only once `answer` is dropped.
+    let moved = Arc::new(AtomicBool::new(false));
+    let (asked, was_asked) = mpsc::channel();
+    let (answer, held) = mpsc::channel::<()>();
+    let (has_moved, held) = (moved.clone(), Mutex::new(held));
+    let n = node_with("so-moved-n", |c| {
         c.seeds_only = true;
         c.listen = None;
         c.set_max_outbound(10);
         c.seed_retry = Duration::from_millis(300);
-        calls = Some(named_seed(c, seed.node_id(), vec![Ok(vec![ep])]));
+        c.seeds = vec![(fixed.local_addr().unwrap(), Some(fixed.node_id()))];
+        c.seed_names = vec![SeedSpec {
+            node_id: Some(old.node_id()),
+            host: "seed.test".into(),
+            port: 1,
+        }];
+        c.seed_resolver = Arc::new(move |_| {
+            if !has_moved.load(Ordering::SeqCst) {
+                return Ok(vec![from]);
+            }
+            let _ = asked.send(());
+            let _ = held.lock().unwrap().recv();
+            Ok(vec![to])
+        });
     });
-    let calls = calls.unwrap();
-    assert!(eventually(|| has_peer(&n, seed.node_id())));
-    // One that was already under way may still be counted.
-    std::thread::sleep(Duration::from_millis(300));
-    let before = calls.load(Ordering::SeqCst);
+    let linked = |s: &Node| has_peer(s, n.node_id());
+    assert!(eventually(|| linked(&old) && linked(&fixed)));
+    // Longer than an answer is good for.
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        before,
-        "connected: no lookups"
-    );
-    drop(seed);
-    assert!(
-        eventually(|| calls.load(Ordering::SeqCst) > before + 1),
-        "missing: looked up again, and again"
-    );
+    moved.store(true, Ordering::SeqCst);
+    for s in [&old, &fixed] {
+        s.disconnect(s.peers()[0].id);
+    }
+    was_asked.recv_timeout(SHORT_WAIT).expect("looked up again");
+    assert!(eventually(|| linked(&fixed)), "given by address");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!linked(&old) && !linked(&new), "still waiting");
+    drop(answer);
+    assert!(eventually(|| linked(&new)), "at its new address");
+    assert!(!linked(&old), "never again at the old one");
 }
 
 /// What a seed tells whoever asks: the address of a peer that others can
