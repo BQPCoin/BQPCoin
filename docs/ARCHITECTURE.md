@@ -1909,9 +1909,13 @@ brackets, stored bare) is pinned at start. A **name** is resolved by the
 node only when it needs seeds and a named one isn't connected, in the
 background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
 start, or addresses that change, don't leave a node isolated until a
-restart. Answers older than that aren't dialled until the names have been
-looked up again: a seed that was connected for days may have moved, and
-dialling its old address would show the node's own to whoever has it now.
+restart. Each name is looked up on its own, so a slow one holds up no other.
+The exception is an address that two names have: the first of them keeps it
+until its own next lookup is over.
+An answer is good for those 60 s from the end of its own lookup, and an
+older one isn't dialled until the name has been looked up again: a seed that
+was connected for days may have moved, and dialling its old address would
+show the node's own to whoever has it now.
 A name that can't be looked up (DNS is down) keeps the addresses it had,
 as the seed is most likely still there, except on a seeds-only node
 (below). "No such name" is an answer, and leaves it none.
@@ -1919,14 +1923,16 @@ as the seed is most likely still there, except on a seeds-only node
 IPv4) is a candidate pinned to the seed's identity, each with its own
 retry, so a dead first answer doesn't block a live second one. One seed is
 dialled through one address at a time; one named without its identity
-counts as connected if any of its addresses is. The identity pins a name's
-answers imply are rebuilt from each round's answers and published with its
-candidates, so a pin leaves with the answer that produced it: when DNS
-moves one seed off an endpoint and another onto it, the new one's
-identity is accepted there. Configured pins (`--seed` IP literals) last
-for the life of the configuration and win over DNS-derived ones; a name
-resolving to an endpoint pinned to another node has that answer skipped. Which list the node uses (`seeds::choose`,
-unit-tested with a non-empty default list):
+counts as connected if any of its addresses is. The identity pins that the
+answers imply are rebuilt each time a name has been looked up, so a pin
+leaves with the answer that produced it: when DNS moves one seed off an
+endpoint and another onto it, the new one's identity is accepted there.
+Configured pins (`--seed` IP literals) last for the life of the
+configuration and win over DNS-derived ones; a name resolving to an endpoint
+pinned to another node has that answer skipped.
+
+Which list the node uses (`seeds::choose`, unit-tested with a non-empty
+default list):
 * no `--seed`: the network's defaults;
 * any `--seed`: those only, replacing the defaults;
 * `--no-default-seeds`: none (with `--connect` and `--max-outbound 0`, a
@@ -1982,9 +1988,9 @@ that only mines. The node
   `--connect` peer. It never dials an address it learned, so it uses no
   anchors, address book or feelers: whoever it dials sees its address;
 * dials a seed given by name only on a fresh DNS answer, for `seed_retry`
-  (60 s) after the lookup. While DNS is down it dials none of them: a seed
-  that has moved may have left its old address to somebody else, who would
-  see the node's;
+  (60 s) after that name's lookup. While DNS is down it dials none of them: a
+  seed that has moved may have left its old address to somebody else, who
+  would see the node's;
 * uses its seeds at once, without the fallback delay, and keeps a link to
   each of them (up to `--max-outbound`), even two in one network group. The
   one-per-group rule guards against addresses an attacker gossips, and here

@@ -892,6 +892,72 @@ fn a_seeds_expired_address_is_dialled_only_by_an_ordinary_node_without_an_answer
     });
 }
 
+/// Each seed name is looked up on its own, and its answer ages on its own.
+/// While one name's lookup hangs, a seed whose name has an answer is dialled
+/// all the same. When the slow lookup ends at last, that doesn't make the
+/// other name's expired answer good again: it is looked up first.
+#[test]
+fn a_slow_seed_name_holds_up_no_other_and_renews_no_answer() {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering, mpsc};
+    // One identity at two addresses: a seed before its move, and after.
+    let (old, new) = (node("slow-moved"), node("slow-moved"));
+    let other = node("slow-other");
+    let [from, to, other_at] = [&old, &new, &other].map(|s| s.local_addr().unwrap());
+    // Lookups of `slow.test` answer once `slow` is dropped, and even then
+    // each takes longer than an answer is good for. The first one of
+    // `moved.test` answers `from` at once, and later ones `to`, once `later`
+    // is dropped. They report that they were asked.
+    let (slow, slow_held) = mpsc::channel::<()>();
+    let (later, later_held) = mpsc::channel::<()>();
+    let (asked, was_asked) = mpsc::channel();
+    let (slow_held, later_held) = (Mutex::new(slow_held), Mutex::new(later_held));
+    let first = AtomicBool::new(true);
+    let n = node_with("slow-n", |c| {
+        c.seeds_only = true;
+        c.listen = None;
+        c.set_max_outbound(10);
+        c.seed_retry = Duration::from_millis(300);
+        c.seed_names = [("slow.test", &other), ("moved.test", &old)]
+            .map(|(host, seed)| SeedSpec {
+                node_id: Some(seed.node_id()),
+                host: host.into(),
+                port: 1,
+            })
+            .to_vec();
+        c.seed_resolver = Arc::new(move |s: &SeedSpec| {
+            if s.host == "slow.test" {
+                let _ = slow_held.lock().unwrap().recv();
+                std::thread::sleep(Duration::from_millis(1500));
+                return Ok(vec![other_at]);
+            }
+            if first.swap(false, Ordering::SeqCst) {
+                return Ok(vec![from]);
+            }
+            let _ = asked.send(());
+            let _ = later_held.lock().unwrap().recv();
+            Ok(vec![to])
+        });
+    });
+    let linked = |s: &Node| has_peer(s, n.node_id());
+    assert!(eventually(|| linked(&old)), "not held up by the slow name");
+    // Longer than an answer is good for.
+    std::thread::sleep(Duration::from_millis(1500));
+    old.disconnect(old.peers()[0].id);
+    was_asked.recv_timeout(SHORT_WAIT).expect("looked up again");
+    drop(slow);
+    assert!(eventually(|| linked(&other)), "the slow name's seed");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !linked(&old),
+        "an expired answer isn't renewed by another's"
+    );
+    assert!(!linked(&new), "still waiting");
+    drop(later);
+    assert!(eventually(|| linked(&new)), "at its new address");
+    assert!(!linked(&old), "never again at the old one");
+}
+
 /// While one seed's name gives no answer, a seeds-only node goes on with
 /// the seeds it can still find: those given by address, and names that do
 /// have an answer.
