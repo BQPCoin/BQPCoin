@@ -200,23 +200,25 @@ fn a_node_that_comes_back_replaces_its_dead_link() {
     );
 }
 
-/// Two nodes that dial each other at once have each registered their own
-/// dial when the other's arrives, so that isn't a sign that the peer lost
-/// the link: it is refused. Once the link we dialled is older than a
-/// handshake may take, it is, and the peer's own link takes over.
-#[test]
-fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
-    let limit = Duration::from_secs(6);
-    let a = node_with("cross-a", |c| c.handshake_timeout = limit);
-    // The peer `a` dials: it answers the handshake and is never heard again.
-    let peer = identity("cross-b");
+/// Have `a` dial a peer that answers the handshake and is never heard again.
+/// Returns the link's number in `a`, when it was made, and the peer's end.
+fn dial_silent_peer(
+    a: &Node,
+    tag: &str,
+) -> (
+    u64,
+    std::time::Instant,
+    (TcpStream, bqpcoin::net::handshake::Established),
+) {
+    let me = identity(tag);
+    let id = me.address();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let silent = std::thread::spawn(move || {
         let params = Params::regtest();
         let (mut s, _) = listener.accept().unwrap();
         let cfg = HandshakeConfig {
-            identity: &identity("cross-b"),
+            identity: &me,
             chain_id: params.network_id(),
             identity_scheme: params.p2p_identity_scheme,
             puzzle_bits: params.p2p_puzzle_bits,
@@ -225,9 +227,20 @@ fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
         let est = handshake::respond(&mut s, &cfg).unwrap();
         (s, est)
     });
-    let old = a.connect(at, Some(peer.address())).unwrap().id;
-    let dialled = std::time::Instant::now();
-    let _silent = silent.join().unwrap();
+    let link = a.connect(at, Some(id)).unwrap().id;
+    let made = std::time::Instant::now();
+    (link, made, silent.join().unwrap())
+}
+
+/// Two nodes that dial each other at once have each registered their own
+/// dial when the other's arrives, so that isn't a sign that the peer lost
+/// the link: it is refused. Once the link we dialled is older than a
+/// handshake may take, it is, and the peer's own link takes over.
+#[test]
+fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
+    let limit = Duration::from_secs(6);
+    let a = node_with("cross-a", |c| c.handshake_timeout = limit);
+    let (old, dialled, _silent) = dial_silent_peer(&a, "cross-b");
 
     let b = node("cross-b");
     connect(&b, &a);
@@ -241,6 +254,55 @@ fn a_link_we_dialled_is_replaced_only_when_the_dials_cannot_have_crossed() {
         "taken in place of a's own"
     );
     assert_eq!((a.peers().len(), b.peers().len()), (1, 1));
+}
+
+/// A peer that comes back in place of a link we dialled needs an inbound
+/// slot, as any newcomer does. If none is free it evicts the peer that a
+/// newcomer would, or is refused if all are protected. Its dead link is
+/// closed in both cases.
+#[test]
+fn a_link_in_place_of_one_we_dialled_needs_an_inbound_slot() {
+    let limit = Duration::from_secs(6);
+    // Of two peers in one network group, the older is protected.
+    for (slots, admitted) in [(2, true), (1, false)] {
+        let a = node_with(&format!("slot-a-{slots}"), |c| {
+            c.handshake_timeout = limit;
+            c.max_inbound = slots;
+        });
+        let tag = format!("slot-b-{slots}");
+        let (old, dialled, _silent) = dial_silent_peer(&a, &tag);
+        let others: Vec<Node> = (0..slots)
+            .map(|i| {
+                let peer = node(&format!("slot-c-{slots}-{i}"));
+                connect(&peer, &a);
+                assert!(eventually(|| has_peer(&a, peer.node_id())));
+                peer
+            })
+            .collect();
+        std::thread::sleep(limit.saturating_sub(dialled.elapsed()));
+
+        let b = node(&tag);
+        connect(&b, &a);
+        assert!(
+            eventually(|| a.peers().iter().all(|p| p.id != old)),
+            "the dead link is closed (admitted: {admitted})"
+        );
+        if admitted {
+            assert!(has_peer(&a, b.node_id()), "in a slot of its own");
+        } else {
+            assert!(eventually(|| b.peers().is_empty()), "refused");
+        }
+        let kept: Vec<bool> = others.iter().map(|p| has_peer(&a, p.node_id())).collect();
+        assert_eq!(
+            kept,
+            if admitted {
+                vec![true, false]
+            } else {
+                vec![true]
+            }
+        );
+        assert_eq!(a.peers().len(), slots, "and never one too many");
+    }
 }
 
 /// A raw client completes the handshake, then sends a header that passes

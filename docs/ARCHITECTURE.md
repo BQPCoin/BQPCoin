@@ -1950,14 +1950,21 @@ dials an address or identity it is already connected to, or itself.
 already linked to drops the new link itself, before sending its `Version`.
 So when a `Version` arrives on an inbound link from an identity the node
 already lists, that peer has lost the listed link (a power cut, a change of
-network) and the close never got through. The new link takes the old one's
-place, and nobody is evicted for it. Versions up to 0.1.0-rc.1 refuse it
-instead, until the old link times out: up to 5 minutes, in which a peer
-that knows no others is alone. The exception is two nodes that dial each
-other at once, since each has registered its own link by then: while a link
-the node dialled is younger than the handshake timeout, an inbound one from
-that peer is refused. An identity belongs to one node at a time: two that
-run with the same one keep taking each other's place.
+network) and the close never got through. The node closes that link and
+admits the new one as it would any other. If the old link was inbound, that
+leaves its slot free, and nobody is evicted. If the node had dialled it, the
+new one needs an inbound slot of its own. When all are taken, it evicts a
+peer as any newcomer does ("Inbound eviction" below), or is refused if all
+are protected.
+
+Versions up to 0.1.0-rc.1 refuse the new link instead, until the old one
+times out: up to 5 minutes, in which a peer that knows no others is alone.
+
+The exception is two nodes that dial each other at once, since each has
+registered its own link by then: while a link the node dialled is younger
+than the handshake timeout, an inbound one from that peer is refused. An
+identity belongs to one node at a time: two that run with the same one keep
+taking each other's place.
 
 The operator's `--max-outbound N` (default 10) caps all of these
 persistent connections together: up to 2 of the N are block-relay-only,

@@ -2396,8 +2396,7 @@ fn run_peer(
         // it has registered, and we wait for an inbound peer's. So if one
         // we already list gets here, it has given its old link up: it lost
         // power, or its network changed, and we never saw the link close.
-        // The new link replaces it, or the peer would be refused until the
-        // old one timed out.
+        // We close it now, or the peer would be refused until it timed out.
         //
         // The exception is two nodes that dial each other at once: each has
         // registered its own dial when the other's arrives. The old link is
@@ -2412,11 +2411,20 @@ fn run_peer(
             return Err(NodeError::AlreadyConnected(identity));
         }
         let old = old.map(|p| p.info.id);
+        if let Some(p) = old.and_then(|id| peers.remove(&id)) {
+            let _ = p.stream.shutdown(Shutdown::Both);
+            log!(
+                shared,
+                "peer {} ({}) connected again, from {addr}: old link closed",
+                p.info.id,
+                p.info.addr
+            );
+        }
+        // Then the new link is admitted like any other. If the old one was
+        // inbound, that leaves its slot free. If we had dialled it, the new
+        // one needs a slot that another peer may have to give up.
         if inbound {
-            let inbound_now = peers
-                .values()
-                .filter(|p| p.info.inbound && Some(p.info.id) != old)
-                .count();
+            let inbound_now = peers.values().filter(|p| p.info.inbound).count();
             if inbound_now >= shared.config.max_inbound {
                 // Full: this newcomer has completed a handshake (paid for
                 // the puzzle and a signature), so it may displace an
@@ -2445,15 +2453,6 @@ fn run_peer(
                     }
                 }
             }
-        }
-        if let Some(p) = old.and_then(|id| peers.remove(&id)) {
-            let _ = p.stream.shutdown(Shutdown::Both);
-            log!(
-                shared,
-                "peer {} ({}) connected again, from {addr}: old link closed",
-                p.info.id,
-                p.info.addr
-            );
         }
         peers.insert(
             id,
