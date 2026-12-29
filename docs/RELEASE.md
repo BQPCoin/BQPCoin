@@ -107,7 +107,8 @@ the draft:
   mainnet launch release the hosts ran the candidate commit the launch
   builds on, not this build: the report asks for the candidate's report
   and `scripts/launch_commit.py check-diff CANDIDATE COMMIT` passing
-  (docs/LAUNCH.md).
+  (docs/LAUNCH.md). `v0.1.0-rc.2` alone is published without this
+  rehearsal ([ROADMAP.md](ROADMAP.md), "Private trial").
 * **Independent rebuild.** Someone other than CI ran
   `scripts/reproducible_build.sh --check` at the release commit with the
   release toolchain, on the same architecture, and got the same SHA-256.

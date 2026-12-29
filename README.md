@@ -365,8 +365,10 @@ a node at least one peer: `--seed NODEID@HOST:PORT`
 ([docs/OPERATING.md](docs/OPERATING.md), "Run").
 
 It is the build for the permanent testnet's private trial
-([docs/ROADMAP.md](docs/ROADMAP.md)). The consensus rules are those of
-0.1.0-rc.1, so the two run on one network. New since then:
+([docs/ROADMAP.md](docs/ROADMAP.md)), and the hosted rehearsal that
+[docs/RELEASE.md](docs/RELEASE.md) asks for has not been run on it. The
+consensus rules are those of 0.1.0-rc.1, so the two run on one network.
+New since then:
 
 * a minimum relay fee, and block templates that take the best-paying of
   three selections;

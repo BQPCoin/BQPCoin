@@ -20,6 +20,12 @@ a cost model, and a separate review of verification and settlement.
    and move the testnet installer's pin to it. The installer is pinned to
    `v0.1.0-rc.1`, which has neither `--seeds-only` nor the relay fee, and
    no pause for a miner without peers.
+
+   This candidate is published without the hosted rehearsal, and its
+   release notes leave that box unticked. It is for this trial only: nobody
+   outside is invited yet, and the trial runs the build on real servers for
+   longer than the rehearsal does. The next release needs the rehearsal
+   again, before any seed address is published.
 2. Follow the
    [permanent testnet runbook](https://github.com/BQPCoin/testnet#the-permanent-testnet)
    for three permanent seeds. Verify identities and reachability before
