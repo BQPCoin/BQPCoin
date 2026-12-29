@@ -609,6 +609,15 @@ fn still_waits(n: &Node, step: &str) {
     assert_eq!(n.mining_status(), (false, Some(3)), "{step}");
 }
 
+/// It waits no longer, sooner than it would have given up, and mines its 3
+/// blocks.
+fn goes_on(n: &Node, limit: Duration) {
+    let t = Instant::now();
+    assert!(eventually(|| !n.mining_isolated()));
+    assert!(t.elapsed() < limit / 2, "it hasn't given up waiting");
+    assert!(eventually(|| n.mining_paused()));
+}
+
 /// A peer that is behind and says it has no more doesn't end the wait while
 /// another one is sending a longer chain, not between two pages of it
 /// either.
@@ -648,10 +657,8 @@ fn a_peer_that_is_behind_does_not_end_the_wait() {
     ahead.is_asked_for_headers();
     assert_eq!(n.tip().0, 4);
     still_waits(&n, "there may be a third page");
-    let t = Instant::now();
     ahead.has_no_more();
-    assert!(eventually(|| n.mining_paused()));
-    assert!(t.elapsed() < limit / 2, "it hasn't given up waiting");
+    goes_on(&n, limit);
     assert_eq!((n.tip().0, n.mining_blocks_left()), (7, Some(0)));
     let theirs = theirs.last().unwrap().hash();
     n.with_state(|s| assert_eq!(s.chain.block_at(4).unwrap().hash(), theirs));
@@ -721,10 +728,8 @@ fn a_peer_that_had_finished_is_not_waited_for_again() {
     second.say(Message::Block(theirs[2].clone()));
     second.is_asked_for_headers();
     still_waits(&n, "the second may have more");
-    let t = Instant::now();
     second.has_no_more();
-    assert!(eventually(|| n.mining_paused()));
-    assert!(t.elapsed() < limit / 2, "it hasn't given up on the first");
+    goes_on(&n, limit);
 }
 
 /// A full page of headers is seldom the last one, also when none of them
@@ -746,10 +751,8 @@ fn after_a_full_page_there_may_be_another() {
     behind.is_asked_for_headers();
     behind.has_no_more();
     still_waits(&n, "there may be another page");
-    let t = Instant::now();
     full.has_no_more();
-    assert!(eventually(|| n.mining_paused()));
-    assert!(t.elapsed() < limit / 2, "it hasn't given up waiting");
+    goes_on(&n, limit);
 }
 
 /// Checking a page of headers takes a while. Another peer that has no more
@@ -918,7 +921,9 @@ fn silent_peers_do_not_stop_the_miner() {
     assert!(back.elapsed() >= limit, "it waited for an answer first");
     let (height, waited) = (n.tip().0, n.mining_stats().isolated);
     std::thread::sleep(3 * limit);
-    assert_eq!(n.mining_stats().isolated, waited);
+    // Not the same to the microsecond: it says that it no longer waits just
+    // before it stops counting the time.
+    assert!(n.mining_stats().isolated < waited + limit);
     assert!(n.tip().0 > height + 1, "it mines on");
     assert_eq!(n.peers().len(), 1, "and the peer is still there");
 }
