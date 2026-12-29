@@ -475,3 +475,40 @@ fn pooled_outputs_do_not_fund_other_candidates() {
     );
     assert_eq!(pool.len(), 1);
 }
+
+/// The small payment wins on fee per physical byte. The larger payment
+/// wins on fee per virtual byte. Only one can stay in either arrival order.
+#[test]
+fn eviction_prices_the_signature_slot_but_frees_physical_bytes() {
+    use bqpcoin::mempool::{TRIAL_RELAY_RATE, virtual_bytes};
+
+    let d = dir("rates");
+    let small =
+        Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &d.join("signing-state"))
+            .unwrap();
+    let large = Wallet::from_seed([2; 64], FAST);
+    let mut chain = Chain::new(Params::regtest());
+    for address in [small.primary_address(), large.primary_address(), payee()] {
+        extend(&mut chain, vec![], address);
+    }
+    let a = small.pay(&chain, payee(), COIN, 3_000).unwrap();
+    let b = large.pay(&chain, payee(), COIN, 10_000).unwrap();
+    assert_eq!(a.one_time_nullifiers().len(), 1);
+    let (x, y) = (a.serialized_size(), b.serialized_size());
+    let price = |n| virtual_bytes(n, 1, chain.params()).unwrap();
+    assert!(3 * y > 10 * x);
+    assert!(3 * price(y) < 10 * price(x));
+    for reverse in [false, true] {
+        let mut pool = Mempool::with_limits(y, TRIAL_RELAY_RATE);
+        if !reverse {
+            pool.add(a.clone(), &mut chain).unwrap();
+            assert_eq!(pool.bytes(), x);
+        }
+        pool.add(b.clone(), &mut chain).unwrap();
+        assert_eq!(pool.add(a.clone(), &mut chain), Err(MempoolError::Full));
+        assert_eq!(pool.bytes(), y);
+        assert!(pool.contains(&b.txid()));
+        assert!(!pool.holds_nullifier(&a.one_time_nullifiers()[0]));
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}

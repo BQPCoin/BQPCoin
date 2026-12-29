@@ -287,6 +287,8 @@ pub struct NodeConfig {
     pub send_stall_timeout: Duration,
     /// The mempool's byte budget.
     pub mempool_max_bytes: usize,
+    /// Local minimum base units per 1,000 virtual bytes, including reload.
+    pub min_relay_rate: crate::tx::Amount,
     /// How often a local miner rebuilds its template at the latest
     /// (default [`TEMPLATE_REFRESH`]).
     pub template_refresh: Duration,
@@ -335,6 +337,7 @@ impl NodeConfig {
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
+            min_relay_rate: 0,
             template_refresh: TEMPLATE_REFRESH,
             cache_caps: crate::chain::CacheCaps::DEFAULT,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
@@ -3247,7 +3250,7 @@ impl Node {
             }
             None => (AddrBook::new(accept_private), vec![]),
         };
-        let mempool_max_bytes = config.mempool_max_bytes;
+        let mempool = Mempool::with_limits(config.mempool_max_bytes, config.min_relay_rate);
         // Seeds are a fallback only for a node that would dial what it knows.
         let seeds_from = if config.seeds_only || (book.is_empty() && anchors.is_empty()) {
             Instant::now()
@@ -3266,10 +3269,7 @@ impl Node {
         let shared = Arc::new(Shared {
             config,
             node_id,
-            state: Mutex::new(State::new(
-                chain,
-                Mempool::with_max_bytes(mempool_max_bytes),
-            )),
+            state: Mutex::new(State::new(chain, mempool)),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
             banned: Mutex::new(HashMap::new()),

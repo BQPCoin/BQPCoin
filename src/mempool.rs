@@ -37,7 +37,8 @@ pub fn virtual_bytes(bytes: usize, signatures: usize, params: &crate::Params) ->
         return None;
     }
     let budget = crate::miner::template_budget(params);
-    let charge = (signatures as u128 * budget as u128).div_ceil(params.max_block_signatures as u128);
+    let charge =
+        (signatures as u128 * budget as u128).div_ceil(params.max_block_signatures as u128);
     Some(bytes.max(charge as usize))
 }
 
@@ -282,7 +283,9 @@ impl Mempool {
         let signatures = tx.signature_count();
         let vbytes = virtual_bytes(size, signatures, chain.params())
             .ok_or(MempoolError::Invalid(ChainError::TooManySignatures))?;
-        let checks = chain.prepare_transaction(&tx).map_err(MempoolError::Invalid)?;
+        let checks = chain
+            .prepare_transaction(&tx)
+            .map_err(MempoolError::Invalid)?;
         let required = minimum_fee(self.relay_rate, vbytes);
         if (checks.fee as u128) < required {
             return Err(MempoolError::BelowRelayFee {

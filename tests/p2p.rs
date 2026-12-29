@@ -105,6 +105,39 @@ fn transactions_and_blocks_relay() {
 }
 
 #[test]
+fn different_relay_floors_still_agree_on_blocks() {
+    use bqpcoin::mempool::{MempoolError, TRIAL_RELAY_RATE};
+
+    let a = node("free");
+    let b = node_with("priced", |c| c.min_relay_rate = TRIAL_RELAY_RATE);
+    connect(&b, &a);
+    let alice = Wallet::from_seed([3; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 4, alice.primary_address());
+    assert!(same_tip(&b, a.tip()));
+    let free = a
+        .with_state(|s| alice.pay(&s.chain, reward(), COIN, 0))
+        .unwrap();
+    assert!(matches!(
+        b.submit_tx(free.clone()),
+        Err(MempoolError::BelowRelayFee { paid: 0, .. })
+    ));
+    let free_id = a.submit_tx(free).unwrap();
+    let paid = a
+        .with_state(|s| {
+            let pending = |op: &OutPoint| s.mempool.spends(op);
+            alice.pay_excluding(&s.chain, &pending, reward(), COIN, 10_000)
+        })
+        .unwrap();
+    let paid_id = a.submit_tx(paid).unwrap();
+    assert!(b.wait_until(WAIT, |s| s.mempool.contains(&paid_id)));
+    assert!(!b.with_state(|s| s.mempool.contains(&free_id)));
+    let block = a.mine_block(reward()).unwrap();
+    assert!(same_tip(&b, (5, block)));
+    assert!(b.with_state(|s| s.mempool.is_empty()));
+    assert_eq!(b.peers().len(), 1);
+}
+
+#[test]
 fn blocks_propagate_over_multiple_hops() {
     let a = node("a4");
     let b = node("b4");
