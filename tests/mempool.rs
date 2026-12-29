@@ -403,6 +403,7 @@ fn relay_prices_the_whole_transaction_and_rounds_up() {
         (2_294, 2, 16_380, 4_095),
         (17_618, 2, 17_618, 4_405),
         (32_942, 2, 32_942, 8_236),
+        // No signatures: a claim. (Every policy clause needs one.)
         (101, 0, 101, 26),
     ] {
         assert_eq!(virtual_bytes(bytes, sigs, &p), Some(expected));

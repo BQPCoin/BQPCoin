@@ -31,7 +31,7 @@ pub const TRIAL_RELAY_RATE: Amount = 250;
 
 /// Price a whole transaction against both template limits. A transaction
 /// within the signature budget has a signature charge no larger than the
-/// byte budget. A zero-signature policy path only pays for bytes.
+/// byte budget. Without any signature, as a claim, it pays for its bytes.
 pub fn virtual_bytes(bytes: usize, signatures: usize, params: &crate::Params) -> Option<usize> {
     Room::of(params).virtual_bytes(bytes, signatures)
 }

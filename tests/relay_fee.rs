@@ -339,7 +339,7 @@ fn a_policy_spend_is_held_to_the_fee_before_anyone_signs() {
     };
     let both = Descriptor {
         policy: keys(2, &[&ka, &kb]),
-        origins: [(ka.clone(), oa.clone()), (kb.clone(), ob)].into(),
+        origins: [(ka.clone(), oa), (kb.clone(), ob)].into(),
     };
     let (kc, oc) = Wallet::from_seed([3; 64], FAST).new_policy_key().unwrap();
     let two_of_three = Descriptor {

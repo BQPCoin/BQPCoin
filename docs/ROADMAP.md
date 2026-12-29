@@ -15,17 +15,25 @@ a cost model, and a separate review of verification and settlement.
 
 ## Private trial
 
-1. Use a reviewed build including #53–#56. Follow the
+1. Release a candidate that includes #53–#57 ([RELEASE.md](RELEASE.md)),
+   and move the testnet installer's pin to it. The installer is pinned to
+   `v0.1.0-rc.1`, which has neither `--seeds-only` nor the relay fee.
+2. Follow the
    [permanent testnet runbook](https://github.com/BQPCoin/testnet#the-permanent-testnet)
    for three permanent seeds. Verify identities and reachability before
-   configuring the home miner with `--seeds-only`.
-2. Run privately for two weeks. Record the build, uptime, tip agreement,
-   restarts and recovery from a disconnected miner. Confirm that the sole
-   miner can keep the chain moving with connected, non-mining peers.
-3. Exercise the relay policy below before publishing seed addresses.
+   connecting a miner with `--seeds-only`.
+3. Run privately for two weeks. Record the build, uptime, tip agreement,
+   restarts and recovery from a disconnected miner. Confirm that mining
+   carries on while none of the connected peers mine.
+4. Exercise the relay policy below before publishing seed addresses.
    Compare upgraded nodes and a permissive node. Require agreement on
    blocks despite different pool contents. Keep the testnet announcement
    separate from mainnet qualification in [LAUNCH.md](LAUNCH.md).
+5. Settle the public relay rate before publishing seed addresses, from
+   what the trial measures and from what it would cost to fill the chain
+   on purpose. The trial's rate is too low for that: a full block pays
+   0.042 BQP, so 25 GB of blocks, about 10 days of full ones, cost about
+   63 BQP. (No relay fee keeps miners from filling their own blocks.)
 
 ## 57 · Relay fees, eviction and block templates
 
@@ -40,7 +48,8 @@ s its structural signature count. Derive both budgets from active parameters.
 Start the trial at 250 base units per 1,000 virtual bytes. Make the rate
 local and configurable, including zero for regtest. Today's B is 16,773,120
 and S is 2,048, or 8,190 bytes per signature. Price the whole transaction
-once, including change. Zero-signature spends pay for their bytes.
+once, including change. A transaction without signatures pays for its
+bytes. Only a claim has none, since every policy clause needs a key.
 
 * Reject below-floor payments before signature and proof verification.
   Report the required fee locally. Do not penalize the sending peer.
@@ -62,6 +71,9 @@ once, including change. Zero-signature spends pay for their bytes.
   the state lock. Recheck the tip and winning (txid, sequence) pairs
   before copying transactions. Bound retries under churn and preserve the
   coinbase-only fallback when reconciliation fails.
+* Deferred: remembering refusals. A node downloads a refused payment again
+  from each peer that announces it, but a record by txid could suppress the
+  same payment with a smaller, valid witness until the next block.
 
 ### Evidence before enabling the trial default
 
@@ -81,14 +93,17 @@ once, including change. Zero-signature spends pay for their bytes.
 * Run formatting, lint, debug and release tests and consensus vectors.
   Enable the default only when wallet and relay behavior agree.
 
+What came of it is in [ARCHITECTURE.md](ARCHITECTURE.md) §5a, "Relay fees"
+and "Local mining".
+
 ## 58 · Optional isolation pause and local telemetry
 
-Default off. For the private miner, trial a 600-second continuous absence
-of established peers using a monotonic clock. Block silence alone never
+Default off. In the private trial, use a 600-second continuous absence
+of established peers on a monotonic clock. Block silence alone never
 pauses mining. After an isolation pause, resume when a peer reconnects
 and synchronization completes. Preserve operator pause, shutdown and the
 remaining requested block count. Test brief drops, reconnect while behind,
-manual pause during isolation and a connected sole miner.
+manual pause during isolation and connected peers that don't mine.
 
 Keep counters local. Track evaluations, active and isolated time, template
 refreshes, abandoned work, blocks found and accepted, fees, and both budget
