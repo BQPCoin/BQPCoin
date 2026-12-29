@@ -1894,11 +1894,12 @@ Sources, in order:
    block-relay-only slots first.
 2. The address book: tried or new with equal probability, skipping retry
    backoff (doubling from 60 s).
-3. Seeds, retried every 60 s, and only as a fallback: a node that
-   starts knowing peers (anchors or address-book entries) leaves them
-   alone for `NodeConfig::seed_fallback_delay` (30 s), so a restart
-   doesn't lean on them; a node that starts knowing none (a new data
-   directory) uses them at once.
+3. Seed endpoints, with at least 60 s between dial attempts to the same
+   endpoint, and only as a fallback: a node that starts knowing peers
+   (anchors or address-book entries) leaves them alone for
+   `NodeConfig::seed_fallback_delay` (30 s), so a restart doesn't lean on
+   them; a node that starts knowing none (a new data directory) uses them
+   at once.
 
 **Seeds** (`src/net/seeds.rs`). Each network's default list is
 `Params::default_seeds`, P2P-only (not in the consensus digest, so it can
