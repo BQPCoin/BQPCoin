@@ -333,6 +333,25 @@ as above, and start it with the same options. That is all a release with
 the same consensus rules needs. A release that changes them says so in
 its notes, and is a coordinated switch instead (below).
 
+**0.1.0-rc.1 to 0.1.0-rc.2.** The rules are the same. Both versions run on
+one network, and each opens a data directory the other has used, wallet and
+one-time signing state included. What to know first:
+
+* **Upgrade the nodes that pay.** Payments of a 0.1.0-rc.1 node can get
+  stuck in two ways, and nothing tells the payer:
+  * Its wallet pays 10,000 base units for any payment. Nodes of 0.1.0-rc.2
+    ask for more ("Run", above), and so don't pass it on, if it carries more
+    than four one-time signatures, two SLH-DSA-192s ones or one SLH-DSA-256s
+    one.
+  * After a restart the node first goes back to two of its last peers, over
+    links that carry blocks only. Its payments stay with it until it finds
+    another peer. A 0.1.0-rc.2 node waits 30 seconds for one and then uses
+    one of those two.
+* **Let cheap payments confirm before upgrading.** A pending payment that
+  pays less than the fee is dropped when the node starts again, and its
+  coins count as spendable. Another node may still hold it and confirm it
+  later, so paying again from other coins can pay twice.
+
 ### Consensus upgrades
 
 A node's chain database is bound to the consensus rules it was created

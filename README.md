@@ -357,12 +357,27 @@ crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery, and a wallet with an
 encrypted wallet file, a JSON-RPC interface and command-line clients.
 
-The first testnet release candidate is **0.1.0-rc.1**, for the public
+The current testnet release candidate is **0.1.0-rc.2**, for the public
 testnet only: Linux binaries for x86-64 and ARM64, with consensus rules
 version 10. It covers running a node, its wallet and its miner. BTC claims
 are disabled, and mainnet is not launched. It has no default seeds, so give
 a node at least one peer: `--seed NODEID@HOST:PORT`
 ([docs/OPERATING.md](docs/OPERATING.md), "Run").
+
+It is the build for the permanent testnet's private trial
+([docs/ROADMAP.md](docs/ROADMAP.md)). The consensus rules are those of
+0.1.0-rc.1, so the two run on one network. New since then:
+
+* a minimum relay fee, and block templates that take the best-paying of
+  three selections;
+* `--seeds-only`, for a node whose address other nodes shouldn't pass on,
+  and safer handling of seeds given by DNS name;
+* a node that comes back replaces its dead link at once, and its payments
+  get out even if it finds only the last peers it had;
+* `--pause-mining-if-isolated`, and counters of what the miner does.
+
+[docs/OPERATING.md](docs/OPERATING.md), "Upgrading", says what to know
+before replacing 0.1.0-rc.1.
 
 The seed plumbing exists (identity-pinned default seeds, used only as a
 fallback), but the lists are empty: mainnet's until launch nodes exist, the
