@@ -142,6 +142,35 @@ pub enum ClaimToolError {
     Prove(crate::stark::StarkError),
 }
 
+/// The most a node that asks `rate` ([`crate::mempool::minimum_fee`]) can
+/// want for a claim of `c` (one of `entries`) paid to `to`. The proof
+/// commits to the fee, so the fee is settled before the proof and its size
+/// exist: this counts the longest proof a claim may have.
+pub fn largest_claim_fee(
+    rate: Amount,
+    entries: &[SnapshotEntry],
+    c: &Claimable,
+    to: Address,
+) -> u128 {
+    let unproven = Transaction {
+        version: crate::tx::CLAIM_TX_VERSION,
+        inputs: vec![],
+        outputs: vec![TxOut {
+            value: c.entry.value,
+            address: to,
+        }],
+        lock_time: 0,
+        claim: Some(crate::tx::Claim {
+            entry: c.entry,
+            variant: c.variant,
+            path: snapshot_proof(entries, c.index),
+            proof: vec![],
+        }),
+    };
+    let longest = crate::params::DEFAULT_MAX_CLAIM_PROOF_BYTES;
+    crate::mempool::minimum_fee(rate, unproven.serialized_size_with([longest]))
+}
+
 /// Prove the claim transaction for one of `claims`' entries (of
 /// `entries`, whose root must be `snapshot_root_expected`), paying its
 /// value less `fee` to `to`.

@@ -59,7 +59,7 @@ USAGE:
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
-                   [--min-chain-work N]
+                   [--min-chain-work N] [--min-relay-rate N]
     bqpcoin import-chain --from OLD_DB --datadir DIR [--network regtest|test|test-rehearsal|main]
                    (after a consensus upgrade whose rules still accept the old chain:
                    rebuild DIR/chain.redb from a database the previous release wrote,
@@ -89,7 +89,9 @@ USAGE:
 
     AMOUNT and --fee N say their unit: coins as a decimal or with bqp (1.5,
     2.0, 2bqp), or base units with base (2000base; 1 coin = 100000000).
-    A bare whole number such as 2 is refused as ambiguous. P is a partial
+    A bare whole number such as 2 is refused as ambiguous. A --fee is paid
+    as given, or refused if the node asks for more. Without one, the fee is
+    10,000 base units, or what the node asks if that is more. P is a partial
     transaction: hex, @FILE, or - for stdin. INPUTS is JSON
     [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON [[\"ADDRESS\", N], ...]
     with N in base units. Secrets are never arguments: a restored
@@ -136,6 +138,12 @@ USAGE:
     PoW evaluations, as getinfo's chain_work), it downloads blocks only from
     a peer whose headers prove at least N. The default is the release's
     (bqpcoin params); 0 turns it off.
+
+    --min-relay-rate N: what a transaction must pay for this node to relay
+    and mine it, in base units per 1,000 bytes. It counts as at least 8,190
+    bytes for each signature, an equal share of a block. The default is 250,
+    or 0 (no minimum) on regtest. This is only the node's own policy: a
+    block with cheaper transactions is still valid.
 
     Networks: regtest (local, trivial PoW), test (the public testnet:
     mainnet's rules under its own name, genesis and port 19333; BTC claims
@@ -1766,6 +1774,7 @@ fn run_node(args: &[String]) {
     let mut local_peers = false;
     let mut utxo_cache_mib: Option<usize> = None;
     let mut min_chain_work: Option<u128> = None;
+    let mut min_relay_rate: Option<bqpcoin::Amount> = None;
     let mut it = args.iter();
     // Every option but the repeatable --connect and --seed may be given
     // once: a second value would silently replace the first.
@@ -1800,6 +1809,14 @@ fn run_node(args: &[String]) {
             "--min-chain-work" => {
                 min_chain_work = Some(val().parse().unwrap_or_else(|_| {
                     arg_error("node: --min-chain-work takes a whole number of PoW evaluations")
+                }))
+            }
+            "--min-relay-rate" => {
+                min_relay_rate = Some(val().parse().unwrap_or_else(|_| {
+                    arg_error(
+                        "node: --min-relay-rate takes a whole number of base units \
+                         (per 1,000 bytes)",
+                    )
                 }))
             }
             _ => usage(),
@@ -1891,6 +1908,9 @@ fn run_node(args: &[String]) {
     }
     if let Some(w) = min_chain_work {
         cfg.min_chain_work = w;
+    }
+    if let Some(rate) = min_relay_rate {
+        cfg.min_relay_rate = rate;
     }
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);
@@ -2498,11 +2518,8 @@ mod client {
         ))
         .unwrap_or_else(|| die("not a WIF or hex secp256k1 private key"));
         let to = Address::decode(&need("--to")).unwrap_or_else(|| die("--to: not an address"));
-        let fee = a
-            .flags
-            .get("--fee")
-            .map(|f| amount(f))
-            .unwrap_or(rpc::DEFAULT_FEE);
+        let given = a.flags.get("--fee").map(|f| amount(f));
+        let rate = info["min_relay_rate"].as_u64().unwrap_or(0);
         // The file must be the node's snapshot before anything is
         // interpreted: skipping an entry as claimed or below the fee means
         // nothing for a different snapshot.
@@ -2551,12 +2568,23 @@ mod client {
                 eprintln!("{name}: a pending transaction claims it, skipped");
                 continue;
             }
+            let most = largest_claim_fee(rate, &entries, cl, to);
+            let fee = given.unwrap_or_else(|| {
+                let most = Amount::try_from(most).unwrap_or(Amount::MAX);
+                most.max(rpc::DEFAULT_FEE)
+            });
             if cl.entry.value <= fee {
                 eprintln!(
                     "{name}: worth {} base units, no more than the fee: skipped",
                     cl.entry.value
                 );
                 continue;
+            }
+            if (fee as u128) < most {
+                eprintln!(
+                    "{name}: a fee of {fee} base units may turn out too low: the node asks for \
+                     up to {most}, depending on the size of the proof"
+                );
             }
             eprintln!("{name}: proving ({} base units)...", cl.entry.value);
             let tx = match build_claim(&chain_id, &root, &entries, cl, &k, to, fee) {

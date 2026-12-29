@@ -1,7 +1,8 @@
-//! The command line end to end: a node with its RPC and a regtest
-//! snapshot, driven by the wallet, send, rpc and claim subcommands.
+//! The command line end to end: a node with its RPC, a relay fee and a
+//! regtest snapshot, driven by the wallet, send, rpc and claim subcommands.
 
-use bqpcoin::claim_tool::encode_snapshot;
+use bqpcoin::claim_tool::{claimable, encode_snapshot, largest_claim_fee};
+use bqpcoin::mempool::TRIAL_RELAY_RATE;
 use bqpcoin::snapshot::{BtcOutPoint, SnapshotOutput, build_snapshot, outputs_of_key};
 use bqpcoin::stark::secp256k1;
 use bqpcoin::*;
@@ -151,7 +152,8 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let snapshot =
         std::env::temp_dir().join(format!("bqpcoin-cli-{}.snap", u64::from_le_bytes(rnd)));
     std::fs::write(&snapshot, encode_snapshot(&entries)).unwrap();
-    let node = start(&dir.join("node"), &snapshot, &[]);
+    let rate = TRIAL_RELAY_RATE.to_string();
+    let node = start(&dir.join("node"), &snapshot, &["--min-relay-rate", &rate]);
 
     let created = node.json(&["wallet", "create"]);
     assert_eq!(created["seed"].as_str().unwrap().len(), 128);
@@ -179,11 +181,18 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     node.cli(&["rpc", "generatetoaddress", "4", &addr]);
     let before: u64 = node.cli(&["wallet", "balance"]).parse().unwrap();
     assert!(before > 0);
-    // A payment, in coins with a decimal point.
+    // A payment, in coins with a decimal point. A fee below the node's is
+    // refused, naming one that will do.
     let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
         .address()
         .to_string();
-    let txid = node.cli(&["send", &payee, "1.5", "--fee", "2000base"]);
+    let refused = node.run(&["send", &payee, "1.5", "--fee", "2000base"], "");
+    assert!(!refused.status.success());
+    let report = String::from_utf8_lossy(&refused.stderr).to_string();
+    let (_, named) = report.split_once("asks for at least ").expect(&report);
+    let digits: String = named.chars().take_while(char::is_ascii_digit).collect();
+    let paid: u64 = digits.parse().unwrap();
+    let txid = node.cli(&["send", &payee, "1.5", "--fee", &format!("{paid}base")]);
     let pool = node.json(&["rpc", "getrawmempool"]);
     assert!(pool.as_array().unwrap().contains(&Value::String(txid)));
     // Claim all four outputs of the Bitcoin key to the wallet.
@@ -222,6 +231,12 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
         "{}",
         String::from_utf8_lossy(&mismatch.stderr)
     );
+    // Without --fee a claim pays enough for the longest proof there may be,
+    // since its fee is settled before it is proven.
+    let claims = claimable(&entries, &k).unwrap();
+    let to = Address::decode(&addr).unwrap();
+    let most = largest_claim_fee(TRIAL_RELAY_RATE, &entries, &claims[0], to) as u64;
+    assert!((390_000..400_000).contains(&most), "{most}");
     // One selected output first, as an interrupted run would leave it.
     // The first output's txid as a Bitcoin wallet prints it (reversed),
     // in upper case as some do.
@@ -237,8 +252,6 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
             snap,
             "--to",
             &addr,
-            "--fee",
-            "1000base",
             "--outpoint",
             &first.to_uppercase(),
         ],
@@ -256,7 +269,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
             "--to",
             &addr,
             "--fee",
-            "1000base",
+            "400000base",
         ],
         &format!("{WIF}\n"),
     );
@@ -276,6 +289,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
         "{report}"
     );
     assert!(report.contains("no more than the fee"), "{report}");
+    assert!(!report.contains("too low"), "{report}");
     assert_eq!(
         node.json(&["rpc", "getrawmempool"])
             .as_array()
@@ -286,8 +300,9 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     );
     node.cli(&["rpc", "generatetoaddress", "1", &payee]);
     let after: u64 = node.cli(&["wallet", "balance"]).parse().unwrap();
-    // Paid out 1.5 coins and 2,000 in fees; claimed 4 coins less 4,000.
-    assert_eq!(after, before - 150_000_000 - 2_000 + 4 * COIN - 4_000);
+    // Paid out 1.5 coins and the fee; claimed 4 coins less their fees.
+    let claimed = 4 * COIN - most - 3 * 400_000;
+    assert_eq!(after, before - 150_000_000 - paid + claimed);
     // Claiming again (the key from a file): everything is claimed, so
     // nothing is submitted.
     let key_file = dir.join("key");
@@ -317,7 +332,9 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     // address included.
     let seed = created["seed"].as_str().unwrap().to_string();
     let other = start(&dir.join("node2"), &snapshot, &["--connect", &node.p2p]);
-    let height = node.json(&["rpc", "getinfo"])["height"].clone();
+    let info = node.json(&["rpc", "getinfo"]);
+    assert_eq!(info["min_relay_rate"], TRIAL_RELAY_RATE);
+    let height = info["height"].clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while other.json(&["rpc", "getinfo"])["height"] != height {
         assert!(std::time::Instant::now() < deadline, "sync");
@@ -332,6 +349,15 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     other.cli_in(&["wallet", "restore"], &format!("{seed}\n"));
     let restored: u64 = other.cli(&["wallet", "balance"]).parse().unwrap();
     assert_eq!(restored, after);
+    // Regtest asks for no fee unless it is told to.
+    assert_eq!(other.json(&["rpc", "getinfo"])["min_relay_rate"], 0);
+    let lots = Command::new(BIN)
+        .args(["node", "--min-relay-rate", "lots"])
+        .output()
+        .unwrap();
+    assert_eq!(lots.status.code(), Some(2));
+    let report = String::from_utf8_lossy(&lots.stderr).to_string();
+    assert!(report.contains("takes a whole number"), "{report}");
     // Without the node's datadir there is no cookie.
     let lost = Command::new(BIN)
         .args([

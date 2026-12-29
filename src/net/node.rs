@@ -289,7 +289,11 @@ pub struct NodeConfig {
     pub send_stall_timeout: Duration,
     /// The mempool's byte budget.
     pub mempool_max_bytes: usize,
-    /// Local minimum base units per 1,000 virtual bytes, including reload.
+    /// What a transaction must pay to enter the pool (when it arrives, and
+    /// again on a reload or after a reorganisation), in base units per
+    /// 1,000 virtual bytes. This node's own policy: no block is held to it.
+    /// Defaults to [`crate::mempool::TRIAL_RELAY_RATE`], and to 0 on
+    /// regtest.
     pub min_relay_rate: crate::tx::Amount,
     /// How often a local miner rebuilds its template at the latest
     /// (default [`TEMPLATE_REFRESH`]).
@@ -339,7 +343,10 @@ impl NodeConfig {
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
-            min_relay_rate: 0,
+            min_relay_rate: match local {
+                true => 0,
+                false => crate::mempool::TRIAL_RELAY_RATE,
+            },
             template_refresh: TEMPLATE_REFRESH,
             cache_caps: crate::chain::CacheCaps::DEFAULT,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,

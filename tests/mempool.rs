@@ -217,7 +217,7 @@ fn a_bad_file_is_refused_whole() {
 /// whole budget, is refused.
 #[test]
 fn the_budget_evicts_the_lowest_fee_rates() {
-    let (mut chain, txs) = setup(4, |i| [2_000, 1_000, 3_000, 1_000][i]);
+    let (mut chain, txs) = setup(4, |i| [2_000, 1_000, 3_000, 2_000][i]);
     let size = txs[0].serialized_size();
     assert!(txs.iter().all(|t| t.serialized_size() == size));
     // Room for two.
@@ -230,7 +230,7 @@ fn the_budget_evicts_the_lowest_fee_rates() {
     assert!(!pool.contains(&txs[1].txid()));
     assert!(pool.contains(&txs[0].txid()) && pool.contains(&txs[2].txid()));
     assert_eq!(pool.bytes(), 2 * size);
-    // Another 1,000 beats nothing in the pool.
+    // Another 2,000 beats nothing in the pool.
     assert_eq!(
         pool.add(txs[3].clone(), &mut chain),
         Err(MempoolError::Full)
@@ -511,4 +511,71 @@ fn eviction_prices_the_signature_slot_but_frees_physical_bytes() {
         assert!(!pool.holds_nullifier(&a.one_time_nullifiers()[0]));
     }
     std::fs::remove_dir_all(d).unwrap();
+}
+
+/// With two payments in a full pool, the one that pays less for each virtual
+/// byte goes, though it pays more for each physical one.
+#[test]
+fn a_full_pool_evicts_the_lowest_virtual_rate_first() {
+    let d = dir("order");
+    let small = |n: &str| {
+        Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &d.join(n)).unwrap()
+    };
+    let (low, new) = (small("low"), small("new"));
+    let large = Wallet::from_seed([2; 64], FAST);
+    let mut chain = Chain::new(Params::regtest());
+    for w in [&low, &new, &large] {
+        extend(&mut chain, vec![], w.primary_address());
+    }
+    extend(&mut chain, vec![], payee());
+    let [low, new] =
+        [(low, 3_000), (new, 4_000)].map(|(w, fee)| w.pay(&chain, payee(), COIN, fee).unwrap());
+    let large = large.pay(&chain, payee(), COIN, 10_000).unwrap();
+    let mut pool = Mempool::with_max_bytes(low.serialized_size() + large.serialized_size());
+    pool.add(low.clone(), &mut chain).unwrap();
+    pool.add(large.clone(), &mut chain).unwrap();
+    pool.add(new.clone(), &mut chain).unwrap();
+    assert!(!pool.contains(&low.txid()));
+    assert!(pool.contains(&large.txid()) && pool.contains(&new.txid()));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// Of two payments that pay the same rate, the one with the lower ID goes,
+/// whichever came first.
+#[test]
+fn equal_rates_are_evicted_in_a_fixed_order() {
+    let (mut chain, txs) = setup(3, |i| [1_000, 1_000, 2_000][i]);
+    let first = txs[0].txid().min(txs[1].txid());
+    for [a, b] in [[0, 1], [1, 0]] {
+        let mut pool = Mempool::with_max_bytes(2 * txs[0].serialized_size());
+        for i in [a, b, 2] {
+            pool.add(txs[i].clone(), &mut chain).unwrap();
+        }
+        assert_eq!(pool.len(), 2);
+        assert!(!pool.contains(&first) && pool.contains(&txs[2].txid()));
+    }
+}
+
+/// A payment that had to wait for the chain is held to the fee when it is
+/// due, like any other, and isn't kept once refused.
+#[test]
+fn a_deferred_payment_meets_the_relay_fee_when_it_is_due() {
+    use bqpcoin::mempool::TRIAL_RELAY_RATE;
+
+    let (ready, txs) = setup(2, |i| [0, 10_000][i]);
+    // The same chain, before the coins the two spend have matured.
+    let mut chain = Chain::new(Params::regtest());
+    let mut pool = Mempool::with_limits(1 << 20, TRIAL_RELAY_RATE);
+    let mut deferred = Deferred::default();
+    for tx in &txs {
+        let e = pool.add(tx.clone(), &mut chain).unwrap_err();
+        assert!(Deferred::is_height_dependent(&e), "{e:?}");
+        deferred.defer(tx.clone(), 0);
+    }
+    for height in 1..=ready.height() {
+        let block = ready.block_at(height).unwrap().clone();
+        chain.submit_block(block, None).unwrap();
+    }
+    assert_eq!(deferred.retry(&mut chain, &mut pool), vec![txs[1].txid()]);
+    assert_eq!((pool.len(), deferred.len()), (1, 0));
 }

@@ -24,7 +24,9 @@ use std::path::Path;
 /// The pool's default byte budget.
 pub const DEFAULT_MAX_BYTES: usize = 300 * 1024 * 1024;
 
-/// Proposed private trial rate in base units per 1,000 virtual bytes.
+/// What a node of a public network asks by default, in base units per
+/// 1,000 virtual bytes: the private trial's rate, to be settled again
+/// before the testnet is announced (docs/ROADMAP.md).
 pub const TRIAL_RELAY_RATE: Amount = 250;
 
 /// Price a whole transaction against both template limits. A transaction
