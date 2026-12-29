@@ -226,13 +226,13 @@ pub struct NodeConfig {
     pub seeds: Vec<(SocketAddr, Option<Address>)>,
     /// Bootstrap peers given by name. The node resolves them, each on its
     /// own, when it needs seeds and one of these isn't connected, and again
-    /// every `seed_retry` while that lasts, so DNS that is down at start, or
-    /// addresses that change, don't leave it isolated. Every address a name
-    /// resolves to (several, or IPv6 and IPv4) is a candidate, pinned to the
-    /// seed's identity; one seed is dialled through one address at a time.
-    /// An answer older than `seed_retry` isn't dialled until the name has
-    /// been looked up again. If that gives no answer the name keeps its last
-    /// one, except on a seeds-only node.
+    /// (after `seed_retry` at the soonest) while that lasts, so DNS that is
+    /// down at start, or addresses that change, don't leave it isolated.
+    /// Every address a name resolves to (several, or IPv6 and IPv4) is a
+    /// candidate, pinned to the seed's identity; one seed is dialled through
+    /// one address at a time. An answer older than `seed_retry` isn't dialled
+    /// until the name has been looked up again. If that gives no answer the
+    /// name keeps its last one, except on a seeds-only node.
     pub seed_names: Vec<SeedSpec>,
     /// How soon a seed address is dialled again, and a seed name resolved
     /// again (a name, no sooner than a second).
@@ -2917,8 +2917,10 @@ struct SeedNames {
 }
 
 /// What one seed name resolves to. Each is looked up on its own, and its
-/// answer ages on its own: a slow lookup holds up no other name, and its end
-/// makes no other's answer look newer than it is.
+/// answer ages on its own: the end of a slow lookup makes no other's answer
+/// look newer than it is. Nor does a slow lookup hold up another name, unless
+/// that one waits for one of the [`MAX_SEED_LOOKUPS`] places, or for an
+/// address that the slow one has (see [`SeedNames::assign`]).
 #[derive(Clone, Default)]
 struct SeedName {
     /// Its addresses, by its last answer.
@@ -2974,9 +2976,10 @@ const MAX_SEED_LOOKUPS: usize = 16;
 /// The dial candidates from the seed names: every address of each name
 /// whose seed isn't connected.
 ///
-/// The names are looked up only while there is such a one, and again every
-/// `seed_retry`, at most [`MAX_SEED_LOOKUPS`] at once. Those that have
-/// waited longest go first, so that in a long list each gets its turn.
+/// The names are looked up only while there is such a one, each again after
+/// `seed_retry` at the soonest, and at most [`MAX_SEED_LOOKUPS`] at once. The
+/// rest wait for one of those lookups to end. Those that have waited longest
+/// go first, so that in a long list each gets its turn.
 ///
 /// An answer older than `seed_retry` gives no candidates until the
 /// name's next lookup is over: a seed that was connected for days may have
