@@ -350,6 +350,16 @@ mod tests {
         assert_eq!((best.strategy, best.fees), (Strategy::FeePerByte, 50));
         let none = choose(&[], mainnet());
         assert_eq!((none.picked.len(), none.fees), (0, 0));
+        // Of equal payments, the lowest IDs go in, whenever they arrived.
+        let mut ids: Vec<Hash512> = pool.iter().map(|e| e.txid).collect();
+        ids.sort();
+        assert_ne!(ids[0], pool[0].txid);
+        let room = Room {
+            bytes: 2_000,
+            ..mainnet()
+        };
+        let picked = choose(&pool, room).picked;
+        assert!(picked.iter().map(|e| e.txid).eq(ids[..2].iter().copied()));
     }
 
     /// Every pool of up to 11 random transactions against the best of all

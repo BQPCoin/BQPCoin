@@ -297,6 +297,30 @@ fn a_fee_counts_the_leaves_that_are_left() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A given fee is refused for the coins it takes. An automatic one may pass
+/// over a coin whose key has no leaves left, take one that signs cheaply
+/// instead, and pay less: the refusal doesn't name that.
+#[test]
+fn a_refusal_names_more_than_was_offered() {
+    let d = dir("named");
+    let path = d.join("state");
+    let mut w = trial(Wallet::generate_with_signing_state(HYBRID, &path).unwrap());
+    let (used_up, fresh) = (w.primary_address(), w.new_address().unwrap());
+    exhaust(&SigningState::open(&path).unwrap(), w.primary_key_id(), 0);
+    let outputs = [coins(fresh, &[COIN_VALUE, 179]), coins(used_up, &[180])];
+    let chain = paying(outputs.concat());
+    let (amount, offered) = (COIN_VALUE - 4_100, 4_200);
+    let (paid, required) = refused(w.pay(&chain, payee(), amount, offered));
+    assert_eq!(paid, offered);
+    assert!((4_300..4_500).contains(&required), "{required}");
+    let automatic = Fee::AtLeast(offered);
+    let tx = w
+        .pay_with_fee(&chain, &|_| false, payee(), amount, automatic)
+        .unwrap();
+    assert_eq!((shape(&tx), fee(&chain, &tx)), ((2, 2), offered));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A policy spend is held to the fee before anyone signs it: when it is
 /// started, with every signature at its longest, and by each signer, with
 /// their own signatures as they will be. An offline signer isn't told of a
@@ -317,6 +341,14 @@ fn a_policy_spend_is_held_to_the_fee_before_anyone_signs() {
         policy: keys(2, &[&ka, &kb]),
         origins: [(ka.clone(), oa.clone()), (kb.clone(), ob)].into(),
     };
+    let (kc, oc) = Wallet::from_seed([3; 64], FAST).new_policy_key().unwrap();
+    let two_of_three = Descriptor {
+        policy: keys(2, &[&ka, &kb, &kc]),
+        origins: [both.origins.clone(), [(kc.clone(), oc)].into()]
+            .into_iter()
+            .flatten()
+            .collect(),
+    };
     let alone = Descriptor {
         policy: keys(1, &[&ka]),
         origins: [(ka.clone(), oa)].into(),
@@ -324,9 +356,9 @@ fn a_policy_spend_is_held_to_the_fee_before_anyone_signs() {
     let shared = a.import_descriptor(&both).unwrap();
     b.import_descriptor(&both).unwrap();
     let own = a.import_descriptor(&alone).unwrap();
-    let mut outputs = coins(shared, &[COIN_VALUE]);
-    outputs.extend(coins(own, &[COIN_VALUE]));
-    let mut chain = paying(outputs);
+    let any_two = a.import_descriptor(&two_of_three).unwrap();
+    let outputs = [shared, own, any_two].map(|to| coins(to, &[COIN_VALUE]));
+    let mut chain = paying(outputs.concat());
     let coin = |a: &Wallet, address| {
         let mut coins = a.policy_coins(&chain).unwrap().into_iter();
         coins
@@ -334,7 +366,7 @@ fn a_policy_spend_is_held_to_the_fee_before_anyone_signs() {
             .unwrap()
             .outpoint
     };
-    let (shared, own) = (coin(&a, shared), coin(&a, own));
+    let [shared, own, any_two] = [shared, own, any_two].map(|to| coin(&a, to));
     let start = |w: &Wallet, chain: &Chain, fee| {
         let outputs = coins(payee(), &[COIN_VALUE - fee]);
         w.start_policy_spend(chain, &[(shared, 0)], outputs)
@@ -381,6 +413,24 @@ fn a_policy_spend_is_held_to_the_fee_before_anyone_signs() {
     assert_eq!(file(), after_one, "a refusal used a leaf");
     assert_eq!(received.signatures_missing(0), 2);
     assert_eq!(offline.sign_partial(&chain, &mut received), Ok(1));
+
+    // With any two of three keys, the first to sign can't know how long the
+    // other signature will be. The last one knows exactly.
+    offline.import_descriptor(&two_of_three).unwrap();
+    let signed_last = |chain: &Chain, fee| {
+        let outputs = coins(payee(), &[COIN_VALUE - fee]);
+        let ptx = offline.start_policy_spend(chain, &[(any_two, 0)], outputs);
+        let mut ptx = ptx.unwrap();
+        assert_eq!(offline.sign_partial(chain, &mut ptx), Ok(1));
+        a.sign_partial(chain, &mut ptx)?;
+        Ok(ptx.finalize().unwrap())
+    };
+    let required = asked(&chain, &signed_last(&chain, 10_000).unwrap());
+    assert!(required < 5_000, "{required}");
+    let short = required - 1;
+    assert_eq!(refused(signed_last(&chain, short)), (short, required));
+    let tx = signed_last(&chain, required).unwrap();
+    admitted(&mut chain, &tx);
 
     // Swept alone, with a fee of its own or the node's.
     let sweep = |chain: &Chain, fee| a.sweep_policy_with_fee(chain, own, payee(), fee);

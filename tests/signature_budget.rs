@@ -5,8 +5,11 @@
 //! so the cases are small.
 
 use bqpcoin::block::merkle_root;
-use bqpcoin::wallet::WalletError;
+use bqpcoin::descriptor::Descriptor;
+use bqpcoin::policy::{Clause, Condition, Policy};
+use bqpcoin::wallet::{Fee, WalletError};
 use bqpcoin::*;
+use std::collections::HashMap;
 
 const T0: u64 = 1_764_892_800;
 const BUDGET: usize = 3;
@@ -168,29 +171,55 @@ fn the_template_stays_within_the_budget() {
     assert!(block.txs.iter().map(|t| t.signature_count()).sum::<usize>() <= BUDGET);
 }
 
+const FOUR: WalletError = WalletError::TooManySignatures {
+    signatures: 4,
+    limit: BUDGET,
+};
+
 /// The wallet refuses a payment needing more inputs than the budget before
-/// it signs anything.
+/// it signs anything, also when its fee follows what the node asks.
 #[test]
 fn the_wallet_refuses_a_payment_over_the_budget() {
-    let (c, alice) = funded(4);
-    let e = alice
-        .pay(&c, wallet(2).primary_address(), 190 * COIN, 1000)
-        .unwrap_err();
-    assert!(
-        matches!(
-            e,
-            WalletError::TooManySignatures {
-                signatures: 4,
-                limit: 3
-            }
-        ),
-        "{e:?}"
-    );
+    let (c, mut alice) = funded(4);
+    let to = wallet(2).primary_address();
+    let e = alice.pay(&c, to, 190 * COIN, 1000).unwrap_err();
+    assert_eq!(e, FOUR);
     assert!(e.to_string().contains("more than a block's 3"), "{e}");
+    alice.set_relay_rate(bqpcoin::mempool::TRIAL_RELAY_RATE);
+    let fee = Fee::AtLeast(0);
+    let r = alice.pay_with_fee(&c, &|_| false, to, 190 * COIN, fee);
+    assert_eq!(r, Err(FOUR));
+    alice.set_relay_rate(0);
     // Within it, the same wallet pays.
     alice
         .pay(&c, wallet(2).primary_address(), 140 * COIN, 1000)
         .unwrap();
+}
+
+/// So does whoever starts a policy spend: two outputs that each need two
+/// signatures.
+#[test]
+fn a_policy_spend_over_the_budget_is_refused_at_its_start() {
+    let mut alice = wallet(1);
+    let origins: HashMap<_, _> = (0..2).map(|_| alice.new_policy_key().unwrap()).collect();
+    let keys = origins.keys().cloned().collect();
+    let policy = Policy::new(vec![Clause(vec![Condition::Keys { k: 2, keys }])]).unwrap();
+    let shared = alice
+        .import_descriptor(&Descriptor { policy, origins })
+        .unwrap();
+    let mut c = Chain::new(params());
+    for to in [[shared; 2], [wallet(9).primary_address(); 2]].concat() {
+        extend(&mut c, vec![], to);
+    }
+    let coins = alice.policy_coins(&c).unwrap();
+    let coins: Vec<_> = coins.iter().map(|coin| (coin.outpoint, 0)).collect();
+    let start = |coins| {
+        let address = wallet(2).primary_address();
+        let value = COIN;
+        alice.start_policy_spend(&c, coins, vec![TxOut { value, address }])
+    };
+    assert_eq!(start(&coins).unwrap_err(), FOUR);
+    assert_eq!(start(&coins[..1]).unwrap().signatures_missing(0), 2);
 }
 
 /// The production budget (2,048 on every network), at its boundary: a

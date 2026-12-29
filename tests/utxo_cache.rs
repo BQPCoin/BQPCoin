@@ -501,6 +501,8 @@ fn no_template_from_an_unreconciled_pool() {
     let mut st = State::new(c, Mempool::new());
     let id_a = st.mempool.add(pay_a.clone(), &mut st.chain).unwrap();
     let id_b = st.mempool.add(pay_b, &mut st.chain).unwrap();
+    let choice = st.template_snapshot().0.unwrap().choose();
+    assert_eq!(choice.picked.len(), 2);
     let blk = block_on(&st.chain, st.chain.tip(), vec![pay_a], a, 0);
     assert!(matches!(
         st.chain.submit_block(blk, None),
@@ -513,6 +515,8 @@ fn no_template_from_an_unreconciled_pool() {
     let time = next_time(&st.chain);
     let (tpl, _) = block_template(&mut st, a, time);
     assert_eq!(tpl.txs.len(), 1, "a template from an unreconciled pool");
+    let left = st.take_remaining(&choice).0.into_block(a, time);
+    assert_eq!(left.txs.len(), 1, "what is left of a choice from before");
     fail.store(false, Ordering::SeqCst);
     let (tpl, _) = block_template(&mut st, a, time);
     assert!(!st.unreconciled);
