@@ -27,6 +27,7 @@ jobs:
       - run: python3 scripts/launch_commit.py selftest
       - run: python3 scripts/hosted_plan.py selftest
       - run: python3 scripts/extract_kats.py selftest
+      - run: python3 scripts/mining_energy.py selftest
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
       - run: cargo test --locked
