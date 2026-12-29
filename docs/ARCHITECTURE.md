@@ -469,10 +469,12 @@ are clients of it.
   A request's head is read within a 16 KiB budget (each line bounded),
   and its body (at most 64 MiB, for hex claim proofs and partial
   transactions) only after authentication; at most 16 connections at
-  once. The **client** (`rpc::call`, so the CLI and any library caller)
-  refuses a non-loopback address before connecting: the cookie and
-  requests (passphrases, seeds) travel as plain HTTP, never off the
-  machine.
+  once. What a refused client goes on sending is dropped, for 2 seconds
+  and 128 MiB at most: closing at once would reset the connection, and
+  the client could see that instead of the answer. The **client**
+  (`rpc::call`, so the CLI and any library caller) refuses a
+  non-loopback address before connecting: the cookie and requests
+  (passphrases, seeds) travel as plain HTTP, never off the machine.
 * **The wallet file** (`src/wallet_file.rs`, `<datadir>/wallet.dat`):
   * a **public section** in the clear: scheme, wallet ID and fingerprint,
     derived public keys, tracked descriptors, the hashes of known
@@ -723,7 +725,8 @@ permissions, tampered sections, a secret section moved under another
 wallet, saving locked and unlocked, unlock checking the seed against the
 stored keys); `tests/rpc.rs` (the cookie, JSON-RPC errors, loopback only
 for the server and the client, an unauthenticated request answered
-without reading its body, the wallet's create/lock/unlock/relock/restart
+without waiting for its body, a refusal that reaches a client still
+sending, the wallet's create/lock/unlock/relock/restart
 cycle with a wrong passphrase unable to renew it, two payments before
 either confirms, the mainnet default scheme, a restore finding a later
 address's funds and spending them (and `keys` past the gap), a restore
