@@ -614,8 +614,10 @@ are clients of it.
   * without a fee, `send` and `sweeppolicy` pay 10,000 base units
     (`rpc::DEFAULT_FEE`), or what the node asks for that transaction if it
     is more. A given fee is paid as given: never raised, and refused
-    before anything is signed if the node asks for more
-    (`WalletError::BelowRelayFee` says how much);
+    before anything is signed if the node asks for more. The refusal
+    (`WalletError::BelowRelayFee`) names the least that will do when it is
+    given instead, counting the coins and the change it leads to, as long
+    as the wallet has the coins for one that does;
   * a payment's coins, change and fee are settled together, since each
     adds to the size. The largest coins go first, each counted at the
     signature it will have now: one-time while its key has leaves left,
