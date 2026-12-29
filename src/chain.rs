@@ -242,7 +242,7 @@ pub(crate) struct ClaimJob<'a> {
 /// What checking a transaction's inputs leaves to do: its fee, and the
 /// expensive verifications.
 pub(crate) struct InputChecks<'a> {
-    fee: Amount,
+    pub(crate) fee: Amount,
     sigs: Vec<SigJob<'a>>,
     claim: Option<ClaimJob<'a>>,
 }
@@ -1736,6 +1736,16 @@ impl Chain {
     /// Validate a loose (mempool) transaction against the current UTXO set.
     /// Returns its fee.
     pub fn check_transaction(&mut self, tx: &Transaction) -> Result<Amount, ChainError> {
+        let checks = self.prepare_transaction(tx)?;
+        self.verify_transaction(checks)
+    }
+
+    /// Loose transactions only. The pool can decline the fee before the
+    /// expensive checks. These jobs borrow the transaction, not the chain.
+    pub(crate) fn prepare_transaction<'a>(
+        &mut self,
+        tx: &'a Transaction,
+    ) -> Result<InputChecks<'a>, ChainError> {
         if tx.is_coinbase() {
             return Err(ChainError::MultipleCoinbase);
         }
@@ -1764,7 +1774,13 @@ impl Chain {
         // The inputs read for it are dropped whether or not it passed, so
         // checking transactions never grows memory.
         self.clear_validation_reads();
-        let checks = checks?;
+        checks
+    }
+
+    pub(crate) fn verify_transaction(
+        &mut self,
+        checks: InputChecks<'_>,
+    ) -> Result<Amount, ChainError> {
         verify_signatures(checks.sigs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(
             checks.claim.into_iter().collect(),

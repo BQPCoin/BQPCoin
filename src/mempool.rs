@@ -3,9 +3,8 @@
 //! Only spends of confirmed outputs are accepted (no unconfirmed chains),
 //! and conflicting spends are rejected first-seen, as are two claims of the
 //! same snapshot entry and two signatures from one stateful key's one-time
-//! leaf. Transactions are
-//! prioritised by fee per byte — the right metric when signatures dominate
-//! transaction size.
+//! leaf. Relay and eviction price both bytes and signature slots. The
+//! pool's memory budget still counts physical bytes.
 //!
 //! The pool holds at most a byte budget of transactions: when full, a new
 //! one gets in only by paying a higher fee rate than those it evicts (the
@@ -23,6 +22,30 @@ use std::path::Path;
 
 /// The pool's default byte budget.
 pub const DEFAULT_MAX_BYTES: usize = 300 * 1024 * 1024;
+
+/// Proposed private trial rate in base units per 1,000 virtual bytes.
+pub const TRIAL_RELAY_RATE: Amount = 250;
+
+/// Price a whole transaction against both template limits. A transaction
+/// within the signature budget has a signature charge no larger than the
+/// byte budget. A zero-signature policy path only pays for bytes.
+pub fn virtual_bytes(bytes: usize, signatures: usize, params: &crate::Params) -> Option<usize> {
+    if signatures == 0 {
+        return Some(bytes);
+    }
+    if signatures > params.max_block_signatures {
+        return None;
+    }
+    let budget = crate::miner::template_budget(params);
+    let charge = (signatures as u128 * budget as u128).div_ceil(params.max_block_signatures as u128);
+    Some(bytes.max(charge as usize))
+}
+
+/// Round up once, after pricing all the inputs and outputs. Keep the
+/// result wide so even an extreme configured rate cannot wrap into range.
+pub fn minimum_fee(rate: Amount, vbytes: usize) -> u128 {
+    (rate as u128 * vbytes as u128).div_ceil(1_000)
+}
 
 /// The mempool file's magic and format version.
 const FILE_MAGIC: &[u8; 7] = b"BQPMEM1";
@@ -46,6 +69,11 @@ pub enum MempoolError {
     TooLargeForBlock {
         bytes: usize,
         limit: usize,
+    },
+    /// Local policy refusal. The fee is known but signatures are unchecked.
+    BelowRelayFee {
+        paid: Amount,
+        required: u128,
     },
     Invalid(ChainError),
 }
@@ -91,6 +119,7 @@ struct PoolEntry {
     tx: Transaction,
     fee: Amount,
     size: usize,
+    vbytes: usize,
     /// When the entry was added: distinguishes it from an earlier entry
     /// with the same txid (whose witness may have differed).
     seq: u64,
@@ -106,6 +135,7 @@ pub struct Mempool {
     /// Serialized bytes of the pooled transactions, and the most allowed.
     bytes: usize,
     max_bytes: usize,
+    relay_rate: Amount,
 }
 
 /// Write `txs` (in order) as a mempool file for the chain with ID
@@ -128,7 +158,7 @@ impl Default for Mempool {
     }
 }
 
-/// `a`'s fee rate is below `b`'s (fee per byte, compared exactly).
+/// `a`'s fee rate is below `b`'s (fee per virtual byte, compared exactly).
 fn lower_rate(a: (Amount, usize), b: (Amount, usize)) -> bool {
     (a.0 as u128) * (b.1 as u128) < (b.0 as u128) * (a.1 as u128)
 }
@@ -140,6 +170,12 @@ impl Mempool {
 
     /// A pool holding at most `max_bytes` of serialized transactions.
     pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_limits(max_bytes, 0)
+    }
+
+    /// Physical byte cap and minimum base units per 1,000 virtual bytes.
+    /// A zero rate permits free transactions.
+    pub fn with_limits(max_bytes: usize, relay_rate: Amount) -> Self {
         Mempool {
             txs: HashMap::new(),
             spent: HashMap::new(),
@@ -147,6 +183,7 @@ impl Mempool {
             next_seq: 0,
             bytes: 0,
             max_bytes,
+            relay_rate,
         }
     }
 
@@ -242,15 +279,28 @@ impl Mempool {
         if size > self.max_bytes {
             return Err(MempoolError::Full);
         }
+        let signatures = tx.signature_count();
+        let vbytes = virtual_bytes(size, signatures, chain.params())
+            .ok_or(MempoolError::Invalid(ChainError::TooManySignatures))?;
+        let checks = chain.prepare_transaction(&tx).map_err(MempoolError::Invalid)?;
+        let required = minimum_fee(self.relay_rate, vbytes);
+        if (checks.fee as u128) < required {
+            return Err(MempoolError::BelowRelayFee {
+                paid: checks.fee,
+                required,
+            });
+        }
         let fee = chain
-            .check_transaction(&tx)
+            .verify_transaction(checks)
             .map_err(MempoolError::Invalid)?;
         // Over budget: evict the lowest-rate entries, but only if each pays
         // less than this one; otherwise this one doesn't get in.
         if self.bytes + size > self.max_bytes {
             let mut by_rate: Vec<(&Hash512, &PoolEntry)> = self.txs.iter().collect();
-            by_rate.sort_by(|(_, a), (_, b)| {
-                (a.fee as u128 * b.size as u128).cmp(&(b.fee as u128 * a.size as u128))
+            by_rate.sort_unstable_by(|(id_a, a), (id_b, b)| {
+                (a.fee as u128 * b.vbytes as u128)
+                    .cmp(&(b.fee as u128 * a.vbytes as u128))
+                    .then_with(|| id_a.cmp(id_b))
             });
             let mut freed = 0;
             let mut evict = vec![];
@@ -258,7 +308,7 @@ impl Mempool {
                 if self.bytes - freed + size <= self.max_bytes {
                     break;
                 }
-                if !lower_rate((e.fee, e.size), (fee, size)) {
+                if !lower_rate((e.fee, e.vbytes), (fee, vbytes)) {
                     return Err(MempoolError::Full);
                 }
                 freed += e.size;
@@ -277,7 +327,16 @@ impl Mempool {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.bytes += size;
-        self.txs.insert(txid, PoolEntry { tx, fee, size, seq });
+        self.txs.insert(
+            txid,
+            PoolEntry {
+                tx,
+                fee,
+                size,
+                vbytes,
+                seq,
+            },
+        );
         Ok(txid)
     }
 

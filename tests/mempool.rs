@@ -392,3 +392,86 @@ fn deferred_transactions_enter_when_due_or_expire() {
     assert_eq!(small.len(), 2);
     assert!(!small.contains(&variants[0]) && small.contains(&variants[2]));
 }
+
+#[test]
+fn relay_prices_the_whole_transaction_and_rounds_up() {
+    use bqpcoin::mempool::{TRIAL_RELAY_RATE, minimum_fee, virtual_bytes};
+
+    let mut p = Params::mainnet();
+    for (bytes, sigs, expected, fee) in [
+        (1_224, 1, 8_190, 2_048),
+        (2_294, 2, 16_380, 4_095),
+        (17_618, 2, 17_618, 4_405),
+        (32_942, 2, 32_942, 8_236),
+        (101, 0, 101, 26),
+    ] {
+        assert_eq!(virtual_bytes(bytes, sigs, &p), Some(expected));
+        assert_eq!(minimum_fee(TRIAL_RELAY_RATE, expected), fee);
+    }
+    p.max_block_bytes = miner::TEMPLATE_RESERVE + 10;
+    p.max_block_signatures = 3;
+    assert_eq!(virtual_bytes(1, 2, &p), Some(7));
+    assert_eq!(virtual_bytes(1, 4, &p), None);
+    p.max_block_signatures = 0;
+    assert_eq!(virtual_bytes(1, 0, &p), Some(1));
+    assert_eq!(virtual_bytes(1, 1, &p), None);
+    assert_eq!(minimum_fee(0, usize::MAX), 0);
+    assert!(minimum_fee(u64::MAX, 1_001) > u64::MAX as u128);
+}
+
+#[test]
+fn a_relay_floor_saves_verification_and_never_rejects_a_block() {
+    use bqpcoin::mempool::{TRIAL_RELAY_RATE, minimum_fee, virtual_bytes};
+
+    let (mut chain, free) = setup(1, |_| 0);
+    let tx = &free[0];
+    let vbytes = virtual_bytes(tx.serialized_size(), 1, chain.params()).unwrap();
+    let required = minimum_fee(TRIAL_RELAY_RATE, vbytes);
+    let mut pool = Mempool::with_limits(1 << 20, TRIAL_RELAY_RATE);
+    let before = chain.signatures_verified();
+    assert_eq!(
+        pool.add(tx.clone(), &mut chain),
+        Err(MempoolError::BelowRelayFee { paid: 0, required })
+    );
+    assert_eq!(chain.signatures_verified(), before);
+    assert!(pool.is_empty());
+    assert!(!pool.spends(&tx.inputs[0].prev));
+    let mut permissive = Mempool::with_limits(1 << 20, 0);
+    permissive.add(tx.clone(), &mut chain).unwrap();
+    let d = dir("floor");
+    let path = d.join("mempool.dat");
+    permissive.save(&path, chain.chain_id()).unwrap();
+    let report = pool.load(&path, &mut chain).unwrap();
+    assert_eq!((report.accepted, report.rejected), (0, 1));
+    std::fs::remove_dir_all(d).unwrap();
+    extend(&mut chain, free, payee());
+
+    let (mut chain, txs) = setup(2, |i| required as u64 - i as u64);
+    let before = chain.signatures_verified();
+    assert_eq!(
+        pool.add(txs[1].clone(), &mut chain),
+        Err(MempoolError::BelowRelayFee {
+            paid: required as u64 - 1,
+            required,
+        })
+    );
+    assert_eq!(chain.signatures_verified(), before);
+    pool.add(txs[0].clone(), &mut chain).unwrap();
+    assert_eq!(chain.signatures_verified(), before + 1);
+    assert_eq!(pool.bytes(), txs[0].serialized_size());
+}
+
+#[test]
+fn pooled_outputs_do_not_fund_other_candidates() {
+    let (mut chain, mut txs) = setup(2, |_| 1_000);
+    let mut pool = Mempool::new();
+    let txid = pool.add(txs.remove(0), &mut chain).unwrap();
+    let mut child = txs.remove(0);
+    let prev = OutPoint { txid, index: 0 };
+    child.inputs[0].prev = prev;
+    assert_eq!(
+        pool.add(child, &mut chain),
+        Err(MempoolError::Invalid(ChainError::MissingInput(prev)))
+    );
+    assert_eq!(pool.len(), 1);
+}

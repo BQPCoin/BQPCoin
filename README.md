@@ -83,6 +83,8 @@ it ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §1).
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
   signatures, PoW and its Grover cost model, P2P transport, BTC migration
   by key-possession proof), v0.1 parameters, open decisions and research problems.
+* **[docs/ROADMAP.md](docs/ROADMAP.md)** lays out the private testnet
+  trial, relay fee policy, miner controls and measurements.
 * **[docs/OPERATING.md](docs/OPERATING.md)**: running a testnet node:
   verifying and installing a release, the data directory, backups,
   recovery and upgrades.
