@@ -137,6 +137,7 @@ const MAX_CONCURRENT_DIALS: usize = 2;
 /// Default block-relay-only outbound connections (on top of full-relay).
 pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
+const DEFAULT_RELAY_WAIT: Duration = Duration::from_secs(30);
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
@@ -278,6 +279,10 @@ pub struct NodeConfig {
     /// `target_outbound`. They carry blocks only (no transaction or address
     /// relay), which makes them hard to discover from gossip.
     pub target_block_relay: usize,
+    /// How long the node goes without an outbound link that carries
+    /// transactions before it trades one for blocks only, if it has any, for a
+    /// full-relay link to the same peer.
+    pub relay_wait: Duration,
     /// How often to make a feeler connection, which tests a random
     /// unverified address and then disconnects. `None` disables feelers.
     pub feeler_interval: Option<Duration>,
@@ -345,6 +350,7 @@ impl NodeConfig {
             download_window: DOWNLOAD_WINDOW,
             block_wait: DEFAULT_BLOCK_WAIT,
             target_block_relay: DEFAULT_BLOCK_RELAY,
+            relay_wait: DEFAULT_RELAY_WAIT,
             feeler_interval: Some(FEELER_INTERVAL),
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
@@ -3437,11 +3443,57 @@ fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
         .map(|pa| (pa.addr, pa.node_id))
 }
 
+/// Dial `addr` in the background, for a link the connection manager wants.
+fn spawn_dial(shared: &Arc<Shared>, addr: SocketAddr, expected: Option<Address>, kind: ConnKind) {
+    shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
+    shared.dialing.lock().unwrap().insert(addr, kind);
+    let sh = shared.clone();
+    thread::spawn(move || {
+        match connect_outbound(&sh, addr, Requested::Learned(expected), kind) {
+            Ok(p) => log!(
+                sh,
+                "discovery: connected to {addr} ({}, {kind:?})",
+                &p.identity.encode()[4..12]
+            ),
+            Err(e) => {
+                note_dial_failure(&sh, addr, &e);
+                log!(sh, "discovery: {addr} failed: {e}");
+            }
+        }
+        sh.dialing.lock().unwrap().remove(&addr);
+    });
+}
+
+/// The outbound link to trade for a full-relay one, if it is time for that.
+///
+/// A link for blocks only carries none of this node's payments. In a small
+/// network the peers behind such links may be all it can reach: a restarted
+/// node starts with them, its anchors. Its payments would then go nowhere, and
+/// nothing would say so. `since` is when it last had an outbound link that
+/// carries transactions. Inbound ones don't count: anybody can open those, and
+/// pass nothing on.
+fn link_to_trade(shared: &Shared, since: &mut Instant) -> Option<PeerInfo> {
+    let peers = shared.peers.lock().unwrap();
+    let outbound = || peers.values().map(|p| &p.info).filter(|p| !p.inbound);
+    if shared.config.target_outbound == 0 || outbound().any(|p| !p.block_relay_only) {
+        *since = Instant::now();
+        return None;
+    }
+    if since.elapsed() < shared.config.relay_wait {
+        return None;
+    }
+    // One is enough. Any others stay as hard to discover as they were.
+    let traded = outbound().next()?.clone();
+    *since = Instant::now();
+    Some(traded)
+}
+
 fn maintenance_loop(shared: Arc<Shared>) {
     let mut last_ping = Instant::now();
     let mut last_save = Instant::now();
     let mut last_mempool_save = Instant::now();
     let mut last_feeler = Instant::now();
+    let mut last_relay = Instant::now();
     let mut nonce = 0u64;
     while !shared.shutdown.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(200));
@@ -3460,24 +3512,17 @@ fn maintenance_loop(shared: Arc<Shared>) {
                 log!(shared, "saving the mempool failed: {e}");
             }
         }
+        if let Some(p) = link_to_trade(&shared, &mut last_relay) {
+            log!(
+                shared,
+                "no link carries transactions: trading the one to {} for one that does",
+                p.addr
+            );
+            shared.disconnect(p.id);
+            spawn_dial(&shared, p.addr, Some(p.identity), ConnKind::FullRelay);
+        }
         if let Some((addr, expected, kind)) = next_dial(&shared) {
-            shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
-            shared.dialing.lock().unwrap().insert(addr, kind);
-            let sh = shared.clone();
-            thread::spawn(move || {
-                match connect_outbound(&sh, addr, Requested::Learned(expected), kind) {
-                    Ok(p) => log!(
-                        sh,
-                        "discovery: connected to {addr} ({}, {kind:?})",
-                        &p.identity.encode()[4..12]
-                    ),
-                    Err(e) => {
-                        note_dial_failure(&sh, addr, &e);
-                        log!(sh, "discovery: {addr} failed: {e}");
-                    }
-                }
-                sh.dialing.lock().unwrap().remove(&addr);
-            });
+            spawn_dial(&shared, addr, expected, kind);
         }
         if let Some(interval) = shared.config.feeler_interval
             && last_feeler.elapsed() >= interval
@@ -4383,6 +4428,29 @@ mod tests {
                 Err(NodeError::PinConflict { .. })
             ));
         }
+    }
+
+    /// Links for blocks only are traded one at a time: the next has another
+    /// wait to go, even if the new link isn't up yet.
+    #[test]
+    fn links_for_blocks_only_are_traded_one_at_a_time() {
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"trader");
+        let mut c = NodeConfig::new(Params::regtest(), id);
+        let wait = c.relay_wait;
+        c.set_max_outbound(10);
+        let n = Node::start(c).unwrap();
+        let peers = ["trade-a", "trade-b"].map(|t| node(t, vec![]));
+        for p in &peers {
+            n.connect_block_relay(p.local_addr().unwrap(), Some(p.node_id()))
+                .unwrap();
+        }
+        let mut since = Instant::now();
+        assert!(link_to_trade(&n.shared, &mut since).is_none(), "too early");
+        since -= wait;
+        assert!(link_to_trade(&n.shared, &mut since).is_some());
+        assert!(link_to_trade(&n.shared, &mut since).is_none());
+        since -= wait;
+        assert!(link_to_trade(&n.shared, &mut since).is_some());
     }
 
     /// A handshake evicted after its last read, just before it would become a

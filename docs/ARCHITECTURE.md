@@ -2079,6 +2079,16 @@ can't be used to fill our book with poisoned addresses. Anchors use these
 slots first, so a restarted node gets its hidden block-relay links back
 from peers it already trusted.
 
+In a small network those peers may be all that a restarted node can reach,
+and none of its own payments would leave it over such links. So a node that
+has had no outbound full-relay link for `NodeConfig::relay_wait` (30 s)
+trades one block-relay-only link for a full-relay one: it closes it, dials
+the same peer again and announces its pending transactions there. Its other
+block-relay-only links stay as they are. Inbound links don't count, since
+anyone can open one and pass nothing on. While any outbound full-relay link
+is up nothing is traded, so holding all of those doesn't make a node give a
+hidden one away.
+
 **Feelers.** Every 2 minutes the node makes one short-lived connection to a
 random new-table entry. A successful handshake verifies the entry and
 promotes it to the tried table, and the link is then closed. The tried

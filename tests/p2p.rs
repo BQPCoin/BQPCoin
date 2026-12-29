@@ -1059,11 +1059,14 @@ fn a_configured_pin_wins_over_a_seed_name() {
 }
 
 /// A restarted node reconnects to its previous outbound peers (anchors)
-/// and remembers verified addresses, without seeds or manual connects.
+/// and remembers verified addresses, without seeds or manual connects. That
+/// link is for blocks only, but if there is no other its payments get out too.
 #[test]
 fn reconnects_to_anchors_after_restart() {
     use bqpcoin::net::node::load_or_create_identity;
     let a = node("a-anchor");
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, alice.primary_address());
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).unwrap();
     let dir = std::env::temp_dir().join(format!("bqpcoin-anchor-{}", u64::from_le_bytes(rnd)));
@@ -1076,12 +1079,13 @@ fn reconnects_to_anchors_after_restart() {
         c.listen = Some("127.0.0.1:0".parse().unwrap());
         c.data_dir = Some(dir.clone());
         c.target_outbound = 1;
+        c.relay_wait = Duration::from_secs(1);
         c.seeds = seeds;
         Node::start(c).unwrap()
     };
     {
         let b = start(vec![(a.local_addr().unwrap(), Some(a.node_id()))]);
-        assert!(eventually(|| has_peer(&b, a.node_id())));
+        assert!(same_tip(&b, a.tip()));
     } // shutdown writes peers.dat and anchors.dat
     assert!(dir.join("peers.dat").exists() && dir.join("anchors.dat").exists());
 
@@ -1095,6 +1099,11 @@ fn reconnects_to_anchors_after_restart() {
         "reconnected without seeds"
     );
     assert!(!dir.join("anchors.dat").exists(), "anchors are used once");
+    let tx = b
+        .with_state(|s| alice.pay(&s.chain, identity("payee").address(), COIN, 0))
+        .unwrap();
+    let txid = b.submit_tx(tx).unwrap();
+    assert!(a.wait_until(WAIT, |s| s.mempool.contains(&txid)));
     drop(b);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2260,6 +2269,8 @@ fn block_relay_only_links_carry_blocks_not_transactions() {
     connect(&full, &a);
     let b = node_with("b-br", |c| {
         c.target_block_relay = 1;
+        // It has no full-relay slot, so there is nothing to trade the link for.
+        c.relay_wait = Duration::ZERO;
         c.seeds = vec![(a.local_addr().unwrap(), Some(a.node_id()))];
     });
     assert!(eventually(|| has_peer(&b, a.node_id())));
@@ -2287,6 +2298,50 @@ fn block_relay_only_links_carry_blocks_not_transactions() {
         b.with_state(|s| !s.mempool.contains(&txid)),
         "block-relay peer doesn't"
     );
+}
+
+/// A node whose only outbound links are for blocks trades one of them for a
+/// full-relay link to the same peer, or it would depend on whoever dials it to
+/// pass its payments on. It trades no more than that one, and none while an
+/// outbound full-relay link is up.
+#[test]
+fn a_node_with_links_for_blocks_only_trades_one() {
+    let wait = Duration::from_millis(500);
+    let [x, y, z, inbound] = ["x-trade", "y-trade", "z-trade", "in-trade"].map(node);
+    let n = node_with("n-trade", |c| {
+        (c.target_outbound, c.target_block_relay) = (8, 2);
+        c.relay_wait = wait;
+    });
+    connect(&n, &z);
+    connect(&inbound, &n);
+    for p in [&x, &y] {
+        n.connect_block_relay(p.local_addr().unwrap(), Some(p.node_id()))
+            .unwrap();
+    }
+    let link = |p: &Node| n.peers().into_iter().find(|l| l.identity == p.node_id());
+    let before = [&x, &y].map(|p| link(p).unwrap().id);
+    let kept = |p: &Node| link(p).is_some_and(|l| before.contains(&l.id) && l.block_relay_only);
+    std::thread::sleep(4 * wait);
+    assert!(kept(&x) && kept(&y), "none is traded while z's link is up");
+
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(&x, 3, alice.primary_address());
+    assert!(same_tip(&n, x.tip()) && same_tip(&y, x.tip()));
+    drop(z);
+    assert!(eventually(|| n.peers().len() == 3));
+    let tx = n
+        .with_state(|s| alice.pay(&s.chain, identity("payee").address(), COIN, 0))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    let has_it = |p: &Node| p.with_state(|s| s.mempool.contains(&txid));
+    assert!(
+        eventually(|| has_it(&x) || has_it(&y)),
+        "the payment is out"
+    );
+    std::thread::sleep(4 * wait);
+    let (traded, other) = if has_it(&x) { (&x, &y) } else { (&y, &x) };
+    assert!(link(traded).is_some_and(|l| !l.block_relay_only));
+    assert!(kept(other) && !has_it(other), "the other link is as it was");
 }
 
 /// Address and transaction gossip skip a peer that declared its link
