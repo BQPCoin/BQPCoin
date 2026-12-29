@@ -331,6 +331,25 @@ fn the_seed_choice_is_reported() {
     );
 }
 
+/// The error of a node that refuses to start. One that does start is
+/// stopped, so the test fails instead of waiting for it.
+fn refusal(node: &mut Command) -> String {
+    let mut child = node
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{node:?}: {err}");
+    err
+}
+
 /// `--seeds-only`: the node says it isn't listening, and its RPC still
 /// works. Options that would defeat it, or leave it with no one to connect
 /// to, are refused before anything is created.
@@ -344,24 +363,6 @@ fn a_seeds_only_node_starts_without_a_listener() {
             .arg("--datadir")
             .arg(&d);
         c
-    };
-    // The error of a node that refuses to start. One that does start is
-    // stopped, so the test fails instead of waiting for it.
-    let refusal = |args: &[&str]| -> String {
-        let mut child = node(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        let out = child.wait_with_output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
-        err
     };
     let seed = ["--seed", "127.0.0.1:1"];
     for (args, expect) in [
@@ -380,7 +381,7 @@ fn a_seeds_only_node_starts_without_a_listener() {
             "needs at least one --seed",
         ),
     ] {
-        let err = refusal(&args);
+        let err = refusal(&mut node(&args));
         assert!(err.contains(expect), "{args:?}: {err}");
     }
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing created");
@@ -531,6 +532,41 @@ fn a_mining_node_answers_and_stops_cleanly() {
         assert!(Instant::now() < deadline, "no blocks mined");
         std::thread::sleep(Duration::from_millis(100));
     }
+    call(&d, &rpc, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--pause-mining-if-isolated`: a node without peers stops mining after
+/// that long, says so, and still stops cleanly. It takes a number of seconds
+/// and a miner to pause.
+#[test]
+fn a_node_without_peers_can_stop_mining() {
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"m")
+        .address()
+        .encode();
+    let option = "--pause-mining-if-isolated";
+    for (args, expect) in [
+        (vec![option, "600"], "needs --mine-to"),
+        (vec!["--mine-to", &to, option, "0"], "at least 1"),
+        (vec!["--mine-to", &to, option, "10m"], "a whole number"),
+    ] {
+        let err = refusal(Command::new(BIN).arg("node").args(&args));
+        assert!(err.contains(expect), "{args:?}: {err}");
+    }
+
+    let d = dir("isolated");
+    let args = ["--mine-to", &to, "--mine-every", "0", option, "1"];
+    let (mut child, rpc) = spawn_with(&d, &args);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while call(&d, &rpc, "getinfo", json!([]))["mining_isolated"] != json!(true) {
+        assert!(Instant::now() < deadline, "it never stopped mining");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let i = call(&d, &rpc, "getmininginfo", json!([]));
+    assert_eq!(i["pause_if_isolated_seconds"], json!(1.0));
+    let height = call(&d, &rpc, "getblockcount", json!([]));
+    assert_eq!(i["blocks_accepted"], height);
     call(&d, &rpc, "stop", json!([]));
     assert!(wait_exit(&mut child).success());
     let _ = std::fs::remove_dir_all(&d);

@@ -111,6 +111,9 @@ utilizations. Measure joules per evaluation with a meter or a documented
 hardware energy counter, recording the measurement boundary and idle power.
 Leave energy unknown if no measurement is available.
 
+What came of it is in [ARCHITECTURE.md](ARCHITECTURE.md) §5a, "Local
+mining", and for operators in [OPERATING.md](OPERATING.md).
+
 ## 59 · Public testnet measurements
 
 After the private trial and operational review, publish aggregate results

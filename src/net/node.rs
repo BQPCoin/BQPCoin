@@ -36,6 +36,8 @@ use super::inbound::{DeadlineStream, InboundSlots};
 use super::message::{
     MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, MAX_VERSION_LEN, Message,
 };
+pub use super::mining::MiningStats;
+use super::mining::{Change, Doing, Isolation, Meter, PeerSync, PeersNow};
 use super::seeds::SeedSpec;
 use super::transport::CipherState;
 use crate::block::{Block, BlockHeader};
@@ -298,6 +300,10 @@ pub struct NodeConfig {
     /// How often a local miner rebuilds its template at the latest
     /// (default [`TEMPLATE_REFRESH`]).
     pub template_refresh: Duration,
+    /// Once the node has had no peers for this long, its own miner
+    /// ([`Node::start_miner`]) waits until one is back and the node has
+    /// caught up. `None`, the default: it mines on.
+    pub pause_mining_if_isolated: Option<Duration>,
     /// Entry budgets of the chain's verification caches.
     pub cache_caps: crate::chain::CacheCaps,
     /// Transaction IDs remembered per peer from what it announces while we
@@ -348,6 +354,7 @@ impl NodeConfig {
                 false => crate::mempool::TRIAL_RELAY_RATE,
             },
             template_refresh: TEMPLATE_REFRESH,
+            pause_mining_if_isolated: None,
             cache_caps: crate::chain::CacheCaps::DEFAULT,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
         }
@@ -560,6 +567,11 @@ struct PeerHandle {
     /// unknown). Separate from `info.block_relay_only`, so a peer's
     /// preference never changes our slot accounting.
     relay_gossip: bool,
+    /// How far we are with it, as its reader thread last noted, and its
+    /// [`PeerCtx::asked_at`] then: what the node's own miner goes by when it
+    /// was cut off.
+    sync: PeerSync,
+    asked_at: u64,
 }
 
 impl Drop for PeerHandle {
@@ -795,20 +807,36 @@ impl TemplateSnapshot {
 pub struct TemplateParts {
     next: NextBlock,
     txs: Vec<Transaction>,
-    fees: u128,
+    uses: TemplateUses,
+}
+
+/// What a block template's transactions pay and take up, without the
+/// coinbase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TemplateUses {
+    fees: crate::tx::Amount,
+    bytes: usize,
+    signatures: usize,
 }
 
 impl TemplateParts {
     fn new(chain: &Chain, picked: Vec<(&SelectionEntry, &Transaction)>) -> Self {
+        let mut uses = TemplateUses::default();
+        for (e, _) in &picked {
+            uses.fees = uses.fees.saturating_add(e.fee);
+            uses.bytes += e.bytes;
+            uses.signatures += e.signatures;
+        }
         TemplateParts {
             next: NextBlock::on(chain),
-            fees: picked.iter().map(|(e, _)| e.fee as u128).sum(),
+            uses,
             txs: picked.into_iter().map(|(_, tx)| tx.clone()).collect(),
         }
     }
 
     pub fn into_block(self, reward_to: Address, time: u64) -> Block {
-        self.next.with(self.txs, self.fees, reward_to, time)
+        self.next
+            .with(self.txs, self.uses.fees as u128, reward_to, time)
     }
 }
 
@@ -902,6 +930,15 @@ struct Shared {
     miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
     /// The node's own miner ([`Node::start_miner`]): see [`MinerControl`].
     miner_control: Mutex<MinerControl>,
+    /// What it has done so far.
+    miner_meter: Mutex<Meter>,
+    /// It waits because the node is cut off
+    /// ([`NodeConfig::pause_mining_if_isolated`]).
+    miner_cut_off: AtomicBool,
+    /// Peers whose `Version` has arrived, since the node started.
+    established: AtomicU64,
+    /// Blocks from peers that the chain took, side branches' included.
+    blocks_taken: AtomicU64,
     /// Tests only: run by the node's own miner after a winning evaluation,
     /// before it takes the control lock to submit.
     miner_submit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1030,6 +1067,15 @@ struct MinerControl {
     run: u64,
 }
 
+/// What a search ([`Shared::mine`]) is given by the node's own miner.
+#[derive(Clone, Copy)]
+struct OwnMiner<'a> {
+    /// The run it is for ([`MinerControl::run`]).
+    run: u64,
+    /// The node is cut off, and the miner is to wait.
+    cut_off: &'a dyn Fn() -> bool,
+}
+
 impl Shared {
     /// Tell the operator, once, that a peer's best chain has only `work`.
     /// If no peer has more, the node stays where it is, and only they can
@@ -1047,26 +1093,34 @@ impl Shared {
         }
     }
 
-    /// [`Node::mine_block_until`]; `own` is the run of the node's own
-    /// miner ([`Node::start_miner`]), which submits only under the control
-    /// lock and while that run is current.
+    /// [`Node::mine_block_until`], for a direct call or for the node's own
+    /// miner ([`Node::start_miner`]), which `own` is for.
     fn mine(
         &self,
         reward_to: Address,
         stop: &dyn Fn() -> bool,
-        own: Option<u64>,
+        own: Option<OwnMiner>,
     ) -> Result<Hash512, ChainError> {
         let sh = self;
         let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
         let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
+        // Not once a block is found: that one is worth submitting, however
+        // long the node has been alone.
+        let cut_off = || own.is_some_and(|o| (o.cut_off)());
+        let count = |f: &dyn Fn(&mut MiningStats)| {
+            if own.is_some() {
+                f(&mut sh.miner_meter.lock().unwrap().stats);
+            }
+        };
         // Where this search last stopped, kept local to it: another miner on
         // the node (another payout) can't take it or overwrite it.
         let mut resume: Option<BlockHeader> = None;
         let res = loop {
-            if stopped() {
+            if stopped() || cut_off() {
                 break Err(ChainError::ShuttingDown);
             }
-            let (mut block, epoch) = sh.template(reward_to, &mut || {});
+            let (mut block, epoch, uses) = sh.template(reward_to, &mut || {});
+            count(&|s| s.templates += 1);
             // Same header as where the last search stopped (same parent,
             // transactions and timestamp): carry on from its next nonce.
             if let Some(r) = resume.take()
@@ -1079,9 +1133,15 @@ impl Shared {
             let mut tried = 0u64;
             let found =
                 crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
+                    // Asked before each evaluation, so after each but a
+                    // winning one.
+                    if tried > 0 {
+                        count(&|s| s.evaluations += 1);
+                    }
                     // A refresh comes only after at least one nonce, so even
                     // a zero interval makes progress.
                     let give_up = stopped()
+                        || cut_off()
                         || sh.tip_epoch.load(Ordering::SeqCst) != epoch
                         || (tried > 0 && built.elapsed() >= refresh);
                     if !give_up {
@@ -1095,9 +1155,16 @@ impl Shared {
                 found.is_none().then(|| block.header.clone()),
             );
             if found.is_none() {
+                if sh.tip_epoch.load(Ordering::SeqCst) != epoch {
+                    count(&|s| s.abandoned += 1);
+                }
                 resume = Some(block.header.clone());
                 continue;
             }
+            count(&|s| {
+                s.evaluations += 1;
+                s.found += 1;
+            });
             // A stop request or a new tip may have come during the winning
             // evaluation: check again, and submit only onto the parent it
             // was mined on, under the lock submission takes.
@@ -1107,7 +1174,9 @@ impl Shared {
             let parent = block.header.prev;
             let submitted = match own {
                 None => sh.submit_block_on(block, Some(parent), true),
-                Some(run) => {
+                // It submits only under the control lock, and while its run
+                // is current.
+                Some(OwnMiner { run, .. }) => {
                     let hook = sh.miner_submit_hook.lock().unwrap().clone();
                     if let Some(h) = hook {
                         h();
@@ -1134,8 +1203,17 @@ impl Shared {
                 }
             };
             match submitted {
-                Ok(Some(h)) => break Ok(h),
-                Ok(None) => continue, // the tip moved: mine on the new one
+                Ok(Some(h)) => {
+                    count(&|s| {
+                        s.accepted += 1;
+                        s.fees = s.fees.saturating_add(uses.fees);
+                        s.bytes += uses.bytes as u64;
+                        s.signatures += uses.signatures as u64;
+                    });
+                    break Ok(h);
+                }
+                // The tip moved: mine on the new one.
+                Ok(None) => count(&|s| s.abandoned += 1),
                 Err(e) => break Err(e),
             }
         };
@@ -1143,7 +1221,8 @@ impl Shared {
         res
     }
 
-    /// A block for `reward_to` to mine, and the tip epoch it belongs to.
+    /// A block for `reward_to` to mine, the tip epoch it belongs to, and
+    /// what its transactions pay and take up.
     ///
     /// The state lock is held twice, briefly: to copy out what to choose
     /// from, and to copy out what was chosen. The choice itself, and
@@ -1153,7 +1232,7 @@ impl Shared {
     /// [`TEMPLATE_TRIES`] times in all; the last one keeps what is left of
     /// it, so no amount of change leaves a miner without a valid block.
     /// (`chosen` runs after each choice: tests change the state there.)
-    fn template(&self, reward_to: Address, chosen: &mut dyn FnMut()) -> (Block, u64) {
+    fn template(&self, reward_to: Address, chosen: &mut dyn FnMut()) -> (Block, u64, TemplateUses) {
         let mut entered = vec![];
         let mut tries = 0;
         let (parts, epoch) = loop {
@@ -1185,7 +1264,56 @@ impl Shared {
         for m in inv_tx_messages(&entered) {
             self.broadcast_tx(&m, None);
         }
-        (parts.into_block(reward_to, now_secs()), epoch)
+        let uses = parts.uses;
+        (parts.into_block(reward_to, now_secs()), epoch, uses)
+    }
+
+    /// Whether the node's own miner is to wait because the node is cut off,
+    /// after another look at the peers.
+    fn cut_off(&self, isolation: &mut Isolation) -> bool {
+        if !isolation.enabled() {
+            return false;
+        }
+        let mut now = PeersNow {
+            ever: self.established.load(Ordering::SeqCst),
+            ..PeersNow::default()
+        };
+        let peers = self.peers.lock().unwrap();
+        // Read with the peers held: what one that has left sent is in it.
+        let taken = self.blocks_taken.load(Ordering::Relaxed);
+        for p in peers.values() {
+            match p.sync {
+                PeerSync::Connecting => continue,
+                PeerSync::Asked => {}
+                PeerSync::Fetching => now.fetching = true,
+                PeerSync::Done => now.done |= p.asked_at == taken,
+            }
+            now.established += 1;
+        }
+        drop(peers);
+        let news = self.pow_headers.load(Ordering::Relaxed) + taken;
+        if let Some(change) = isolation.look(Instant::now(), now, news) {
+            use std::io::Write as _;
+            self.miner_cut_off
+                .store(isolation.waiting(), Ordering::SeqCst);
+            let limit = self.config.pause_mining_if_isolated.unwrap_or_default();
+            let secs = limit.as_secs_f64();
+            let says = match change {
+                Change::CutOff => format!(
+                    "no peers for {secs} s: mining waits until one is back and this node has \
+                     caught up (--pause-mining-if-isolated)"
+                ),
+                Change::CaughtUp => {
+                    "a peer is back and this node has caught up: mining no longer waits".into()
+                }
+                Change::GaveUpWaiting => format!(
+                    "a peer is back but has sent nothing new for {secs} s: mining no longer waits"
+                ),
+            };
+            // Ignore a closed stderr, as in `log!`.
+            let _ = writeln!(std::io::stderr(), "[node] {says}");
+        }
+        isolation.waiting()
     }
 
     /// The node's own miner's loop ([`Node::start_miner`]). It ends only when
@@ -1195,12 +1323,23 @@ impl Shared {
     fn run_miner(&self, reward_to: Address, every: Duration) {
         let ending =
             || self.shutdown.load(Ordering::SeqCst) || self.miner_control.lock().unwrap().stopping;
+        // Looked at whatever the miner is doing, paused by the operator or
+        // not: how long the node has been alone doesn't depend on that.
+        let isolation = Isolation::new(self.config.pause_mining_if_isolated, Instant::now());
+        let isolation = std::cell::RefCell::new(isolation);
+        let cut_off = || self.cut_off(&mut isolation.borrow_mut());
+        let doing = |d| self.miner_meter.lock().unwrap().switch(d, Instant::now());
         while !ending() {
             let run = {
                 let c = self.miner_control.lock().unwrap();
                 (!c.paused).then_some(c.run)
             };
-            let Some(run) = run else {
+            let waits = cut_off();
+            doing(match run.is_some() && waits {
+                true => Doing::CutOff,
+                false => Doing::Nothing,
+            });
+            let Some(run) = run.filter(|_| !waits) else {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             };
@@ -1209,19 +1348,26 @@ impl Shared {
                 c.stopping || c.paused || c.run != run
             };
             let t = Instant::now();
-            while !changed() && !ending() && t.elapsed() < every {
+            while !changed() && !cut_off() && !ending() && t.elapsed() < every {
                 thread::sleep(Duration::from_millis(20).min(every));
             }
-            if changed() {
+            if changed() || cut_off() {
                 continue;
             }
-            match self.mine(reward_to, &changed, Some(run)) {
+            doing(Doing::Mining);
+            let own = OwnMiner {
+                run,
+                cut_off: &cut_off,
+            };
+            match self.mine(reward_to, &changed, Some(own)) {
                 Ok(_) => {}
-                // Given up (a control change, or shutdown): the loop decides.
+                // Given up (a control change, a node cut off, or shutdown):
+                // the loop decides.
                 Err(ChainError::ShuttingDown) => {}
                 Err(e) => log!(self, "mining failed: {e}"),
             }
         }
+        doing(Doing::Nothing);
     }
 
     /// See [`Node::submit_block`]: onto `parent` only, if given (`Ok(None)`
@@ -1481,12 +1627,6 @@ impl Shared {
             }
         }
     }
-
-    fn locator_message(&self) -> Message {
-        let mut locator = self.lock().chain.locator();
-        locator.truncate(MAX_LOCATOR);
-        Message::GetHeaders { locator }
-    }
 }
 
 /// Per-peer block download state, owned by the peer's reader thread.
@@ -1584,6 +1724,11 @@ struct PeerCtx {
     getaddr_answered: bool,
     /// The peer's `Version` has been processed (it must come first, once).
     got_version: bool,
+    /// What its [`PeerHandle::sync`] says.
+    noted: PeerSync,
+    /// It has sent blocks we took, or a full page of headers, and hasn't said
+    /// since that there is no more.
+    unfinished: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
     /// The next blocks this peer has are being fetched from another:
@@ -1591,6 +1736,9 @@ struct PeerCtx {
     standby: bool,
     /// A `GetHeaders` is out and its `Headers` hasn't come back.
     headers_requested: std::cell::Cell<bool>,
+    /// How many blocks had come from peers ([`Shared::blocks_taken`]) when
+    /// the last `GetHeaders` went out: the chain its answer is about.
+    asked_at: std::cell::Cell<u64>,
     /// Transactions this peer announced while we were still downloading
     /// from it (its pool, at connection): asked for once caught up.
     announced: HashSet<Hash512>,
@@ -1627,22 +1775,66 @@ impl PeerCtx {
     /// dropped if it stays stalled), never the node. Never called with the
     /// state lock held.
     fn send(&self, m: Message) {
-        if matches!(m, Message::GetHeaders { .. }) {
-            self.headers_requested.set(true);
-        }
         let _ = self.reply(encode(&m));
+    }
+
+    /// Ask for the headers that follow our chain, or `after`, if this peer
+    /// has that one.
+    fn ask_for_headers(&self, after: Option<Hash512>) {
+        let mut locator: Vec<Hash512> = after.into_iter().collect();
+        {
+            // Blocks are counted under this lock too, so the count is the
+            // one of the chain asked about.
+            let st = self.shared.lock();
+            locator.extend(st.chain.locator());
+            let taken = self.shared.blocks_taken.load(Ordering::Relaxed);
+            self.asked_at.set(taken);
+        }
+        locator.truncate(MAX_LOCATOR);
+        self.headers_requested.set(true);
+        self.send(Message::GetHeaders { locator });
     }
 
     /// This peer has nothing more to send us for now: no header page asked
     /// for and unanswered, none to ask for, and no block queued, in flight
     /// or waiting in the backlog.
     fn caught_up(&self) -> bool {
+        !self.headers_requested.get() && !self.sync.more_headers && !self.fetching()
+    }
+
+    /// It has blocks we want, still to come from it or from another peer.
+    fn fetching(&self) -> bool {
         let s = &self.sync;
-        !self.headers_requested.get()
-            && !s.more_headers
-            && s.in_flight.is_empty()
-            && s.queue.is_empty()
-            && s.backlog.is_empty()
+        !(s.in_flight.is_empty() && s.queue.is_empty() && s.backlog.is_empty())
+    }
+
+    /// Note how far we are with this peer, for the node's own miner.
+    fn note_sync(&mut self) {
+        let caught_up = self.caught_up();
+        self.unfinished &= !caught_up;
+        self.note(if !self.got_version {
+            PeerSync::Connecting
+        } else if caught_up {
+            PeerSync::Done
+        } else if self.unfinished || self.fetching() {
+            PeerSync::Fetching
+        } else {
+            PeerSync::Asked
+        });
+    }
+
+    fn note(&mut self, sync: PeerSync) {
+        let before = std::mem::replace(&mut self.noted, sync);
+        if before == sync {
+            return;
+        }
+        if before == PeerSync::Connecting {
+            self.shared.established.fetch_add(1, Ordering::SeqCst);
+        }
+        let asked_at = self.asked_at.get();
+        self.shared.touch_peer(self.info.id, |p| {
+            (p.sync, p.asked_at) = (sync, asked_at);
+        });
     }
 
     /// Once caught up with this peer, ask for the transactions it announced
@@ -1778,10 +1970,7 @@ impl PeerCtx {
         }
         if self.sync.more_headers {
             self.sync.more_headers = false;
-            let mut locator: Vec<Hash512> = self.sync.continue_from.into_iter().collect();
-            locator.extend(self.shared.lock().chain.locator());
-            locator.truncate(MAX_LOCATOR);
-            self.send(Message::GetHeaders { locator });
+            self.ask_for_headers(self.sync.continue_from);
         }
     }
 
@@ -1816,8 +2005,7 @@ impl PeerCtx {
                     "peer {} is {user_agent:?} at height {best_height}",
                     self.info.id
                 );
-                let m = sh.locator_message();
-                self.send(m);
+                self.ask_for_headers(None);
                 self.on_version_listen(listen_port);
                 // Tell a full-relay peer what the pool holds (after a
                 // restart, what it reloaded): it fetches what it lacks.
@@ -1866,6 +2054,7 @@ impl PeerCtx {
             }
             Message::Headers(hs) => {
                 self.headers_requested.set(false);
+                self.unfinished |= hs.len() == MAX_HEADERS;
                 let v = self.on_headers(hs);
                 self.flush_announced();
                 return v;
@@ -2203,8 +2392,7 @@ impl PeerCtx {
                 // An announcement for a block whose parent we lack: find
                 // the fork point with a locator.
                 if hs.len() == 1 {
-                    let m = sh.locator_message();
-                    self.send(m);
+                    self.ask_for_headers(None);
                 }
                 return Verdict::Ok;
             }
@@ -2261,6 +2449,8 @@ impl PeerCtx {
         }
         // The run ends here, with total work `claimed`.
         let end_height = base_height + new_len as u32;
+        // Noted now: a full page can take minutes to check.
+        self.note(PeerSync::Fetching);
         // PoW only for headers not already verified, or being verified, by
         // another peer's sync. Expensive part, done without holding the
         // state lock, one header per worker at a time.
@@ -2391,6 +2581,9 @@ impl PeerCtx {
                 st.chain.mark_pow_verified([hash]);
             }
             let r = st.chain.submit_block(block, Some(now_secs()));
+            if r.is_ok() {
+                sh.blocks_taken.fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(Accepted::NewTip { .. }) = r {
                 entered = st.on_new_tip();
                 sh.tip_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2398,6 +2591,7 @@ impl PeerCtx {
             }
             r
         };
+        self.unfinished |= res.is_ok();
         // Released only now that it is stored (or refused).
         sh.downloads
             .finished(self.info.id, &hash, res.is_ok(), Instant::now());
@@ -2423,8 +2617,7 @@ impl PeerCtx {
             }
             Ok(_) => Verdict::Ok,
             Err(ChainError::Orphan) => {
-                let m = sh.locator_message();
-                self.send(m);
+                self.ask_for_headers(None);
                 Verdict::Ok
             }
             // Clock skew is not misbehaviour.
@@ -2603,6 +2796,8 @@ fn run_peer(
                 // Inbound: the peer's Version is already known. Outbound:
                 // off until the responder's Version allows it.
                 relay_gossip: inbound && !block_relay_only,
+                sync: PeerSync::default(),
+                asked_at: 0,
             },
         );
     }
@@ -2635,9 +2830,12 @@ fn run_peer(
             addr_refill: Instant::now(),
             getaddr_answered: false,
             got_version: false,
+            noted: PeerSync::default(),
+            unfinished: false,
             queue: rqueue,
             standby: false,
             headers_requested: std::cell::Cell::new(false),
+            asked_at: std::cell::Cell::new(0),
             announced: HashSet::new(),
             announced_overflow: false,
             getpool_sent: None,
@@ -2657,6 +2855,7 @@ fn run_peer(
                     next_look = now + STANDBY_TICK;
                     ctx.pump();
                     ctx.flush_announced();
+                    ctx.note_sync();
                     continue;
                 }
                 match readable_within(&rstream, next_look - now) {
@@ -2696,7 +2895,7 @@ fn run_peer(
                 }
             };
             match ctx.handle(msg) {
-                Verdict::Ok => {}
+                Verdict::Ok => ctx.note_sync(),
                 Verdict::Misbehaved(why) => {
                     sh.ban(&info2, &why);
                     break;
@@ -3413,6 +3612,10 @@ impl Node {
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),
             miner_control: Mutex::new(MinerControl::default()),
+            miner_meter: Mutex::new(Meter::new(Instant::now())),
+            miner_cut_off: AtomicBool::new(false),
+            established: AtomicU64::new(0),
+            blocks_taken: AtomicU64::new(0),
             miner_submit_hook: Mutex::new(None),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
@@ -3646,6 +3849,12 @@ impl Node {
         self.shared.config.min_relay_rate
     }
 
+    /// How long without a peer makes the node's own miner wait
+    /// ([`NodeConfig::pause_mining_if_isolated`]).
+    pub fn pause_mining_if_isolated(&self) -> Option<Duration> {
+        self.shared.config.pause_mining_if_isolated
+    }
+
     /// Mine one block on the current tip, paying `reward_to`, and
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
@@ -3750,6 +3959,19 @@ impl Node {
     pub fn mining_status(&self) -> (bool, Option<u64>) {
         let c = self.shared.miner_control.lock().unwrap();
         (c.paused, c.left)
+    }
+
+    /// Whether the node's own miner waits because the node is cut off
+    /// ([`NodeConfig::pause_mining_if_isolated`]). It may be paused as well
+    /// ([`Self::mining_status`]): then both have to end.
+    pub fn mining_isolated(&self) -> bool {
+        self.shared.miner_cut_off.load(Ordering::SeqCst)
+    }
+
+    /// What the node's own miner has done since it started. Told to no
+    /// peer.
+    pub fn mining_stats(&self) -> MiningStats {
+        self.shared.miner_meter.lock().unwrap().read(Instant::now())
     }
 
     /// See [`Self::mining_status`].
@@ -3895,6 +4117,100 @@ mod tests {
         Node::start(c).unwrap()
     }
 
+    /// A node with five coins to spend.
+    struct Payer {
+        n: Node,
+        w: crate::wallet::Wallet,
+        miner: Address,
+        payee: Address,
+    }
+
+    impl Payer {
+        fn new(tag: &str) -> Self {
+            let n = node(tag, vec![]);
+            let key = |s: &[u8]| KeyPair::from_seed(SigScheme::SlhDsaShake128f, s).address();
+            let (miner, payee) = (key(b"miner"), key(b"payee"));
+            let w = crate::wallet::Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f);
+            for to in [w.primary_address(); 5].into_iter().chain([payee; 2]) {
+                n.mine_block(to).unwrap();
+            }
+            Payer { n, w, miner, payee }
+        }
+
+        /// A payment that pays `fee`, in the pool.
+        fn pay(&self, fee: u64) -> Hash512 {
+            let coin = crate::tx::COIN;
+            let tx = self.n.with_state(|s| {
+                let taken = |op: &crate::tx::OutPoint| s.mempool.spends(op);
+                self.w
+                    .pay_excluding(&s.chain, &taken, self.payee, coin, fee)
+            });
+            self.n.submit_tx(tx.unwrap()).unwrap()
+        }
+
+        /// A block of the coinbase and `txs` on the current tip.
+        fn new_tip(&self, txs: &[Hash512]) {
+            let n = &self.n;
+            let mut b = n.with_state(|s| {
+                let mut b = s.empty_template().into_block(self.payee, now_secs());
+                b.txs
+                    .extend(txs.iter().map(|id| s.mempool.get(id).unwrap().clone()));
+                b
+            });
+            let leaves: Vec<Hash512> = b.txs.iter().map(|t| t.wtxid()).collect();
+            b.header.merkle_root = crate::block::merkle_root(&leaves);
+            crate::miner::mine(&mut b, &n.shared.config.params.pow, 1 << 20).unwrap();
+            n.submit_block(b).unwrap();
+        }
+    }
+
+    /// The payments in a block.
+    fn paid(b: &Block) -> Vec<Hash512> {
+        b.txs[1..].iter().map(|t| t.txid()).collect()
+    }
+
+    /// What the node's own miner counts: evaluations, templates, those the
+    /// tip moved under, and what the payments in its blocks pay and take up.
+    /// Mining by a direct call isn't counted.
+    #[test]
+    fn the_nodes_own_miner_counts_what_it_does() {
+        let p = Payer::new("meter");
+        let n = &p.n;
+        let (first, second) = (p.pay(2_000), p.pay(1_000));
+        assert_eq!(n.mining_stats(), MiningStats::default(), "all direct calls");
+        // It looks once before the template and once before each evaluation:
+        // another block arrives before the first of them.
+        let looks = std::cell::Cell::new(0);
+        let own = OwnMiner {
+            run: 0,
+            cut_off: &|| {
+                looks.set(looks.get() + 1);
+                if looks.get() == 2 {
+                    p.new_tip(&[first]);
+                }
+                false
+            },
+        };
+        let h = n.shared.mine(p.miner, &|| false, Some(own)).unwrap();
+        let b = n.with_state(|s| s.chain.block(&h)).unwrap();
+        assert_eq!(paid(&b), [second]);
+        let counted = MiningStats {
+            evaluations: n.mining_progress(&p.miner).0,
+            templates: 2,
+            abandoned: 1,
+            found: 1,
+            accepted: 1,
+            fees: 1_000,
+            bytes: b.txs[1].to_bytes().len() as u64,
+            signatures: 1,
+            ..MiningStats::default()
+        };
+        assert_eq!(n.mining_stats(), counted);
+        assert_eq!(looks.get(), counted.evaluations + 3, "one look each");
+        n.mine_block(p.miner).unwrap();
+        assert_eq!(n.mining_stats(), counted);
+    }
+
     /// The miner's template while the node's state changes under it, right
     /// after each choice (when no lock is held).
     /// - A payment that arrives: the choice stands, without it.
@@ -3905,66 +4221,38 @@ mod tests {
     ///   confirmed, nor its fee.
     #[test]
     fn a_template_follows_a_state_that_changes_under_it() {
-        use crate::tx::COIN;
-        let n = node("template", vec![]);
-        let key = |s: &[u8]| KeyPair::from_seed(SigScheme::SlhDsaShake128f, s).address();
-        let (miner, payee) = (key(b"miner"), key(b"payee"));
-        let w = crate::wallet::Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f);
-        for to in [w.primary_address(); 5].into_iter().chain([payee; 2]) {
-            n.mine_block(to).unwrap();
-        }
-        let pay = |fee: u64| {
-            let tx = n
-                .with_state(|s| {
-                    w.pay_excluding(&s.chain, &|op| s.mempool.spends(op), payee, COIN, fee)
-                })
-                .unwrap();
-            n.submit_tx(tx).unwrap()
-        };
-        // A block of the coinbase and `txs` on the current tip.
-        let new_tip = |txs: &[Hash512]| {
-            let mut b = n.with_state(|s| {
-                let mut b = s.empty_template().into_block(payee, now_secs());
-                b.txs
-                    .extend(txs.iter().map(|id| s.mempool.get(id).unwrap().clone()));
-                b
-            });
-            let leaves: Vec<Hash512> = b.txs.iter().map(|t| t.wtxid()).collect();
-            b.header.merkle_root = crate::block::merkle_root(&leaves);
-            crate::miner::mine(&mut b, &n.shared.config.params.pow, 1 << 20).unwrap();
-            n.submit_block(b).unwrap();
-        };
-        let ids = |b: &Block| b.txs[1..].iter().map(|t| t.txid()).collect::<Vec<_>>();
+        let p = Payer::new("template");
+        let n = &p.n;
         let epoch = || n.shared.tip_epoch.load(Ordering::SeqCst);
 
-        let (first, second) = (pay(2_000), pay(1_000));
+        let (first, second) = (p.pay(2_000), p.pay(1_000));
         let mut choices = 0;
-        let (b, _) = n.shared.template(miner, &mut || {
+        let (b, _, _) = n.shared.template(p.miner, &mut || {
             choices += 1;
-            pay(9_000);
+            p.pay(9_000);
         });
-        assert_eq!((choices, ids(&b)), (1, vec![first, second]));
+        assert_eq!((choices, paid(&b)), (1, vec![first, second]));
 
         let mut choices = 0;
-        let (b, at) = n.shared.template(miner, &mut || {
+        let (b, at, _) = n.shared.template(p.miner, &mut || {
             choices += 1;
             if choices == 1 {
-                new_tip(&[]);
+                p.new_tip(&[]);
             }
         });
         assert_eq!((choices, at), (2, epoch()));
         assert_eq!((b.header.prev, b.txs.len()), (n.tip().1, 4));
 
         let mut choices = 0;
-        let (mut b, at) = n.shared.template(miner, &mut || {
+        let (mut b, at, _) = n.shared.template(p.miner, &mut || {
             choices += 1;
             let confirmed = [first];
-            new_tip(if choices == 3 { &confirmed } else { &[] });
+            p.new_tip(if choices == 3 { &confirmed } else { &[] });
         });
         assert_eq!((choices, at), (TEMPLATE_TRIES, epoch()));
         assert_eq!(b.header.prev, n.tip().1);
         assert_eq!(b.txs.len(), 3, "two of the three payments are left");
-        assert!(!ids(&b).contains(&first));
+        assert!(!paid(&b).contains(&first));
         let height = n.tip().0 + 1;
         let subsidy = n.shared.config.params.subsidy(height);
         assert_eq!(b.txs[0].outputs[0].value, subsidy + 9_000 + 1_000);

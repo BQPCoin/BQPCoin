@@ -568,14 +568,16 @@ are clients of it.
 * **Methods.** Node: `getinfo`, `getblockcount`, `gettxoutsetinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only), `setmining` (pause or resume the
   node's own `--mine-to` miner, optionally for exactly N more of its own
-  blocks; refused on a node without one). Its controls share one lock
+  blocks; refused on a node without one), `getmininginfo` (what that miner
+  has done; §5a, "Local mining"). Its controls share one lock
   with the miner's last check, submission and budget count, so once
   `setmining` returns, no block found before it is submitted or counted:
   a paused node's height stays put. The node can also start paused
   (`--mine-paused`). `getinfo` also reports
   the tip's and the next block's PoW targets, what the node asks of a
-  transaction (`min_relay_rate`; §5a, "Relay fees") and whether mining is
-  paused. Wallet: `createwallet` (returns the
+  transaction (`min_relay_rate`; §5a, "Relay fees"), whether mining is
+  paused, and whether it waits because the node is cut off
+  (`mining_isolated`). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
   `getnewaddress`, `getbalance`, `listunspent`, `send`, `dumpseed`, `rescanwallet`. Claims: `claimstatus`. Policies: `newpolicykey`,
@@ -2723,8 +2725,61 @@ over on the new tip, so `generatetoaddress` never returns a side-branch
 block as one it generated. The miner has just seen that exact header meet
 its target, so its PoW isn't evaluated again under the state lock (about
 176 ms at mainnet's calibration). At shutdown the `--mine-to` thread is
-told to stop (it gives up within one evaluation, or 100 ms of its wait
+told to stop (it gives up within one evaluation, or 20 ms of its wait
 between blocks) and joined before the RPC and the node stop.
+
+**Waiting while cut off** (`src/net/mining.rs`; `node
+--pause-mining-if-isolated SECS`, off by default). What a node mines while
+it has no peers is lost if the others mined more meanwhile. With this option
+the node's own miner waits once there has been no peer for SECS, on a
+monotonic clock:
+* **Who counts as a peer:** anyone whose `Version` has arrived, whether they
+  send blocks or not. On a network with one miner nobody else does, and that
+  is no reason to stop. Each peer starts the time again, also one that came
+  and went between two looks. A link that is dead without the node knowing
+  counts until `IDLE_TIMEOUT` (5 minutes) shows it.
+* **When it goes on:** once one peer has nothing more for us and none has
+  more to come. Before that it would mine on an old parent. A peer has more
+  to come while its headers are being checked (minutes, for a full page) or
+  blocks it has are missing. Once it has sent blocks or a full page of
+  headers, there may be more until it says that this was all, so a peer that
+  is behind doesn't end the wait between two pages of another's chain. An
+  answer to a question from before the last block no longer counts: whoever
+  sent that block may have left halfway.
+* **How long at most:** a peer that never answers, or announces a block and
+  never sends it, would hold that up for ever. So once a peer is back but
+  nothing new has come for SECS (no header checked and no block taken), the
+  miner goes on all the same.
+* **How soon:** it looks before every evaluation, and every 20 ms while it
+  doesn't mine. A block already found is still submitted.
+* **The operator's pause is separate** (`setmining`, `--mine-paused`).
+  Either one stops the miner, and neither ends the other or changes how many
+  blocks are left to mine. The time without peers runs on during a pause.
+* **Only this miner waits.** `generatetoaddress` and `Node::mine_block`
+  don't.
+
+Fork choice isn't involved: a node that waits and one that doesn't agree on
+every block. Where nobody else mines, nothing would be lost, and the option
+only makes the chain stand still while its miner is alone.
+
+**What the miner did** (`getmininginfo`, for the operator only: no peer is
+told). It counts from the start of the node: PoW evaluations finished, and
+how many a second of mining; the time spent mining, and waiting while cut
+off; templates built, and those given up because the tip had moved; blocks
+found, and those that became the tip. Of the latter it adds up fees, bytes
+and signatures, and says what share of their room for transactions the last
+two are. A reorganisation later corrects nothing. The times leave out the
+operator's pause and `--mine-every`'s wait between blocks.
+
+**The energy it takes** isn't the node's to know, and it doesn't guess.
+`scripts/mining_energy.py` divides measured energy by the evaluations
+counted meanwhile. The energy comes from the processor's own counters (RAPL:
+its packages, and their memory where that is counted apart), or from a power
+meter for the whole machine. It reports which, the idle power it was given,
+and the share of the time that the miner was mining. The counters count
+through a break in the mining. What a meter shows is the power at that
+moment, so with a meter the miner has to work all the time (99% of it).
+Otherwise, as without either source, there is no figure.
 
 One 8 MiB scratchpad is reused across templates and blocks rather than
 allocated per search. *Tests:* `tests/node_mining.rs` (shutdown and a
@@ -2736,18 +2791,30 @@ winning evaluation submitting nothing, and a competing block arriving
 during it moving the miner onto it; across a dozen refreshes of a header
 held fixed, the next nonce equal to the evaluations run, and the same for
 each of two concurrent miners with different payouts; a zero refresh
-interval still mining a block);
+interval still mining a block; a node cut off ending its search, and mining
+again only once it has caught up, however slowly, and whatever a peer that
+is behind says while another's headers are checked, between two pages of
+them, or after the other has left; the operator's pause and the blocks left
+to mine unchanged by that; silent peers not stopping the miner, and not
+holding it up for ever once cut off; a peer that came and went between two
+looks noticed; a block found as the node is cut off still submitted);
+`src/net/mining.rs` (the same decisions on a simulated clock);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
-promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
-(a `--mine-to` node mining, answering its RPC and stopping cleanly);
+promptly, the call answered "shutting down"; what `getmininginfo` reports);
+`tests/node_lifecycle.rs`
+(a `--mine-to` node mining, answering its RPC and stopping cleanly, and one
+that waits for want of peers; the option refused without a miner);
 `src/selection.rs` (the fixture above, and 3,000 random pools of up to 11
 transactions against all their subsets: both budgets kept, never less than
 fee per byte alone, the same choice whatever the order);
 `tests/block_template.rs` (a choice holding while payments arrive, and
 given up for a new tip, an unreconciled pool or a witness of another
 size); `src/net/node.rs` (a state that changes under every try still
-ending in a valid block); `tests/scale_relay.rs` and `src/mempool.rs` (the
-measurements, ignored in ordinary runs).
+ending in a valid block; what the miner counts when a block arrives in the
+middle of its search); `tests/scale_relay.rs` and `src/mempool.rs` (the
+measurements, ignored in ordinary runs); `scripts/mining_energy.py selftest`
+(the arithmetic, on made-up counters that start again at 0, and no figure
+from a meter for a miner that took breaks).
 
 ## 5c. The testnet **[built]**
 

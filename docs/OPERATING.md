@@ -123,7 +123,37 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   pays.
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
-  `bqpcoin rpc setmining true N` mines N blocks.
+  `bqpcoin rpc setmining true N` mines N blocks. `bqpcoin rpc
+  getmininginfo` says what the miner has done since the node started: its
+  PoW evaluations and how many a second, how long it mined, the blocks it
+  found, and what those collected in fees and how full they were. No peer is
+  told any of it.
+* **A miner without peers.** What a node mines while it has none is lost if
+  the others mined more meanwhile. With `--pause-mining-if-isolated SECS`
+  its miner waits once there has been no peer for that long (600, say), and
+  goes on when one is back and the node has caught up. While it waits,
+  `mining_isolated` is true in `bqpcoin rpc getinfo`.
+  * Peers that send no blocks don't make it wait, so the only miner of a
+    network goes on mining. Without peers it waits like any other. The chain
+    then stands still, although nothing it mined would have been lost.
+  * A dead link counts as a peer until the node notices, which can take 5
+    minutes.
+  * `setmining true` doesn't end the wait. To mine without peers after all,
+    restart the node without the option.
+* **What mining takes.** `scripts/mining_energy.py` measures the energy per
+  PoW evaluation while a node mines, from the processor's own counters:
+
+  ```bash
+  sudo scripts/mining_energy.py measure --bin "$(command -v bqpcoin)" \
+    --network test --datadir /var/lib/bqpcoin
+  ```
+
+  Virtual machines rarely show those counters. Without them, or to measure
+  the whole computer, use a power meter at the wall and pass what it shows
+  while the node mines as `--meter-watts W`. The node then has to mine all
+  the time: the script doesn't guess what a pause took, and gives no figure.
+  Nor does it without counters or a meter. The top of the script says how to
+  tell what mining adds from what the computer takes anyway.
 * **Seeds only.** Peers pass on the IP address of a node that accepts
   connections, and any node also connects to addresses it hears of, which
   shows them its own. A node that should do neither, such as one that only
@@ -136,7 +166,8 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
 
   It accepts no connections and connects only to those seeds. Give several:
   while none of them answers it has no peers, and a miner then extends a
-  chain nobody else sees. The seeds still see its address, and so does any
+  chain nobody else sees (or waits: "A miner without peers", above). The
+  seeds still see its address, and so does any
   `--connect` peer; a VPN hides it from them too. If the network changes
   while the node runs (a VPN comes up, say), restart it: it can take 5
   minutes to notice that its links are dead.
