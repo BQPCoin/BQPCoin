@@ -121,6 +121,10 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   operator's own choice: nodes with different ones agree on every block,
   but a payment only spreads through nodes that ask for no more than it
   pays.
+* **Do payments get out?** `relay_peers` in `bqpcoin rpc getinfo` counts the
+  outbound peers that take the node's transactions. While it is 0, payments
+  wait in the node, unless a peer that connected to it passes them on. After
+  a restart that can last for a minute or so.
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks. `bqpcoin rpc

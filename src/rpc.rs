@@ -843,6 +843,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 // transaction, in base units per 1,000 virtual bytes.
                 "min_relay_rate": node.min_relay_rate(),
                 "peers": node.peers().len(),
+                // The outbound ones that take this node's transactions. While
+                // there are none, its payments may not get out.
+                "relay_peers": node.relay_peers(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
                 "verification_caches": {

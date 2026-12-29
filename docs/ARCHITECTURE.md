@@ -575,9 +575,10 @@ are clients of it.
   a paused node's height stays put. The node can also start paused
   (`--mine-paused`). `getinfo` also reports
   the tip's and the next block's PoW targets, what the node asks of a
-  transaction (`min_relay_rate`; §5a, "Relay fees"), whether mining is
-  paused, and whether it waits because the node is cut off
-  (`mining_isolated`). Wallet: `createwallet` (returns the
+  transaction (`min_relay_rate`; §5a, "Relay fees"), how many outbound
+  peers take its own (`relay_peers`; §5b, "Block-relay-only connections"),
+  whether mining is paused, and whether it waits because the node is cut
+  off (`mining_isolated`). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
   `getnewaddress`, `getbalance`, `listunspent`, `send`, `dumpseed`, `rescanwallet`. Claims: `claimstatus`. Policies: `newpolicykey`,
@@ -2083,11 +2084,21 @@ In a small network those peers may be all that a restarted node can reach,
 and none of its own payments would leave it over such links. So a node that
 has had no outbound full-relay link for `NodeConfig::relay_wait` (30 s)
 trades one block-relay-only link for a full-relay one: it closes it, dials
-the same peer again and announces its pending transactions there. Its other
-block-relay-only links stay as they are. Inbound links don't count, since
-anyone can open one and pass nothing on. While any outbound full-relay link
-is up nothing is traded, so holding all of those doesn't make a node give a
-hidden one away.
+the same peer again and, if that peer takes transactions, announces its
+pending ones there. Its other block-relay-only links stay as they are.
+Inbound links don't count, since anyone can open one and pass nothing on.
+
+If a full-relay dial is in progress when the time is up, the node waits for
+its outcome, which takes 40 s at most, and starts no other meanwhile. If the
+dial succeeds, nothing is traded. If it fails, the trade follows at once.
+Dials and trades share one count of the links, so a trade doesn't take the
+node over its limit (`--max-outbound`).
+
+While any outbound full-relay link is up nothing is traded, so holding all
+of those doesn't make a node give a hidden one away. That holds even if the
+peer has asked for no gossip and the payments can't leave: `getinfo` then
+says so, since its `relay_peers` counts only the outbound peers that take
+transactions. Whether such a peer passes them on, no node can tell.
 
 **Feelers.** Every 2 minutes the node makes one short-lived connection to a
 random new-table entry. A successful handshake verifies the entry and
