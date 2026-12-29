@@ -299,7 +299,8 @@ fn a_fee_counts_the_leaves_that_are_left() {
 
 /// A given fee is refused for the coins it takes. An automatic one may pass
 /// over a coin whose key has no leaves left, take one that signs cheaply
-/// instead, and pay less: the refusal doesn't name that.
+/// instead, and pay less: the refusal doesn't name that. Here no given fee
+/// will do, so it names what the payment refused would need.
 #[test]
 fn a_refusal_names_more_than_was_offered() {
     let d = dir("named");
@@ -313,11 +314,73 @@ fn a_refusal_names_more_than_was_offered() {
     let (paid, required) = refused(w.pay(&chain, payee(), amount, offered));
     assert_eq!(paid, offered);
     assert!((4_300..4_500).contains(&required), "{required}");
+    for given in [4_201, 4_279, 4_280, 4_281, 4_458, 4_459] {
+        let (_, named) = refused(w.pay(&chain, payee(), amount, given));
+        assert!(named > given);
+    }
+    let r = w.pay(&chain, payee(), amount, 4_460);
+    assert!(matches!(r, Err(WalletError::InsufficientFunds { .. })));
     let automatic = Fee::AtLeast(offered);
     let tx = w
         .pay_with_fee(&chain, &|_| false, payee(), amount, automatic)
         .unwrap();
     assert_eq!((shape(&tx), fee(&chain, &tx)), ((2, 2), offered));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a refusal names is paid when it is given, and nothing just below it
+/// is. Paying more can use up the change, and then the node asks for less
+/// than it did for the payment refused, or take more coins, and then for
+/// more.
+#[test]
+fn the_least_a_refusal_names_will_do() {
+    // Give what is named for `offered`. Returns the payment's shape and fee.
+    let named = |w: &Wallet, chain: &mut Chain, amount, offered| {
+        let (_, least) = refused(w.pay(chain, payee(), amount, offered));
+        for given in (offered..least).rev().take(40) {
+            let r = refused(w.pay(chain, payee(), amount, given));
+            assert_eq!(r, (given, least), "{amount}");
+        }
+        let tx = w.pay(chain, payee(), amount, least).unwrap();
+        assert_eq!(fee(chain, &tx), least);
+        admitted(chain, &tx);
+        (shape(&tx), least)
+    };
+
+    // One signature asks for 4,319, and with change for 4,337. 4,318 would
+    // leave a change of 1. There is no more than this coin, or no need for
+    // more.
+    let w = trial(Wallet::from_seed([1; 64], FAST));
+    for values in [&[COIN_VALUE][..], &[COIN_VALUE, COIN_VALUE - 1_000]] {
+        let mut chain = paying(coins(w.primary_address(), values));
+        let mut named = |amount, offered| named(&w, &mut chain, amount, offered);
+        assert_eq!(named(COIN_VALUE - 4_319, 4_318), ((1, 1), 4_319));
+        assert_eq!(named(COIN_VALUE - 4_336, 4_300), ((1, 1), 4_336));
+        assert_eq!(named(COIN_VALUE - 4_337, 4_336), ((1, 1), 4_337));
+        assert_eq!(named(COIN_VALUE - 4_338, 4_300), ((1, 2), 4_337));
+        if values.len() == 2 {
+            let (shape, least) = named(COIN_VALUE - 4_318, 4_300);
+            assert!(shape == (2, 2) && least > 8_600, "{shape:?}: {least}");
+        }
+    }
+
+    // One-time signatures ask for 2,048 each, whatever the change. An
+    // automatic fee would pass over the second coin, whose key has no
+    // leaves left, and come to 4,095. A given one takes it, and then the
+    // third too.
+    let d = dir("least");
+    let path = d.join("state");
+    let mut w = trial(Wallet::generate_with_signing_state(HYBRID, &path).unwrap());
+    let (used_up, fresh) = (w.primary_address(), w.new_address().unwrap());
+    exhaust(&SigningState::open(&path).unwrap(), w.primary_key_id(), 0);
+    let outputs = [coins(fresh, &[COIN_VALUE, 2_200]), coins(used_up, &[2_300])];
+    let mut chain = paying(outputs.concat());
+    let mut named = |amount, offered| named(&w, &mut chain, amount, offered);
+    assert_eq!(named(COIN_VALUE - 2_048, 2_000), ((1, 1), 2_048));
+    let (amount, offered) = (COIN_VALUE - 2_000, 2_050);
+    assert_eq!(named(amount, offered), ((3, 2), 6_143));
+    let automatic = w.pay_with_fee(&chain, &|_| false, payee(), amount, Fee::AtLeast(offered));
+    assert_eq!(fee(&chain, &automatic.unwrap()), 4_095);
     let _ = std::fs::remove_dir_all(&d);
 }
 

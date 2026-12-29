@@ -104,8 +104,8 @@ impl std::fmt::Display for WalletError {
             ),
             WalletError::BelowRelayFee { paid, required } => write!(
                 f,
-                "a fee of {paid} base units is too low: for a transaction this large the node \
-                 asks for at least {required}"
+                "a fee of {paid} base units is too low for this transaction: the node asks for \
+                 at least {required}"
             ),
             WalletError::TooManySignatures { signatures, limit } => write!(
                 f,
@@ -1758,9 +1758,8 @@ impl Wallet {
     /// Cheap; a caller holding the chain lock releases it before
     /// [`Self::sign_payment`].
     ///
-    /// A given fee below what the node asks is refused, naming what an
-    /// automatic one comes to: paying more can take more coins, which ask
-    /// for more.
+    /// A given fee below what the node asks is refused, naming the least
+    /// that will do when it is given instead, if the coins allow one.
     pub(crate) fn draft_payment(
         &self,
         chain: &Chain,
@@ -1778,16 +1777,23 @@ impl Wallet {
             value: amount,
             address: to,
         };
-        let (draft, required) = self.lay_out_payment(chain, &coins, &pay, fee, cursors)?;
+        let lay_out =
+            |fee, pass_over| self.lay_out_payment(chain, &coins, &pay, fee, pass_over, cursors);
+        let (draft, required) = lay_out(fee, true)?;
         let paid = draft.fee();
         if paid as u128 >= required {
             return Ok(draft);
         }
-        let automatic = self.lay_out_payment(chain, &coins, &pay, Fee::AtLeast(paid), cursors);
+        // Paying more can use up the change, and then the node asks for
+        // less than it does here, or take more coins, and then it asks for
+        // more. So settle the fee as an automatic one, but with the coins
+        // that a given one takes: given as it is, it takes the same again.
+        // If they can't cover it, no given fee will do, and this names what
+        // the payment refused would need.
+        let least = lay_out(Fee::AtLeast(paid), false);
         Err(WalletError::BelowRelayFee {
             paid,
-            // Never less than this one needs, whatever coins the other took.
-            required: automatic.map_or(required, |(draft, _)| required.max(draft.fee() as u128)),
+            required: least.map_or(required, |(draft, _)| draft.fee() as u128),
         })
     }
 
@@ -1796,15 +1802,17 @@ impl Wallet {
     /// signed the way it can be now: only an automatic fee is sure to be as
     /// much.
     ///
-    /// Every coin adds to an automatic fee, and so can the change. A coin
-    /// worth no more than it adds is passed over. What is left, if it can't
-    /// pay for a change output, goes to the fee.
+    /// Every coin adds to an automatic fee, and so can the change. With
+    /// `pass_over`, a coin worth no more than it adds is passed over (one
+    /// adds nothing to a given fee). What is left, if it can't pay for a
+    /// change output, goes to the fee.
     fn lay_out_payment(
         &self,
         chain: &Chain,
         coins: &[(OutPoint, TxOut)],
         pay: &TxOut,
         fee: Fee,
+        pass_over: bool,
         cursors: Option<&SigningCursors>,
     ) -> Result<(PaymentDraft, u128), WalletError> {
         let (least, automatic) = match fee {
@@ -1860,7 +1868,11 @@ impl Wallet {
             let length = self.expect_signature(&mut snapshot, chain, idx, cursors)?;
             let with = bytes + input.size_with(length);
             let fee = price(idxs.len() + 1, with, alone);
-            if out.value as u128 <= fee - price(idxs.len(), bytes, alone) {
+            let adds = match pass_over {
+                true => fee - price(idxs.len(), bytes, alone),
+                false => 0,
+            };
+            if out.value as u128 <= adds {
                 continue;
             }
             total += out.value;
