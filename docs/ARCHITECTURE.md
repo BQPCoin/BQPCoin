@@ -1907,16 +1907,19 @@ change without forking anything). Every entry is identity-pinned,
 network's entries parse and carry an identity. An IP literal (IPv6 in
 brackets, stored bare) is pinned at start. A **name** is resolved by the
 node only when it needs seeds and a named one isn't connected, in the
-background, again every `NodeConfig::seed_retry` (60 s): DNS that is down at
-start, or addresses that change, don't leave a node isolated until a
-restart. Each name is looked up on its own, so a slow one holds up no other.
-The exception is an address that two names have: the first of them keeps it
-until its own next lookup is over. At most 16 lookups run at once, whatever
-the length of the list, and the names that have waited longest go first.
-An answer is good for those 60 s from the end of its own lookup, and an
-older one isn't dialled until the name has been looked up again: a seed that
-was connected for days may have moved, and dialling its old address would
-show the node's own to whoever has it now.
+background, and again for as long as that lasts: DNS that is down at start,
+or addresses that change, don't leave a node isolated until a restart.
+Each name is looked up on its own, and at most 16 lookups run at once. So in
+a list of up to 16 names a slow one holds up no other, except where two names
+have the same address: the first of them keeps it until its own next lookup
+is over. In a longer list, names that find all 16 places taken wait until a
+lookup ends. Those that have waited longest go first.
+An answer is good for `NodeConfig::seed_retry` (60 s) from the end of its own
+lookup. That is also the soonest a name is looked up again; one that has to
+wait for a place is looked up later. An older answer isn't dialled until the
+name has been looked up again: a seed that was connected for days may have
+moved, and dialling its old address would show the node's own to whoever has
+it now.
 A name that can't be looked up (DNS is down) keeps the addresses it had,
 as the seed is most likely still there, except on a seeds-only node
 (below). "No such name" is an answer, and leaves it none.

@@ -10,11 +10,11 @@
 //! The lists live in [`Params::default_seeds`](crate::params::Params);
 //! regtest's is empty, and so is mainnet's until launch nodes exist. A seed
 //! given by name is resolved by the node when it needs seeds, and again
-//! every `NodeConfig::seed_retry`, so DNS that is down at start or
-//! addresses that change don't leave it isolated; every address a name
-//! resolves to is a candidate, pinned to the seed's identity. A name that
-//! can't be looked up keeps the addresses it had, except on a seeds-only
-//! node.
+//! after `NodeConfig::seed_retry` at the soonest, so DNS that is down at
+//! start or addresses that change don't leave it isolated; every address a
+//! name resolves to is a candidate, pinned to the seed's identity. A name
+//! that can't be looked up keeps the addresses it had, except on a
+//! seeds-only node.
 //! Seeds are the last resort: anchors from the previous run and the
 //! address book are dialled first, and a node that already knows peers
 //! waits [`NodeConfig::seed_fallback_delay`](super::node::NodeConfig)
