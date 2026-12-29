@@ -843,12 +843,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             submit(node, tx)
         }
         "getrawmempool" => Ok(json!(node.with_state(|s| {
-            let mut ids: Vec<String> = s
-                .mempool
-                .select(usize::MAX, usize::MAX)
-                .iter()
-                .map(|t| t.txid().to_hex())
-                .collect();
+            let mut ids: Vec<String> = s.mempool.txids().map(|id| id.to_hex()).collect();
             ids.sort();
             ids
         }))),
