@@ -57,7 +57,8 @@ USAGE:
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--seeds-only] [--local-peers]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
-                   [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
+                   [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]
+                   [--pause-mining-if-isolated SECS]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE] [--utxo-cache MIB]
                    [--min-chain-work N] [--min-relay-rate N]
     bqpcoin import-chain --from OLD_DB --datadir DIR [--network regtest|test|test-rehearsal|main]
@@ -133,6 +134,11 @@ USAGE:
     accepts none and connects only to its seeds (and any --connect peer),
     never to an address it heard of, so only those peers see its address.
     Give several seeds: with none of them up, the node has no peers.
+
+    --pause-mining-if-isolated SECS: once the node has had no peers for SECS
+    seconds, its miner waits until one is back and the node has caught up.
+    What a node mines alone is lost if the others mined more meanwhile.
+    Without this the miner goes on. Peers that send no blocks don't stop it.
 
     --min-chain-work N: while this node's chain has less work than N (in
     PoW evaluations, as getinfo's chain_work), it downloads blocks only from
@@ -1766,6 +1772,7 @@ fn run_node(args: &[String]) {
     let mut mine_to: Option<Address> = None;
     let mut mine_every = 10u64;
     let mut mine_paused = false;
+    let mut pause_if_isolated: Option<u64> = None;
     let mut verbose = false;
     let mut rpc_listen: Option<String> = None;
     let mut snapshot: Option<std::path::PathBuf> = None;
@@ -1798,6 +1805,15 @@ fn run_node(args: &[String]) {
             "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
             "--mine-every" => mine_every = val().parse().unwrap_or_else(|_| usage()),
             "--mine-paused" => mine_paused = true,
+            "--pause-mining-if-isolated" => {
+                pause_if_isolated =
+                    Some(val().parse().ok().filter(|s| *s > 0).unwrap_or_else(|| {
+                        arg_error(
+                            "node: --pause-mining-if-isolated takes a whole number of seconds, \
+                             at least 1",
+                        )
+                    }))
+            }
             "--verbose" => verbose = true,
             "--rpc" => rpc_listen = Some(val()),
             "--snapshot" => snapshot = Some(val().into()),
@@ -1834,6 +1850,9 @@ fn run_node(args: &[String]) {
         if seeds.is_empty() && !(default_seeds && !params.default_seeds.is_empty()) {
             arg_error("node: --seeds-only needs at least one --seed NODEID@HOST:PORT");
         }
+    }
+    if pause_if_isolated.is_some() && mine_to.is_none() {
+        arg_error("node: --pause-mining-if-isolated needs --mine-to");
     }
     let resolve = |s: &str| -> SocketAddr {
         s.to_socket_addrs()
@@ -1915,6 +1934,7 @@ fn run_node(args: &[String]) {
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);
     }
+    cfg.pause_mining_if_isolated = pause_if_isolated.map(Duration::from_secs);
     let node_seeds = match (seeds.is_empty(), default_seeds) {
         (false, _) => format!("{} given", chosen.len()),
         (true, true) => format!("{} default", chosen.len()),

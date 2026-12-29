@@ -877,6 +877,95 @@ fn setmining_pauses_resumes_and_counts_blocks() {
     assert_eq!(r.code("setmining", json!(["yes"])), codes::INVALID_PARAMS);
 }
 
+/// `getmininginfo` reports what the node's own miner has done since it
+/// started, and with `getinfo`, whether it waits for want of peers. A node
+/// without a miner refuses it.
+#[test]
+fn getmininginfo_reports_what_the_miner_did() {
+    let n = node("rpc-mininginfo");
+    let r = Rpc::start(&n, &dir("mininginfo"));
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    assert_eq!(r.code("getmininginfo", json!([])), codes::MISC, "no miner");
+    let own = r.ok("createwallet", json!(["pw"]))["address"].clone();
+    mine(&n, own.as_str().unwrap(), 4);
+    r.ok("walletpassphrase", json!(["pw", 600]));
+    let txid = r.ok("send", json!([payee.to_string(), COIN, 3_000]));
+    let bytes = n.with_state(|s| {
+        let id = Hash512::from_hex(txid.as_str().unwrap()).unwrap();
+        s.mempool.get(&id).unwrap().to_bytes().len()
+    });
+
+    n.start_miner(payee, Duration::ZERO, true);
+    let i = r.ok("getmininginfo", json!([]));
+    for counted in ["evaluations", "templates", "blocks_found", "fees"] {
+        assert_eq!(i[counted], json!(0), "{counted}");
+    }
+    assert_eq!(i["mining_paused"], json!(true));
+    for unknown in [
+        "evaluations_per_second",
+        "byte_utilization",
+        "signature_utilization",
+        "pause_if_isolated_seconds",
+    ] {
+        assert_eq!(i[unknown], Value::Null, "{unknown}");
+    }
+    // One block with the payment and one without.
+    r.ok("setmining", json!([true, 2]));
+    let t = std::time::Instant::now();
+    while !n.mining_paused() && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let i = r.ok("getmininginfo", json!([]));
+    assert_eq!(i["mining_blocks_left"], json!(0));
+    assert_eq!(
+        (&i["blocks_found"], &i["blocks_accepted"]),
+        (&json!(2), &json!(2))
+    );
+    assert_eq!(
+        (&i["templates"], &i["templates_abandoned"]),
+        (&json!(2), &json!(0))
+    );
+    assert_eq!((&i["fees"], &i["signatures"]), (&json!(3_000), &json!(1)));
+    assert_eq!(i["bytes"], json!(bytes));
+    let p = Params::regtest();
+    let near = |name: &str, want: f64| {
+        let got = i[name].as_f64().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-9, "{name}: {got}, not {want}");
+    };
+    near("signature_utilization", 0.5 / p.max_block_signatures as f64);
+    near(
+        "byte_utilization",
+        bytes as f64 / (2 * miner::template_budget(&p)) as f64,
+    );
+    let evaluations = i["evaluations"].as_f64().unwrap();
+    assert!(evaluations >= 2.0);
+    near(
+        "evaluations_per_second",
+        evaluations / i["active_seconds"].as_f64().unwrap(),
+    );
+    assert_eq!(i["isolated_seconds"], json!(0.0));
+    assert_eq!(i["mining_isolated"], json!(false));
+
+    let n = node_with("rpc-isolated", Params::regtest(), |c| {
+        c.pause_mining_if_isolated = Some(Duration::from_millis(1_500))
+    });
+    let r = Rpc::start(&n, &dir("isolated"));
+    n.start_miner(payee, Duration::from_millis(100), false);
+    assert_eq!(r.ok("getinfo", json!([]))["mining_isolated"], json!(false));
+    let t = std::time::Instant::now();
+    while !n.mining_isolated() && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let g = r.ok("getinfo", json!([]));
+    assert_eq!(g["mining_isolated"], json!(true));
+    assert_eq!(g["mining_paused"], json!(false), "that is the operator's");
+    let i = r.ok("getmininginfo", json!([]));
+    assert_eq!(i["mining_isolated"], json!(true));
+    assert_eq!(i["pause_if_isolated_seconds"], json!(1.5));
+    assert!(i["isolated_seconds"].as_f64().unwrap() > 0.0);
+}
+
 /// An empty block on `prev` (not necessarily the tip), paying `to`, timed
 /// just after its parent: for building a rival branch.
 fn rival_block(n: &Node, prev: Hash512, to: Address) -> Block {

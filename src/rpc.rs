@@ -681,6 +681,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("getrawmempool", ""),
     ("generatetoaddress", "count address (regtest only)"),
     ("setmining", "enabled [blocks]"),
+    (
+        "getmininginfo",
+        "(what the node's own miner has done since it started)",
+    ),
     ("createwallet", "passphrase [scheme]"),
     ("restorewallet", "seed_hex passphrase [scheme] [keys]"),
     ("rescanwallet", "[keys]"),
@@ -710,6 +714,16 @@ pub const METHODS: &[(&str, &str)] = &[
     ("partialdecode", "partial_hex"),
     ("partialfinalize", "partial_hex [broadcast]"),
 ];
+
+fn needs_miner(node: &Node) -> Result<(), RpcError> {
+    match node.has_miner() {
+        true => Ok(()),
+        false => Err(err(
+            codes::MISC,
+            "this node has no miner: start it with --mine-to",
+        )),
+    }
+}
 
 fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
     let p = Params(p);
@@ -843,6 +857,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "next_target": format!("{:032x}", targets.1),
                 "mining_paused": mining_paused,
                 "mining_blocks_left": mining_blocks_left,
+                // Waiting because the node has no peers, whether or not it
+                // is paused as well.
+                "mining_isolated": node.mining_isolated(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))
         }
@@ -887,12 +904,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 .get(0)
                 .and_then(Value::as_bool)
                 .ok_or_else(|| params_err("enabled: true or false is required"))?;
-            if !node.has_miner() {
-                return Err(err(
-                    codes::MISC,
-                    "this node has no miner: start it with --mine-to",
-                ));
-            }
+            needs_miner(node)?;
             // The acknowledgement is the state the change set, read under
             // its own lock: the miner may count a block right after.
             let (paused, left) = match (on, p.opt_u64(1, "blocks")?) {
@@ -901,6 +913,42 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 (_, None) => node.set_mining(on),
             };
             Ok(json!({"mining_paused": paused, "blocks_left": left}))
+        }
+        "getmininginfo" => {
+            // For the operator only: no peer is told any of this.
+            needs_miner(node)?;
+            let s = node.mining_stats();
+            let (paused, left) = node.mining_status();
+            let (bytes, signatures) = node.with_state(|s| {
+                let p = s.chain.params();
+                (crate::miner::template_budget(p), p.max_block_signatures)
+            });
+            // The share of its blocks' room that their transactions took.
+            let used = |n: u64, per_block: usize| {
+                (s.accepted > 0).then(|| n as f64 / (s.accepted as f64 * per_block as f64))
+            };
+            let active = s.active.as_secs_f64();
+            Ok(json!({
+                "mining_paused": paused,
+                "mining_blocks_left": left,
+                "mining_isolated": node.mining_isolated(),
+                "pause_if_isolated_seconds":
+                    node.pause_mining_if_isolated().map(|d| d.as_secs_f64()),
+                "evaluations": s.evaluations,
+                "evaluations_per_second": (active > 0.0).then(|| s.evaluations as f64 / active),
+                "active_seconds": active,
+                "isolated_seconds": s.isolated.as_secs_f64(),
+                "templates": s.templates,
+                "templates_abandoned": s.abandoned,
+                "blocks_found": s.found,
+                "blocks_accepted": s.accepted,
+                // Of the accepted blocks, without their coinbases.
+                "fees": s.fees,
+                "bytes": s.bytes,
+                "signatures": s.signatures,
+                "byte_utilization": used(s.bytes, bytes),
+                "signature_utilization": used(s.signatures, signatures),
+            }))
         }
         "createwallet" | "restorewallet" => {
             let (pass, s, sch, at_least) = if method == "createwallet" {
