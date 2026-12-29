@@ -925,7 +925,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             });
             // The share of its blocks' room that their transactions took.
             let used = |n: u64, per_block: usize| {
-                (s.accepted > 0).then(|| n as f64 / (s.accepted as f64 * per_block as f64))
+                (s.accepted > 0).then_some(n as f64 / (s.accepted as f64 * per_block as f64))
             };
             let active = s.active.as_secs_f64();
             Ok(json!({
@@ -935,7 +935,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "pause_if_isolated_seconds":
                     node.pause_mining_if_isolated().map(|d| d.as_secs_f64()),
                 "evaluations": s.evaluations,
-                "evaluations_per_second": (active > 0.0).then(|| s.evaluations as f64 / active),
+                "evaluations_per_second": (active > 0.0).then_some(s.evaluations as f64 / active),
                 "active_seconds": active,
                 "isolated_seconds": s.isolated.as_secs_f64(),
                 "templates": s.templates,
