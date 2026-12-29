@@ -33,8 +33,9 @@ states them; and every required CI job finished successfully on the commit
 (any other check run, except those --ignore names, must also have
 succeeded). The gates a person signs
 off follow: the hosted testnet rehearsal, an independent rebuild, the
-testnet seeds, scope and the open problems. A draft release is never
-published by CI.
+testnet seeds, scope and the open problems. A version's own notice
+(NOTICES), if it has one, comes before all of them. A draft release is
+never published by CI.
 """
 
 import filecmp
@@ -53,6 +54,9 @@ ARCHES = ("x86_64", "aarch64")
 # Attached to every release: BQPCoin's own license, and those of the
 # third-party code in the binaries (scripts/third_party_licenses.py).
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt")
+# What the notes of one version say first, such as who it is for: VERSION.md
+# in this directory, if there is one (docs/RELEASE.md).
+NOTICES = os.path.join(ROOT, "docs", "release-notes")
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
 REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain", "launch")
@@ -396,6 +400,7 @@ def build_report(
     required=REQUIRED_CI,
     expect_version=None,
     expect_commit=None,
+    notices=NOTICES,
 ):
     """(markdown, failures). With EXPECT_VERSION (from the pushed tag) only
     that version's two binaries count, and any other file in DIST is a
@@ -467,6 +472,14 @@ def build_report(
     lines.append(f"Commit `{commit or 'unknown'}`.")
     toolchains = sorted({b["rustc"] or "unknown" for b in bins.values()}) or ["unknown"]
     lines.append(f"Rust {', '.join(toolchains)}; rustflags as in `.cargo/config.toml`, paths remapped.")
+    # The version's own notice. It is in the source, so the notes still have
+    # it after the release job has run again, which replaces edits made by hand.
+    notice = os.path.join(notices, f"{expect_version or version}.md")
+    if os.path.exists(notice):
+        text = (read_text(notice) or "").strip()
+        lines += ["", text]
+        if not text:
+            failures.append(f"this version's notice is empty or can't be read: {os.path.relpath(notice, ROOT)}")
     lines += ["", "## Binaries", "", "| File | SHA-256 of the file | glibc at least | Files agree | Built twice, identical |", "|---|---|---|---|---|"]
     for name, b in bins.items():
         lines.append(
@@ -640,6 +653,10 @@ def selftest():
             "conclusion": conclusion if status == "completed" else None,
         }
 
+    def write(path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
     green = {"check_runs": [run(n) for n in REQUIRED_CI] + [run("build (ubuntu-24.04)")]}
     params = (
         "bqpcoin-main\n  default seeds:     0\n  min chain work:    0\n  genesis:           provisional (launch-day value not set)\n"
@@ -713,14 +730,30 @@ def selftest():
         assert hashlib.sha256(binary("x86_64")).hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 
+        # A version's own notice comes first and changes nothing else, so the
+        # boxes stay as they are. Another version's isn't used.
+        notices = os.path.join(t, "notices")
+        os.makedirs(notices)
+        notice = os.path.join(notices, "0.1.0.md")
+        write(os.path.join(notices, "0.1.0-rc.1.md"), b"Not this one.\n")
+        assert build_report(good, green, params, notices=notices) == (md, [])
+        write(notice, b"## For a trial only\n\nThe rehearsal was skipped.\n")
+        md_n, fails = build_report(good, green, params, notices=notices, expect_version="0.1.0")
+        text = "## For a trial only\n\nThe rehearsal was skipped.\n\n"
+        before, after = md_n.split(text)
+        assert fails == [] and after.startswith("## Binaries\n"), (fails, md_n)
+        assert before + after == build_report(good, green, params, notices=t, expect_version="0.1.0")[0], md_n
+        assert "- [ ] **Hosted testnet rehearsal**" in after, md_n
+        for unreadable in (b"", b" \n", b"\xff\xfe"):
+            write(notice, unreadable)
+            md_n, fails = build_report(good, green, params, notices=notices)
+            assert len(fails) == 1 and "notice is empty or can't be read" in fails[0], (unreadable, fails)
+            assert fails[0] in md_n, md_n
+
         def mutated(label, change):
             d = make(os.path.join(t, label))
             change(d)
             return d
-
-        def write(path, data):
-            with open(path, "wb") as f:
-                f.write(data)
 
         bad_dists = {
             "zero-byte binary": lambda d: write(os.path.join(d, arm), b""),
@@ -1038,6 +1071,19 @@ def selftest():
     for bad in ("0.1.0", "v0.1.0-rc.1", "v0.1", "v0.1.0 "):
         assert check_tag(bad, "0.1.0"), bad
     assert check_tag("v0.1.0-rc.1", "0.1.0-rc.1") is None
+    # The links in this source's own notice, if it has one, work from a
+    # release page: they are whole, and those into this repository go to a
+    # file and a heading that the version's tag has.
+    current = cargo_version(ROOT)
+    tree = f"https://github.com/BQPCoin/BQPCoin/blob/v{current}/"
+    for link in re.findall(r"\]\(([^)]*)\)", read_text(os.path.join(NOTICES, f"{current}.md")) or ""):
+        assert link.startswith("https://"), link
+        if "/BQPCoin/BQPCoin/blob/" in link:
+            assert link.startswith(tree), link
+            path, _, anchor = link[len(tree) :].partition("#")
+            headings = re.findall(r"(?m)^#+ (.*)$", read_text(os.path.join(ROOT, path)) or "")
+            anchors = [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings]
+            assert headings and (not anchor or anchor in anchors), (link, anchors)
     print("qualification_report selftest: OK")
 
 

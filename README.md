@@ -357,25 +357,25 @@ crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery, and a wallet with an
 encrypted wallet file, a JSON-RPC interface and command-line clients.
 
-The current testnet release candidate is **0.1.0-rc.2**, for the public
-testnet only: Linux binaries for x86-64 and ARM64, with consensus rules
-version 10. It covers running a node, its wallet and its miner. BTC claims
-are disabled, and mainnet is not launched. It has no default seeds, so give
-a node at least one peer: `--seed NODEID@HOST:PORT`
-([docs/OPERATING.md](docs/OPERATING.md), "Run").
+The current testnet release candidate is **0.1.0-rc.2**, for the permanent
+testnet's private trial only ([docs/ROADMAP.md](docs/ROADMAP.md), "Private
+trial"). The hosted rehearsal that [docs/RELEASE.md](docs/RELEASE.md) asks
+for was skipped, and no seed address is published before a later release
+has passed it.
 
-It is the build for the permanent testnet's private trial
-([docs/ROADMAP.md](docs/ROADMAP.md)), and the hosted rehearsal that
-[docs/RELEASE.md](docs/RELEASE.md) asks for has not been run on it. The
-consensus rules are those of 0.1.0-rc.1, so the two run on one network.
-New since then:
+There are Linux binaries for x86-64 and ARM64. The release covers running a
+node, its wallet and its miner. BTC claims are disabled, and mainnet is not
+launched. It has no default seeds, so give a node at least one peer:
+`--seed NODEID@HOST:PORT` ([docs/OPERATING.md](docs/OPERATING.md), "Run").
+The consensus rules, version 10, are those of 0.1.0-rc.1, so the two run on
+one network. New since then:
 
 * a minimum relay fee, and block templates that take the best-paying of
   three selections;
 * `--seeds-only`, for a node whose address other nodes shouldn't pass on,
   and safer handling of seeds given by DNS name;
 * a node that comes back replaces its dead link at once, and its payments
-  get out even if it finds only the last peers it had;
+  can get out even if it finds only the last peers it had;
 * `--pause-mining-if-isolated`, and counters of what the miner does.
 
 [docs/OPERATING.md](docs/OPERATING.md), "Upgrading", says what to know

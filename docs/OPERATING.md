@@ -339,10 +339,13 @@ one-time signing state included. What to know first:
 
 * **Upgrade the nodes that pay.** Payments of a 0.1.0-rc.1 node can get
   stuck in two ways, and nothing tells the payer:
-  * Its wallet pays 10,000 base units for any payment. Nodes of 0.1.0-rc.2
-    ask for more ("Run", above), and so don't pass it on, if it carries more
-    than four one-time signatures, two SLH-DSA-192s ones or one SLH-DSA-256s
-    one.
+  * Its `send` pays 10,000 base units however large the payment is, unless
+    `--fee` says otherwise. At its default rate, a 0.1.0-rc.2 node passes
+    that on for up to 40,000 virtual bytes: the payment's size, or 8,190 for
+    each of its signatures if that comes to more. With both defaults, an
+    ordinary payment gets through if it carries at most four one-time
+    signatures, two SLH-DSA-192s ones or one SLH-DSA-256s one. For one with
+    both kinds, compare its virtual bytes. A higher `--fee` pays for more.
   * After a restart the node first goes back to two of its last peers, over
     links that carry blocks only. Its payments stay with it until it finds
     another peer. A 0.1.0-rc.2 node waits 30 seconds for one and then uses

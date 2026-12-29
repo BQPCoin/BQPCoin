@@ -56,7 +56,9 @@ automatically:
   jobs meanwhile) is retried. Malformed results, or fewer distinct runs
   than the response's total, are never certified.
 
-It also lists the gates below. If the release itself can't be assembled
+It also lists the gates below. If the version has a notice of its own,
+`docs/release-notes/VERSION.md`, the report starts with it: who the release
+is for, say, or what was skipped. If the release itself can't be assembled
 (listing its files, computing `SHA256SUMS` or writing the attach list
 fails), no attach list is written, so nothing is drafted, and the report
 says why. A missing or malformed file never stops the report: if an
@@ -84,10 +86,13 @@ verifying a download checks the ref and commit, not just the repository.
 1. Choose a commit on `main` whose CI is green.
 2. In a pull request, set Cargo.toml's `version`, run `cargo build` so
    Cargo.lock follows (CI builds with `--locked`), commit both, and say in
-   the README's status what the release covers. In the same pull request,
-   bring `default_seeds` and `min_chain_work` in `Params::testnet()` up to
-   date. Both stay empty until the testnet has nodes and a chain that are
-   kept ("Gates a person signs off", below). Merge it.
+   the README's status what the release covers. If only some people should
+   run it, or a gate is skipped, say so in `docs/release-notes/VERSION.md`,
+   with whole links and each paragraph on one line. In the same pull
+   request, bring `default_seeds` and `min_chain_work` in
+   `Params::testnet()` up to date. Both stay empty until the testnet has
+   nodes and a chain that are kept ("Gates a person signs off", below).
+   Merge it.
 3. Tag the merged commit and push the tag: `git tag v0.1.0-rc.1 && git push
    origin v0.1.0-rc.1`. The workflow does the rest.
 
@@ -108,7 +113,8 @@ the draft:
   builds on, not this build: the report asks for the candidate's report
   and `scripts/launch_commit.py check-diff CANDIDATE COMMIT` passing
   (docs/LAUNCH.md). `v0.1.0-rc.2` alone is published without this
-  rehearsal ([ROADMAP.md](ROADMAP.md), "Private trial").
+  rehearsal ([ROADMAP.md](ROADMAP.md), "Private trial"): its box stays
+  unticked, and its [notice](release-notes/0.1.0-rc.2.md) says so.
 * **Independent rebuild.** Someone other than CI ran
   `scripts/reproducible_build.sh --check` at the release commit with the
   release toolchain, on the same architecture, and got the same SHA-256.
@@ -143,7 +149,10 @@ the draft:
 * **Open problems** (ARCHITECTURE §8) reviewed for anything the release
   changes.
 
-Then edit the draft's notes if needed and publish it.
+Then edit the draft's notes: tick the boxes and link the reports. Do that
+after the release job's last run, since another run replaces the notes.
+Check that the version's own notice, if it has one, is still at the top,
+and publish the draft.
 
 ## License files
 
