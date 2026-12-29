@@ -3,12 +3,12 @@
 //! node's own one also waits while the node is cut off, if asked to.
 
 use bqpcoin::block::BlockHeader;
-use bqpcoin::chain::{ChainError, genesis_block};
+use bqpcoin::chain::ChainError;
 use bqpcoin::net::handshake::{self, Established, HandshakeConfig};
 use bqpcoin::net::message::Message;
 use bqpcoin::net::node::{Node, NodeConfig};
 use bqpcoin::*;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -411,8 +411,31 @@ struct Peer {
 impl Peer {
     /// Connected to `n`, with the `Version` that opens every link sent.
     fn of(n: &Node, tag: &str) -> Peer {
-        let params = Params::regtest();
-        let mut stream = TcpStream::connect(n.local_addr().unwrap()).unwrap();
+        let stream = TcpStream::connect(n.local_addr().unwrap()).unwrap();
+        let mut p = Peer::on(stream, n, tag, true);
+        p.say(Message::Version {
+            best_height: 0,
+            best_hash: n.with_state(|s| s.chain.block_at(0).unwrap().hash()),
+            user_agent: "played".into(),
+            listen_port: 0,
+            block_relay_only: false,
+        });
+        p
+    }
+
+    /// Dialled by `n`, and hasn't sent its `Version`.
+    fn dialled_by(n: &Arc<Node>, tag: &str) -> Peer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (dialler, at) = (n.clone(), listener.local_addr().unwrap());
+        let dials = std::thread::spawn(move || dialler.connect(at, None).map(|_| ()));
+        let p = Peer::on(listener.accept().unwrap().0, n, tag, false);
+        dials.join().unwrap().unwrap();
+        p
+    }
+
+    /// The handshake, as whoever `dialled` or as the other side.
+    fn on(mut stream: TcpStream, n: &Node, tag: &str, dialled: bool) -> Peer {
+        let params = n.with_state(|s| s.chain.params().clone());
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -423,16 +446,14 @@ impl Peer {
             puzzle_bits: params.p2p_puzzle_bits,
             admission: None,
         };
-        let link = handshake::initiate(&mut stream, &cfg, Some(&n.node_id())).unwrap();
-        let mut p = Peer { stream, link };
-        p.say(Message::Version {
-            best_height: 0,
-            best_hash: genesis_block(&params).hash(),
-            user_agent: "played".into(),
-            listen_port: 0,
-            block_relay_only: false,
-        });
-        p
+        let link = match dialled {
+            true => handshake::initiate(&mut stream, &cfg, Some(&n.node_id())),
+            false => handshake::respond(&mut stream, &cfg),
+        };
+        Peer {
+            stream,
+            link: link.unwrap(),
+        }
     }
 
     fn say(&mut self, m: Message) {
@@ -465,13 +486,14 @@ impl Peer {
 
 /// A node cut off stops mining. When a peer is back with a longer chain, it
 /// waits until it has all of that chain and the peer has no more, and mines
-/// on top of it.
+/// on top of it. Another peer that announced the same blocks, and then says
+/// nothing, doesn't hold that up.
 #[test]
 fn a_node_cut_off_mines_again_only_once_it_has_caught_up() {
     // Also how long it waits for the peer's next message, so generous.
     let limit = Duration::from_secs(5);
     let n = node_that_waits("cut-off", limit);
-    n.start_miner(to(), Duration::from_millis(250), false);
+    n.start_miner(to(), Duration::from_secs(1), false);
     assert!(eventually(|| n.mining_isolated()));
     let alone = n.mining_stats();
     assert_eq!(alone.accepted, u64::from(n.tip().0), "it mined until then");
@@ -494,36 +516,112 @@ fn a_node_cut_off_mines_again_only_once_it_has_caught_up() {
     let mut p = Peer::of(&n, "cut-off-peer");
     p.is_asked_for_headers();
     still_waits("a peer is back");
-    p.say(Message::Headers(headers));
-    let mut sent = 0;
-    while sent < theirs.len() {
-        let asked = p.hear(|m| match m {
-            Message::GetBlocks(ids) => Some(ids),
-            _ => None,
-        });
-        for id in asked {
-            sent += 1;
-            if sent == theirs.len() {
-                p.is_heard();
-                still_waits("one block is still to come");
-                assert_ne!(n.tip(), other.tip());
-            }
-            let block = theirs.iter().find(|b| b.hash() == id).unwrap();
-            p.say(Message::Block(block.clone()));
-        }
+    p.say(Message::Headers(headers.clone()));
+    let asked = p.hear(|m| match m {
+        Message::GetBlocks(ids) => Some(ids),
+        _ => None,
+    });
+    assert_eq!(asked, theirs.iter().map(|b| b.hash()).collect::<Vec<_>>());
+    let mut silent = Peer::of(&n, "cut-off-silent");
+    silent.say(Message::Headers(headers));
+    silent.is_heard();
+    let (last, before) = theirs.split_last().unwrap();
+    for b in before {
+        p.say(Message::Block(b.clone()));
     }
+    p.is_heard();
+    still_waits("one block is still to come");
+    assert_ne!(n.tip(), other.tip());
+    p.say(Message::Block(last.clone()));
     p.is_asked_for_headers();
     assert_eq!(n.tip(), other.tip(), "it has the peer's chain");
     still_waits("the peer may have more");
+    let t = Instant::now();
     p.say(Message::Headers(vec![]));
+    assert!(eventually(|| !n.mining_isolated()));
+    assert!(t.elapsed() < limit / 2, "it hasn't given up on the other");
 
     let (height, tip) = other.tip();
     assert!(eventually(|| n.tip().0 > height));
-    assert!(!n.mining_isolated());
     let below = n.with_state(|s| s.chain.block_at(height).unwrap().hash());
     assert_eq!(below, tip, "on top of the peer's chain");
     let now = n.mining_stats();
     assert!(now.isolated >= Duration::from_millis(200), "{now:?}");
+}
+
+/// A catch-up that takes longer than the limit is waited for while headers
+/// or blocks keep coming.
+#[test]
+fn a_slow_catch_up_is_waited_for() {
+    let limit = Duration::from_millis(1_500);
+    let n = node_that_waits("slow", limit);
+    // Long between blocks, so that it has none of its own.
+    n.start_miner(to(), Duration::from_secs(60), false);
+    assert!(eventually(|| n.mining_isolated()));
+    let other = node("slow-other", Params::regtest());
+    let blocks: Vec<Block> = (0..4)
+        .map(|_| {
+            let h = other.mine_block(to()).unwrap();
+            other.with_state(|s| s.chain.block(&h)).unwrap()
+        })
+        .collect();
+
+    let mut p = Peer::of(&n, "slow-peer");
+    let headers = |b: &Block| Message::Headers(vec![b.header.clone()]);
+    let bodies = |b: &Block| Message::Block(b.clone());
+    let t = Instant::now();
+    for m in blocks.iter().map(headers).chain(blocks.iter().map(bodies)) {
+        p.say(m);
+        std::thread::sleep(limit / 3);
+        assert!(n.mining_isolated(), "after {:?}", t.elapsed());
+    }
+    assert_eq!(n.tip(), other.tip());
+    p.say(Message::Headers(vec![]));
+    assert!(eventually(|| !n.mining_isolated()));
+}
+
+/// A search that would go on for ever ends once the node is cut off, whether
+/// it keeps its template or renews it for every nonce. (None of those is
+/// given up because the tip moved.) A link on which no `Version` has come
+/// isn't a peer.
+#[test]
+fn a_node_cut_off_ends_its_search() {
+    for refresh in [Duration::from_secs(3_600), Duration::ZERO] {
+        let n = node_with("cut-off-search", unminable(), |c| {
+            c.pause_mining_if_isolated = Some(Duration::from_millis(400));
+            c.template_refresh = refresh;
+        });
+        n.start_miner(to(), Duration::ZERO, false);
+        let _p = Peer::dialled_by(&n, "no-version");
+        assert_eq!(n.peers().len(), 1);
+        assert!(eventually(|| n.mining_isolated()));
+        assert!(mines_nothing(&n));
+        assert_eq!(n.peers().len(), 1, "the link is still there");
+        let s = n.mining_stats();
+        assert!(s.evaluations > 1, "{s:?}");
+        assert_eq!(s.templates > 1, refresh.is_zero(), "{s:?}");
+        assert_eq!((s.abandoned, s.found), (0, 0), "{s:?}");
+    }
+}
+
+/// The time without peers starts again with every peer, also one that came
+/// and went while the miner wasn't looking.
+#[test]
+fn a_peer_that_came_and_went_starts_the_time_again() {
+    let limit = Duration::from_millis(600);
+    let n = node_that_waits("came-and-went", limit);
+    let b = barrier(&n);
+    n.start_miner(to(), Duration::ZERO, false);
+    assert!(eventually(|| b.won.load(Ordering::SeqCst)));
+    // While the miner is held it doesn't look at the peers.
+    std::thread::sleep(limit + Duration::from_millis(100));
+    let mut p = Peer::of(&n, "came-and-went-peer");
+    p.is_asked_for_headers();
+    drop(p);
+    assert!(eventually(|| n.peers().is_empty()));
+    b.release.store(true, Ordering::SeqCst);
+    assert!(eventually(|| n.mining_isolated()));
+    assert!(n.tip().0 > 1, "it mined on after the block it was held at");
 }
 
 /// The operator's pause and the blocks still to mine are left alone by a cut
@@ -594,14 +692,15 @@ fn silent_peers_do_not_stop_the_miner() {
 fn a_block_found_as_the_node_is_cut_off_counts() {
     let limit = Duration::from_millis(300);
     let n = node_that_waits("found-alone", limit);
-    let peer = node("found-alone-peer", Params::regtest());
-    connect(&n, &peer);
+    let mut p = Peer::of(&n, "found-alone-peer");
+    p.is_heard();
     let b = barrier(&n);
     n.start_miner(to(), Duration::ZERO, false);
     assert!(eventually(|| b.won.load(Ordering::SeqCst)));
     // While the miner is held it doesn't look at the peers.
-    n.disconnect(n.peers()[0].id);
-    std::thread::sleep(limit + Duration::from_millis(100));
+    drop(p);
+    assert!(eventually(|| n.peers().is_empty()));
+    std::thread::sleep(limit);
     b.release.store(true, Ordering::SeqCst);
     assert!(eventually(|| n.mining_isolated()));
     let s = n.mining_stats();
@@ -621,6 +720,12 @@ fn a_block_found_as_the_node_is_cut_off_counts() {
 #[test]
 fn a_block_found_too_late_is_counted_apart() {
     let n = node("too-late", Params::regtest());
+    let w = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    for _ in 0..3 {
+        n.mine_block(w.primary_address()).unwrap();
+    }
+    let tx = n.with_state(|s| w.pay(&s.chain, to(), COIN, 2_000));
+    n.submit_tx(tx.unwrap()).unwrap();
     let b = barrier(&n);
     n.start_miner(to(), Duration::ZERO, true);
     n.set_mining_blocks(1);
@@ -630,5 +735,7 @@ fn a_block_found_too_late_is_counted_apart() {
     assert!(eventually(|| n.mining_paused()));
     let s = n.mining_stats();
     assert_eq!((s.found, s.accepted, s.abandoned), (2, 1, 1));
-    assert_eq!((s.templates, n.tip().0), (2, 2));
+    assert_eq!((s.templates, n.tip().0), (2, 5));
+    // The payment was in it, and in the block that came first.
+    assert_eq!((s.fees, s.bytes, s.signatures), (0, 0, 0));
 }

@@ -9,7 +9,7 @@ nothing to measure it, there is no figure.
   mining_energy.py measure --datadir D --network N [--seconds 600]
       [--idle-watts W] [--out FILE]
       With the CPU's own energy counters (Linux: RAPL, on most Intel and AMD
-      processors, but not in a virtual machine). They cover the processor,
+      processors, but rarely in a virtual machine). They cover the processor,
       and its memory where that has a counter of its own, but not the rest
       of the machine: power supply, disks, fans. Reading them takes root.
 
@@ -167,8 +167,8 @@ def rpc(a, method):
     try:
         out = subprocess.run([a.bin, 'rpc', method, '--datadir', a.datadir, '--network', a.network],
                              capture_output=True, text=True, timeout=120)
-    except OSError as e:
-        raise Unmeasured(f'{a.bin} (--bin): {e.strerror}')
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unmeasured(f'{method}: {e}')
     if out.returncode != 0:
         raise Unmeasured(f'{method}: {out.stderr.strip() or out.stdout.strip()}')
     return json.loads(out.stdout)
@@ -235,8 +235,8 @@ def selftest():
         refused('no energy counters', lambda: Counters(root))
         limit = 262_143_328_850
         for d, name in [('intel-rapl', None), ('intel-rapl:0', 'package-0'), ('intel-rapl:0:0', 'core'),
-                        ('intel-rapl:0:1', 'dram'), ('intel-rapl:1', 'package-1'), ('intel-rapl:2', 'psys'),
-                        ('intel-rapl-mmio:0', 'package-0')]:
+                        ('intel-rapl:0:1', 'dram'), ('intel-rapl:1', 'package-1'), ('intel-rapl:1:0', 'core'),
+                        ('intel-rapl:2', 'psys'), ('intel-rapl-mmio:0', 'package-0')]:
             (root / d).mkdir()
             if name:
                 (root / d / 'name').write_text(name + '\n')
@@ -244,7 +244,7 @@ def selftest():
                 (root / d / 'energy_uj').write_text(str(limit - 1_000_000))
                 (root / d / 'max_energy_range_uj').write_text(f'{limit}\n')
         watts = {'intel-rapl:0': 60, 'intel-rapl:0:0': 50, 'intel-rapl:0:1': 5, 'intel-rapl:1': 35,
-                 'intel-rapl:2': 130, 'intel-rapl-mmio:0': 60}
+                 'intel-rapl:1:0': 30, 'intel-rapl:2': 130, 'intel-rapl-mmio:0': 7}
         assert list(counters(root)) == ['package-0', 'package-0 memory', 'package-1']
 
         # 100 W in all, over a span in which each counter starts again more
@@ -276,10 +276,11 @@ def selftest():
         assert m['joules_per_evaluation'] is None and '--idle-watts 100.0' in describe(m)[-1], m
 
         class Restarted(World):
-            """After 100 s. By the end it has counted more than at first."""
+            """A node 10 s old at first, and restarted 100 s later. At the look
+            after that it has already counted more than at first."""
 
             def info(self):
-                up = self.now - (0 if self.now < 1100 else 1100)
+                up = self.now - (990 if self.now < 1100 else 1100)
                 return {'evaluations': int(up * self.rate), 'active_seconds': up}
         refused('restarted', lambda: Restarted(root, {}, rate=5).measure(10_000, meter_watts=80))
 

@@ -2780,11 +2780,12 @@ winning evaluation submitting nothing, and a competing block arriving
 during it moving the miner onto it; across a dozen refreshes of a header
 held fixed, the next nonce equal to the evaluations run, and the same for
 each of two concurrent miners with different payouts; a zero refresh
-interval still mining a block; a node that was cut off mining again only
-once it has caught up, the operator's pause and the blocks left to mine
-unchanged by that, silent peers not stopping the miner, one that never
-answers not holding it up for ever, and a block found as the node is cut off
-still submitted);
+interval still mining a block; a node cut off ending its search, and mining
+again only once it has caught up, however slowly; the operator's pause and
+the blocks left to mine unchanged by that; silent peers not stopping the
+miner, and not holding it up for ever once cut off; a peer that came and
+went between two looks noticed; a block found as the node is cut off still
+submitted);
 `src/net/mining.rs` (the same decisions on a simulated clock);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"; what `getmininginfo` reports);

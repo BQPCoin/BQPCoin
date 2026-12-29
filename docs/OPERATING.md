@@ -148,8 +148,8 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
     --network test --datadir /var/lib/bqpcoin
   ```
 
-  Virtual machines don't show those counters. There, and to measure the
-  whole computer, use a power meter at the wall and pass what it shows as
+  Virtual machines rarely show those counters. Without them, or to measure
+  the whole computer, use a power meter at the wall and pass what it shows as
   `--meter-watts W`. The script doesn't guess: without either, it gives no
   figure. The top of the script says how to tell what mining adds from what
   the computer takes anyway.
