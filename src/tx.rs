@@ -117,6 +117,18 @@ pub struct TxIn {
     pub witness: Witness,
 }
 
+impl TxIn {
+    /// The bytes this input takes in its transaction once its signature,
+    /// empty so far, has the given length.
+    pub(crate) fn size_with(&self, signature: usize) -> usize {
+        let mut w = Writer::new();
+        w.raw(self.prev.txid.as_bytes()).u32(self.prev.index);
+        self.witness.encode(&mut w);
+        let empty = Writer::varint_len(0);
+        w.finish().len() - empty + Writer::varint_len(signature as u64) + signature
+    }
+}
+
 /// Ordinary transactions.
 pub const TX_VERSION: u32 = 1;
 /// Claim transactions: no inputs, one [`Claim`].

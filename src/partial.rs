@@ -278,9 +278,16 @@ impl PartialTx {
     /// of its signatures, those already present at their length and the
     /// rest at their scheme's longest (a hybrid's fallback, 16,225 bytes,
     /// whether or not a one-time leaf turns out to be available), and each
-    /// hashlock a 32-byte preimage. Checked before anyone signs, so an
+    /// hashlock a 32-byte preimage. A condition that has its `k` counts the
+    /// ones [`Self::finalize`] takes. Checked before anyone signs, so an
     /// oversized spend is refused before it uses a one-time leaf.
     pub fn max_final_size(&self) -> usize {
+        self.max_final_size_with(&BTreeMap::new())
+    }
+
+    /// [`Self::max_final_size`] once signatures of the given lengths, by
+    /// (input, condition, key) index, are added.
+    pub(crate) fn max_final_size_with(&self, adding: &BTreeMap<(usize, u8, u8), usize>) -> usize {
         // Counted, not built: empty signatures in the witnesses, and their
         // lengths added (a 10,000-input consolidation would otherwise
         // allocate hundreds of megabytes before being refused).
@@ -294,15 +301,21 @@ impl PartialTx {
                 .enumerate()
                 .map(|(c, cond)| match cond {
                     Condition::Keys { k, keys } => {
-                        let mut by_len: Vec<(usize, u8)> = keys
-                            .iter()
-                            .enumerate()
-                            .map(|(j, key)| {
-                                let have = p.signatures.get(&(c as u8, j as u8));
-                                (have.map_or(key.scheme.signature_len(), Vec::len), j as u8)
-                            })
-                            .collect();
-                        by_len.sort_by(|a, b| b.cmp(a));
+                        // Each key's signature, if it is there or coming.
+                        let known = |j: u8| {
+                            let present = p.signatures.get(&(c as u8, j)).map(Vec::len);
+                            present.or_else(|| adding.get(&(i, c as u8, j)).copied())
+                        };
+                        let all = 0..keys.len() as u8;
+                        let mut by_len: Vec<(usize, u8)> =
+                            all.clone().filter_map(|j| Some((known(j)?, j))).collect();
+                        if by_len.len() < *k as usize {
+                            let longest = |j: u8| keys[j as usize].scheme.signature_len();
+                            by_len = all
+                                .map(|j| (known(j).unwrap_or_else(|| longest(j)), j))
+                                .collect();
+                            by_len.sort_by(|a, b| b.cmp(a));
+                        }
                         let mut chosen: Vec<(u8, Vec<u8>)> = by_len
                             .into_iter()
                             .take(*k as usize)
@@ -327,6 +340,13 @@ impl PartialTx {
             });
         }
         tx.serialized_size_with(lens)
+    }
+
+    /// What it pays: its inputs less its outputs (never negative, as
+    /// [`Self::new`] checked).
+    pub fn fee(&self) -> crate::tx::Amount {
+        let inputs: crate::tx::Amount = self.inputs.iter().map(|p| p.spent.value).sum();
+        inputs - self.tx.total_output().unwrap_or(0)
     }
 
     pub fn is_complete(&self) -> bool {

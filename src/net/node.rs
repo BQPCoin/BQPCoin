@@ -3633,6 +3633,12 @@ impl Node {
         self.shared.config.min_chain_work
     }
 
+    /// What this node asks for before it relays or mines a transaction, in
+    /// base units per 1,000 virtual bytes ([`NodeConfig::min_relay_rate`]).
+    pub fn min_relay_rate(&self) -> crate::tx::Amount {
+        self.shared.config.min_relay_rate
+    }
+
     /// Mine one block on the current tip, paying `reward_to`, and
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
