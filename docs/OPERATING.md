@@ -149,10 +149,11 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   ```
 
   Virtual machines rarely show those counters. Without them, or to measure
-  the whole computer, use a power meter at the wall and pass what it shows as
-  `--meter-watts W`. The script doesn't guess: without either, it gives no
-  figure. The top of the script says how to tell what mining adds from what
-  the computer takes anyway.
+  the whole computer, use a power meter at the wall and pass what it shows
+  while the node mines as `--meter-watts W`. The node then has to mine all
+  the time: the script doesn't guess what a pause took, and gives no figure.
+  Nor does it without counters or a meter. The top of the script says how to
+  tell what mining adds from what the computer takes anyway.
 * **Seeds only.** Peers pass on the IP address of a node that accepts
   connections, and any node also connects to addresses it hears of, which
   shows them its own. A node that should do neither, such as one that only

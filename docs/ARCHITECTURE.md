@@ -2776,8 +2776,10 @@ operator's pause and `--mine-every`'s wait between blocks.
 counted meanwhile. The energy comes from the processor's own counters (RAPL:
 its packages, and their memory where that is counted apart), or from a power
 meter for the whole machine. It reports which, the idle power it was given,
-and the share of the time that the miner was mining. Without either source
-there is no figure.
+and the share of the time that the miner was mining. The counters count
+through a break in the mining. What a meter shows is the power at that
+moment, so with a meter the miner has to work all the time (99% of it).
+Otherwise, as without either source, there is no figure.
 
 One 8 MiB scratchpad is reused across templates and blocks rather than
 allocated per search. *Tests:* `tests/node_mining.rs` (shutdown and a
@@ -2811,7 +2813,8 @@ size); `src/net/node.rs` (a state that changes under every try still
 ending in a valid block; what the miner counts when a block arrives in the
 middle of its search); `tests/scale_relay.rs` and `src/mempool.rs` (the
 measurements, ignored in ordinary runs); `scripts/mining_energy.py selftest`
-(the arithmetic, on made-up counters that start again at 0).
+(the arithmetic, on made-up counters that start again at 0, and no figure
+from a meter for a miner that took breaks).
 
 ## 5c. The testnet **[built]**
 

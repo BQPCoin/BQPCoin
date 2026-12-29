@@ -16,13 +16,14 @@ nothing to measure it, there is no figure.
   mining_energy.py measure ... --meter-watts W
       With a power meter at the wall, which covers the whole machine: W is
       the power it shows while the node mines. That is steady, since mining
-      keeps a core busy.
+      keeps a core busy, but it says nothing about a pause. So if the miner
+      doesn't work all the time, there is no figure.
 
-      Either way, whatever else the machine does counts too. So first
-      measure with the miner paused (`bqpcoin rpc setmining false`), which
-      gives the idle power, and pass that to the next run as --idle-watts,
-      which then also says what mining adds. Use the same kind of
-      measurement for both.
+      Either way, whatever else the machine does counts too. So first find
+      the idle power, with the miner paused (`bqpcoin rpc setmining false`):
+      what `measure` says with the counters, or what the meter shows. Pass it
+      to the run with the miner at work as --idle-watts, which then also says
+      what mining adds. Use the same kind of measurement for both.
 
       --out writes the figures as JSON, with what they cover, the CPU and
       the node's build. It holds no address, peer or transaction.
@@ -44,6 +45,9 @@ POWERCAP = '/sys/class/powercap'
 # A counter starts again at 0 after its range, about 44 minutes at 100 W on
 # many processors: read it far more often than that.
 SAMPLE_SECS = 30
+# The share of a run that a miner measured with a power meter may stop for:
+# what the meter shows while it mines isn't what the machine takes then.
+METER_BREAKS = 0.01
 
 
 class Unmeasured(Exception):
@@ -106,7 +110,8 @@ class Counters:
 def measure(info, seconds, counted=None, meter_watts=None, idle_watts=None,
             clock=time.monotonic, sleep=time.sleep):
     """Watch the miner (`info`: its getmininginfo) for `seconds`, with the
-    energy from `counted` or from a meter showing `meter_watts`."""
+    energy from `counted` or from a meter that shows `meter_watts` while it
+    mines."""
     def look():
         # In this order every time, so that all three cover equal spans.
         return clock(), counted.joules() if counted else None, info()
@@ -117,8 +122,14 @@ def measure(info, seconds, counted=None, meter_watts=None, idle_watts=None,
         before, last = last[2], look()
         if any(last[2][k] < before[k] for k in ('evaluations', 'active_seconds')):
             raise Unmeasured('the node was restarted meanwhile: measure again')
-    took = last[0] - first[0]
-    evaluations, active = (last[2][k] - first[2][k] for k in ('evaluations', 'active_seconds'))
+        took = last[0] - first[0]
+        evaluations, active = (last[2][k] - first[2][k] for k in ('evaluations', 'active_seconds'))
+        # As soon as it is certain, not at the end of a long run.
+        if not counted and took - active > seconds * METER_BREAKS:
+            raise Unmeasured(
+                f'the miner worked for only {active:.0f} of {took:.0f} s (paused, cut off, or waiting between '
+                'blocks, --mine-every). What a meter shows while it mines says nothing about the rest: '
+                'measure while it mines without a break')
     joules = last[1] - first[1] if counted else meter_watts * took
     per = lambda j: j / evaluations if evaluations else None
     return {
@@ -263,13 +274,26 @@ def selftest():
             assert part in said, (part, said)
         assert 'only' not in said and 'few' not in said, said
 
-        # A meter covers it all, and needs no counters. Mining half the time.
-        m = World(root, {}, rate=0.1, busy=0.5).measure(600, meter_watts=80)
-        near(m['joules'], 48_000)
-        near(m['joules_per_evaluation'], 800)
-        assert m['joules_per_evaluation_over_idle'] is None
+        # They count through a break: mining half the time.
+        m = World(root, watts, rate=0.1, busy=0.5).measure(600, counted=Counters(root))
+        near(m['joules'], 60_000)
+        near(m['joules_per_evaluation'], 1_000)
         said = '\n'.join(describe(m))
-        assert 'whole machine' in said and 'only 50%' in said and 'few evaluations' in said, said
+        assert 'only 50%' in said and 'few evaluations' in said, said
+
+        # A meter covers it all, and needs no counters.
+        for busy in (1.0, 0.991):
+            m = World(root, {}, rate=1, busy=busy).measure(600, meter_watts=80, idle_watts=40)
+            near(m['joules'], 48_000)
+            near(m['joules_per_evaluation'], 80)
+            near(m['joules_per_evaluation_over_idle'], 40)
+            assert 'whole machine' in describe(m)[0], m
+        # It shows one moment. Whatever a break takes, that isn't it: there
+        # is no figure, and no waiting for the end of the run to say so.
+        for busy, looks in [(0.9899, 20), (0.5, 1), (0, 1)]:
+            w = World(root, {}, rate=1, busy=busy)
+            refused('without a break', lambda: w.measure(600, meter_watts=80, idle_watts=40))
+            assert len(w.slept) == looks, (busy, w.slept)
 
         # Paused: the idle power, and no energy per evaluation.
         m = World(root, watts, rate=0, busy=0).measure(60, counted=Counters(root))
