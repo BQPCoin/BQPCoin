@@ -1847,6 +1847,8 @@ pub(crate) fn check_tx_inputs<'a>(
     let mut jobs = vec![];
     let mut claim_job = None;
     let mut leaves = HashSet::new();
+    // Hashed once for all the inputs, and only to prepare verifications.
+    let txid = (mode == Checks::Full).then(|| tx.txid());
     if let Some(c) = &tx.claim {
         let root = params.snapshot_root.ok_or(ChainError::ClaimsDisabled)?;
         if c.proof.len() > params.max_claim_proof_bytes {
@@ -1882,7 +1884,7 @@ pub(crate) fn check_tx_inputs<'a>(
         if utxo.coinbase && spend_height - utxo.height < params.coinbase_maturity {
             return Err(ChainError::ImmatureCoinbaseSpend(input.prev));
         }
-        let sighash = (mode == Checks::Full).then(|| tx.sighash(chain_id, idx, &utxo.output));
+        let sighash = txid.map(|id| Transaction::sighash_of(&id, chain_id, idx, &utxo.output));
         // The (key, signature) pairs this input presents, and what they
         // sign: a key spend's sighash, or a policy spend's sighash bound to
         // the clause it reveals (unneeded when only checking state).
@@ -1933,12 +1935,12 @@ pub(crate) fn check_tx_inputs<'a>(
                     return Err(ChainError::DuplicateLeaf);
                 }
             }
-            if let Some(msg) = msg {
+            if let (Some(msg), Some(tx)) = (msg, txid) {
                 jobs.push(SigJob {
                     pk,
                     msg,
                     sig,
-                    tx: tx.txid(),
+                    tx,
                     input: idx,
                 });
             }

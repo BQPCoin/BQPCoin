@@ -230,10 +230,6 @@ impl Transaction {
         tagged_hash("BQPCOIN/wtxid/v1", &[self.txid().as_bytes(), &w.buf])
     }
 
-    /// The message signed for input `index`. Commits to the chain, the
-    /// whole witness-free transaction, which input is being signed, and the
-    /// value and address of the output being spent (so an offline signer
-    /// cannot be lied to about fees).
     /// Nullifiers of the stateful keys' one-time leaves this transaction's
     /// signatures use (none for stateless signatures).
     pub fn one_time_nullifiers(&self) -> Vec<Hash512> {
@@ -252,10 +248,22 @@ impl Transaction {
         v
     }
 
+    /// The message signed for input `index`. Commits to the chain, the
+    /// whole witness-free transaction, which input is being signed, and the
+    /// value and address of the output being spent (so an offline signer
+    /// cannot be lied to about fees).
     pub fn sighash(&self, chain_id: &Hash512, index: usize, spent: &TxOut) -> Hash512 {
+        Self::sighash_of(&self.txid(), chain_id, index, spent)
+    }
+
+    /// [`Self::sighash`] of the transaction with this txid. Computing the
+    /// txid once for all the inputs keeps checking a transaction linear in
+    /// its size: hashed again for each input, 2,048 inputs took over a
+    /// second.
+    pub fn sighash_of(txid: &Hash512, chain_id: &Hash512, index: usize, spent: &TxOut) -> Hash512 {
         let mut w = Writer::new();
         w.raw(chain_id.as_bytes())
-            .raw(self.txid().as_bytes())
+            .raw(txid.as_bytes())
             .u32(index as u32)
             .u64(spent.value)
             .raw(spent.address.0.as_bytes());

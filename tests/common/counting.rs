@@ -17,12 +17,15 @@ use std::time::{Duration, Instant};
 struct Counting;
 pub static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Every byte ever allocated, freed since or not.
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 static COUNT: AtomicBool = AtomicBool::new(true);
 
 fn grew(by: usize) {
     if COUNT.load(Ordering::Relaxed) {
         let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
         PEAK.fetch_max(now, Ordering::Relaxed);
+        TOTAL.fetch_add(by, Ordering::Relaxed);
     }
 }
 
@@ -85,6 +88,14 @@ pub fn measure_kept<R>(f: impl FnOnce() -> R) -> (R, Duration, usize, usize) {
         peak,
         LIVE.load(Ordering::Relaxed).saturating_sub(base),
     )
+}
+
+/// Run `f`; return its result and how much it allocated in all, whether or
+/// not it was freed again: a measure of copying that no timing disturbs.
+pub fn allocated<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = TOTAL.load(Ordering::Relaxed);
+    let r = f();
+    (r, TOTAL.load(Ordering::Relaxed) - before)
 }
 
 pub fn mib(b: usize) -> f64 {
