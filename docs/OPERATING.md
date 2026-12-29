@@ -111,6 +111,16 @@ bqpcoin node --network test --datadir /var/lib/bqpcoin --listen 0.0.0.0:19333
   syncing, or are on another chain: add a `--seed` you trust. After a
   testnet reset, use the release made for it. `--min-chain-work N`
   overrides the value and 0 turns it off.
+* **Relay fee.** The node takes, passes on and mines only transactions
+  that pay at least `min_relay_rate` (in `bqpcoin rpc getinfo`): 250 base
+  units per 1,000 bytes, unless `--min-relay-rate N` says otherwise (0:
+  whatever they pay). Each signature counts as at least 8,190 bytes, its
+  share of a block (ARCHITECTURE.md §5a, "Relay fees"). `bqpcoin send` pays
+  10,000 base units, or more if its node asks for more; a `--fee` below
+  that is refused, and the error says what the least is. The rate is each
+  operator's own choice: nodes with different ones agree on every block,
+  but a payment only spreads through nodes that ask for no more than it
+  pays.
 * **Mining**: `--mine-to ADDRESS` (an address from `bqpcoin wallet create`
   or `wallet address`); `--mine-paused` starts paused, and
   `bqpcoin rpc setmining true N` mines N blocks.

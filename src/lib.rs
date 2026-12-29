@@ -33,6 +33,7 @@ pub mod pow;
 pub mod pow_quantum;
 pub mod qualify;
 pub mod rpc;
+pub mod selection;
 pub mod sigagg;
 pub mod signing_state;
 pub mod snapshot;

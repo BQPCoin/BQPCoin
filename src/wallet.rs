@@ -18,7 +18,8 @@ use crate::crypto::{Address, KeyPair, PublicKey, SigScheme};
 use crate::descriptor::{Descriptor, KeyOrigin};
 use crate::partial::{PartialError, PartialTx};
 use crate::policy::{Condition, Policy, hashlock};
-use crate::signing_state::SigningState;
+use crate::selection::Room;
+use crate::signing_state::{LeafPlan, SigningState};
 use crate::tx::{Amount, OutPoint, Transaction, TxIn, TxOut, Witness};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -64,6 +65,13 @@ pub enum WalletError {
         limit: usize,
         inputs: usize,
     },
+    /// The fee is less than the wallet's node asks for a transaction this
+    /// large (local policy, [`Wallet::set_relay_rate`]): it wouldn't be
+    /// relayed or mined. Found before anything is signed.
+    BelowRelayFee {
+        paid: Amount,
+        required: u128,
+    },
     Partial(PartialError),
     /// The transaction would carry more signatures (a payment, one per
     /// input; a policy spend, each key condition's threshold) than a block
@@ -94,6 +102,11 @@ impl std::fmt::Display for WalletError {
                 "a payment from {inputs} inputs would be up to {bytes} bytes, more than a block \
                  template's {limit}: consolidate smaller coins first (pay yourself in parts)"
             ),
+            WalletError::BelowRelayFee { paid, required } => write!(
+                f,
+                "a fee of {paid} base units is too low for this transaction: the node asks for \
+                 at least {required}"
+            ),
             WalletError::TooManySignatures { signatures, limit } => write!(
                 f,
                 "the transaction would carry {signatures} signatures, more than a block's \
@@ -102,6 +115,11 @@ impl std::fmt::Display for WalletError {
             e => write!(f, "{e:?}"),
         }
     }
+}
+
+/// The length of a stateful scheme's one-time signatures.
+fn one_time_len(scheme: SigScheme) -> usize {
+    scheme.one_time_signature_len().expect("a stateful scheme")
 }
 
 /// Refuse a transaction that would carry more than `limit` signatures (the
@@ -126,6 +144,35 @@ fn fits_template(limit: usize, bytes: usize, inputs: usize) -> Result<(), Wallet
     Ok(())
 }
 
+/// What a payment or a sweep is to pay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fee {
+    /// This and no other: refused if the node asks for more, never raised.
+    Exactly(Amount),
+    /// This, or what the node asks for if that is more.
+    AtLeast(Amount),
+}
+
+impl Fee {
+    /// What is paid where the node asks for `required`.
+    fn given(self, required: u128) -> Result<Amount, WalletError> {
+        match self {
+            Fee::Exactly(paid) if (paid as u128) < required => {
+                Err(WalletError::BelowRelayFee { paid, required })
+            }
+            Fee::Exactly(fee) => Ok(fee),
+            // Past every amount there is, the funds run out first.
+            Fee::AtLeast(least) => {
+                Ok(Amount::try_from(required).map_or(Amount::MAX, |r| r.max(least)))
+            }
+        }
+    }
+}
+
+/// How often a transaction is drafted, if other signers keep taking the
+/// one-time leaves its fee counts on.
+const DRAFT_TRIES: usize = 3;
+
 /// Each stateful key's next unreserved leaf (by one-time key ID), read
 /// from the signing state before the chain lock.
 pub(crate) type SigningCursors = BTreeMap<crate::hash::Hash512, u32>;
@@ -138,17 +185,16 @@ pub type SigningHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 /// What signing needs from the chain, copied while the caller holds the
 /// chain (`Wallet::snapshot`), so that the signatures themselves, slow
 /// with hash-based keys, are made without it: the chain ID the messages
-/// commit to, the block template budget, and, for each stateful key the
-/// signing may use, which of the leaves it could take next the chain
-/// already records. Bound to the wallet that took it. Mempool admission
-/// revalidates the finished transaction against the chain as it is then.
+/// commit to, what a block template has room for, and, for each stateful
+/// key the signing may use, which of the leaves it could take next the
+/// chain already records. Bound to the wallet that took it. Mempool
+/// admission revalidates the finished transaction against the chain as it
+/// is then.
 #[derive(Clone)]
 pub(crate) struct ChainSnapshot {
     wallet: crate::hash::Hash512,
     chain_id: crate::hash::Hash512,
-    budget: usize,
-    /// The block signature budget (one signature per key input).
-    max_signatures: usize,
+    room: Room,
     /// Per stateful key (by one-time key ID): the leaves read, `from..to`,
     /// starting at the signing state's next leaf, just enough to find as
     /// many unrecorded leaves as the signing could use.
@@ -213,6 +259,12 @@ pub(crate) struct PartialDraft {
 }
 
 impl PaymentDraft {
+    /// What it pays.
+    fn fee(&self) -> Amount {
+        let inputs: Amount = self.spent.iter().map(|o| o.value).sum();
+        inputs - self.tx.outputs.iter().map(|o| o.value).sum::<Amount>()
+    }
+
     pub(crate) fn set_hook(&mut self, hook: Option<SigningHook>) {
         self.snapshot.hook = hook;
     }
@@ -428,6 +480,9 @@ pub struct Wallet {
     /// Durable one-time signing state for stateful keys. Without it, they
     /// sign with their stateless fallback.
     signing_state: Option<SigningState>,
+    /// What the node its transactions go to asks for
+    /// ([`Self::set_relay_rate`]).
+    relay_rate: Amount,
 }
 
 fn wallet_id(seed: &[u8; 64]) -> crate::hash::Hash512 {
@@ -467,6 +522,7 @@ impl Wallet {
                 preimages: HashMap::new(),
             }),
             signing_state: None,
+            relay_rate: 0,
         };
         w.new_address().expect("unlocked");
         w
@@ -487,6 +543,7 @@ impl Wallet {
             preimage_hashes: p.preimage_hashes.into_iter().collect(),
             secrets: None,
             signing_state: None,
+            relay_rate: 0,
         };
         for (i, pk) in p.keys {
             w.add_public(i, pk);
@@ -524,6 +581,24 @@ impl Wallet {
 
     pub fn is_locked(&self) -> bool {
         self.secrets.is_none()
+    }
+
+    /// What the node this wallet's transactions go to asks for, in base
+    /// units per 1,000 virtual bytes ([`crate::mempool::minimum_fee`]). One
+    /// that pays less is refused before anything is signed. 0, as a wallet
+    /// starts, asks for nothing: a wallet without a node signs what it is
+    /// told to.
+    pub fn set_relay_rate(&mut self, rate: Amount) {
+        self.relay_rate = rate;
+    }
+
+    /// What the node asks for a transaction of `bytes` with `signatures`,
+    /// where a template has `room`. It never falls as either grows: one
+    /// with more signatures than there is room for, which is refused for
+    /// them whatever it pays, is priced as a whole template.
+    fn relay_fee(&self, room: Room, bytes: usize, signatures: usize) -> u128 {
+        let vbytes = room.virtual_bytes(bytes, signatures);
+        crate::mempool::minimum_fee(self.relay_rate, vbytes.unwrap_or(bytes.max(room.bytes)))
     }
 
     /// Forget the seed, key pairs and preimages; keep tracking.
@@ -870,8 +945,34 @@ impl Wallet {
 
     /// Start spending tracked policy outputs, each `(outpoint, clause
     /// index)`, to `outputs`. Sign with [`Self::sign_partial`] and pass the
-    /// result ([`PartialTx::to_bytes`]) to co-signers.
+    /// result ([`PartialTx::to_bytes`]) to co-signers. Refused if, with
+    /// every signature at its longest, it wouldn't fit a block or would pay
+    /// less than the node asks: who will sign with a one-time leaf isn't
+    /// known yet.
     pub fn start_policy_spend(
+        &self,
+        chain: &Chain,
+        inputs: &[(OutPoint, usize)],
+        outputs: Vec<TxOut>,
+    ) -> Result<PartialTx, WalletError> {
+        let ptx = self.lay_out_policy_spend(chain, inputs, outputs)?;
+        let room = Room::of(chain.params());
+        fits_signatures(room.signatures, ptx.final_signature_count())?;
+        self.fits_partial(room, &ptx, ptx.max_final_size())?;
+        Ok(ptx)
+    }
+
+    /// A partial transaction of (at most) `bytes`, once finished, fits a
+    /// block template and pays what the node asks.
+    fn fits_partial(&self, room: Room, ptx: &PartialTx, bytes: usize) -> Result<(), WalletError> {
+        fits_template(room.bytes, bytes, ptx.inputs().len())?;
+        let required = self.relay_fee(room, bytes, ptx.final_signature_count());
+        Fee::Exactly(ptx.fee()).given(required)?;
+        Ok(())
+    }
+
+    /// [`Self::start_policy_spend`], whatever its size and fee.
+    fn lay_out_policy_spend(
         &self,
         chain: &Chain,
         inputs: &[(OutPoint, usize)],
@@ -918,17 +1019,7 @@ impl Wallet {
             outputs,
             lock_time: 0,
         };
-        let ptx = PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)?;
-        fits_template(
-            crate::miner::template_budget(chain.params()),
-            ptx.max_final_size(),
-            ptx.inputs().len(),
-        )?;
-        fits_signatures(
-            chain.params().max_block_signatures,
-            ptx.final_signature_count(),
-        )?;
-        Ok(ptx)
+        PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)
     }
 
     /// Refuse a partial transaction for another chain, or with an input
@@ -962,9 +1053,9 @@ impl Wallet {
     }
 
     /// The part of [`Self::sign_partial`] that needs the chain: check
-    /// `ptx` against it (every input an unspent output, the right chain,
-    /// a finished size that fits a block) and copy what signing needs. A
-    /// caller holding the chain lock releases it before
+    /// `ptx` against it (every input an unspent output, the right chain, no
+    /// more signatures than a block may carry) and copy what signing needs.
+    /// A caller holding the chain lock releases it before
     /// [`Self::sign_partial_draft`].
     pub(crate) fn prepare_partial(
         &self,
@@ -974,35 +1065,52 @@ impl Wallet {
     ) -> Result<PartialDraft, WalletError> {
         self.secrets()?;
         self.check_partial(chain, &ptx)?;
-        // Before any signature (or one-time leaf), whoever started it: the
-        // finished spend must fit a block, whichever paths its signers take.
-        fits_template(
-            crate::miner::template_budget(chain.params()),
-            ptx.max_final_size(),
-            ptx.inputs().len(),
-        )?;
-        // And carry no more signatures than a block may: the byte bound
-        // alone doesn't imply it (one-time signatures already present count
-        // at their short length).
+        // Before any signature (or one-time leaf), whoever started it: no
+        // more signatures than a block may carry. The byte bound alone
+        // doesn't imply it (one-time signatures already present count at
+        // their short length).
         fits_signatures(
             chain.params().max_block_signatures,
             ptx.final_signature_count(),
         )?;
-        let mut idxs = vec![];
-        for p in ptx.inputs() {
-            for cond in &p.clause.0 {
-                if let Condition::Keys { keys, .. } = cond {
-                    idxs.extend(keys.iter().filter_map(|pk| self.by_key.get(pk).copied()));
-                }
-            }
-        }
-        let snapshot = self.snapshot(chain, idxs, cursors)?;
+        let own = self.own_signatures(&ptx);
+        let snapshot = self.snapshot(chain, own.iter().map(|(_, idx)| *idx), cursors)?;
         Ok(PartialDraft { ptx, snapshot })
     }
 
+    /// The signatures this wallet adds to `ptx`, each by (input, condition,
+    /// key) index with its key: for the inputs spending policies it tracks,
+    /// its keys in order, stopping at each condition's threshold.
+    fn own_signatures(&self, ptx: &PartialTx) -> Vec<((usize, u8, u8), u32)> {
+        let mut own = vec![];
+        for (i, p) in ptx.inputs().iter().enumerate() {
+            if !self.descriptors.contains_key(&p.spent.address) {
+                continue;
+            }
+            for (c, cond) in p.clause.0.iter().enumerate() {
+                let Condition::Keys { k, keys } = cond else {
+                    continue;
+                };
+                let present = |j: usize| p.signatures.contains_key(&(c as u8, j as u8));
+                let have = (0..keys.len()).filter(|j| present(*j)).count();
+                own.extend(
+                    keys.iter()
+                        .enumerate()
+                        .filter(|(j, _)| !present(*j))
+                        .filter_map(|(j, pk)| Some(((i, c as u8, j as u8), *self.by_key.get(pk)?)))
+                        .take((*k as usize).saturating_sub(have)),
+                );
+            }
+        }
+        own
+    }
+
     /// Sign a [`PartialDraft`] without the chain: the transaction it
-    /// checked, by the wallet that checked it. Returns the transaction and
-    /// how many signatures were added.
+    /// checked, by the wallet that checked it. Refused, before anything is
+    /// signed, if the finished spend might not fit a block or might pay
+    /// less than the node asks, with this wallet's signatures as they will
+    /// be and those still missing at their longest. Returns the transaction
+    /// and how many signatures were added.
     pub(crate) fn sign_partial_draft(
         &self,
         draft: PartialDraft,
@@ -1015,40 +1123,21 @@ impl Wallet {
         if snap.wallet != self.id() || ptx.chain_id() != &snap.chain_id {
             return Err(WalletError::DraftMismatch);
         }
-        let snap = &snap;
-        let ptx = &mut ptx;
-        let mut added = 0;
-        for i in 0..ptx.inputs().len() {
-            let p = &ptx.inputs()[i];
-            if !self.descriptors.contains_key(&p.spent.address) {
-                continue;
-            }
-            let msg = ptx.message(i).expect("an input");
-            let clause = p.clause.clone();
-            for (c, cond) in clause.0.iter().enumerate() {
-                let Condition::Keys { k, keys } = cond else {
-                    continue;
-                };
-                for (j, pk) in keys.iter().enumerate() {
-                    let sigs = &ptx.inputs()[i].signatures;
-                    let have = sigs.keys().filter(|(cc, _)| *cc as usize == c).count();
-                    if have >= *k as usize {
-                        break;
-                    }
-                    if sigs.contains_key(&(c as u8, j as u8)) {
-                        continue;
-                    }
-                    let Some(&idx) = self.by_key.get(pk) else {
-                        continue;
-                    };
-                    let sig = self.sign_with(snap, idx, msg.as_bytes())?;
-                    ptx.add_signature(i, c as u8, j as u8, sig)
-                        .map_err(WalletError::Partial)?;
-                    added += 1;
-                }
-            }
+        let own = self.own_signatures(&ptx);
+        let slots: Vec<(u32, crate::hash::Hash512)> = own
+            .iter()
+            .map(|((i, _, _), idx)| (*idx, ptx.message(*i).expect("an input")))
+            .collect();
+        let signatures = self.sign_all(&snap, &slots, &|lens| {
+            let at = own.iter().map(|(at, _)| *at);
+            let adding = at.zip(lens.iter().copied()).collect();
+            self.fits_partial(snap.room, &ptx, ptx.max_final_size_with(&adding))
+        })?;
+        for (((i, c, k), _), sig) in own.iter().zip(signatures) {
+            ptx.add_signature(*i, *c, *k, sig)
+                .map_err(WalletError::Partial)?;
         }
-        Ok((ptx.clone(), added))
+        Ok((ptx, own.len()))
     }
 
     /// Reveal the preimages this wallet knows for input `input`'s
@@ -1107,22 +1196,35 @@ impl Wallet {
         to: Address,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
-        let cursors = self.signing_cursors();
-        let draft = self.draft_sweep(chain, outpoint, to, fee, cursors.as_ref())?;
-        self.finish_sweep(draft)
+        self.sweep_policy_with_fee(chain, outpoint, to, Fee::Exactly(fee))
     }
 
-    /// The part of [`Self::sweep_policy`] that needs the chain: choose the
-    /// clause, lay the spend out with its preimages (the wallet's own
-    /// spend, which it finalizes itself) and copy what signing needs. A
-    /// caller holding the chain lock releases it before
-    /// [`Self::finish_sweep`].
+    /// [`Self::sweep_policy`], with a fee that may follow what the node
+    /// asks ([`Self::set_relay_rate`]).
+    pub fn sweep_policy_with_fee(
+        &self,
+        chain: &Chain,
+        outpoint: OutPoint,
+        to: Address,
+        fee: Fee,
+    ) -> Result<Transaction, WalletError> {
+        self.settle(
+            &mut |cursors| self.draft_sweep(chain, outpoint, to, fee, cursors),
+            &|draft| self.finish_sweep(draft),
+        )
+    }
+
+    /// The part of [`Self::sweep_policy_with_fee`] that needs the chain:
+    /// choose the clause, lay the spend out with its preimages (the
+    /// wallet's own spend, which it finalizes itself), settle its fee, and
+    /// copy what signing needs. A caller holding the chain lock releases it
+    /// before [`Self::finish_sweep`].
     pub(crate) fn draft_sweep(
         &self,
         chain: &Chain,
         outpoint: OutPoint,
         to: Address,
-        fee: Amount,
+        fee: Fee,
         cursors: Option<&SigningCursors>,
     ) -> Result<PartialDraft, WalletError> {
         let coin = self
@@ -1134,6 +1236,22 @@ impl Wallet {
         let clause = coin
             .best_ready(&self.descriptors[&coin.output.address].policy, h, t)
             .ok_or(WalletError::NotSpendableAlone(outpoint))?;
+        let spend = |value| {
+            let outputs = vec![TxOut { value, address: to }];
+            let mut ptx = self.lay_out_policy_spend(chain, &[(outpoint, clause)], outputs)?;
+            self.release_preimages(chain, &mut ptx, 0)?;
+            Ok::<_, WalletError>(ptx)
+        };
+        // It is as large whatever it pays, so size it before settling that.
+        let ptx = spend(coin.output.value)?;
+        let mut snap = self.empty_snapshot(chain)?;
+        let mut adding = BTreeMap::new();
+        for (at, idx) in self.own_signatures(&ptx) {
+            adding.insert(at, self.expect_signature(&mut snap, chain, idx, cursors)?);
+        }
+        let bytes = ptx.max_final_size_with(&adding);
+        let required = self.relay_fee(snap.room, bytes, ptx.final_signature_count());
+        let fee = fee.given(required)?;
         let value = coin
             .output
             .value
@@ -1142,13 +1260,7 @@ impl Wallet {
                 available: coin.output.value,
                 needed: fee,
             })?;
-        let mut ptx = self.start_policy_spend(
-            chain,
-            &[(outpoint, clause)],
-            vec![TxOut { value, address: to }],
-        )?;
-        self.release_preimages(chain, &mut ptx, 0)?;
-        self.prepare_partial(chain, ptx, cursors)
+        self.prepare_partial(chain, spend(value)?, cursors)
     }
 
     /// Sign and finalize a sweep from [`Self::draft_sweep`], without the
@@ -1156,6 +1268,29 @@ impl Wallet {
     pub(crate) fn finish_sweep(&self, draft: PartialDraft) -> Result<Transaction, WalletError> {
         let (ptx, _) = self.sign_partial_draft(draft)?;
         ptx.finalize().map_err(WalletError::Partial)
+    }
+
+    /// Draft a transaction, then sign it. `draft` is given the signing
+    /// state's cursors, read before it takes the chain, and lets the chain
+    /// go again before `sign` runs.
+    ///
+    /// Another signer sharing the signing state can take a one-time leaf
+    /// in between that the fee counted on. Signing then refuses, with
+    /// nothing reserved, and it is drafted again. The last draft counts on
+    /// no leaves and uses none, so nothing can be taken from it.
+    pub(crate) fn settle<D>(
+        &self,
+        draft: &mut dyn FnMut(Option<&SigningCursors>) -> Result<D, WalletError>,
+        sign: &dyn Fn(D) -> Result<Transaction, WalletError>,
+    ) -> Result<Transaction, WalletError> {
+        for _ in 1..DRAFT_TRIES {
+            let cursors = self.signing_cursors();
+            match sign(draft(cursors.as_ref())?) {
+                Err(WalletError::BelowRelayFee { .. }) => {}
+                r => return r,
+            }
+        }
+        sign(draft(None)?)
     }
 
     /// Each stateful key's next unreserved leaf, from one read of the
@@ -1183,113 +1318,152 @@ impl Wallet {
         idxs: impl IntoIterator<Item = u32>,
         cursors: Option<&SigningCursors>,
     ) -> Result<ChainSnapshot, WalletError> {
-        let secrets = self.secrets()?;
-        let mut snap = ChainSnapshot {
-            wallet: self.id(),
-            chain_id: *chain.chain_id(),
-            budget: crate::miner::template_budget(chain.params()),
-            max_signatures: chain.params().max_block_signatures,
-            windows: HashMap::new(),
-            used: HashSet::new(),
-            hook: None,
-            hooked: std::cell::Cell::new(false),
-        };
-        let Some(cursors) = cursors else {
-            return Ok(snap);
-        };
-        let mut need: BTreeMap<crate::hash::Hash512, (u32, usize)> = BTreeMap::new();
+        let mut snap = self.empty_snapshot(chain)?;
         for idx in idxs {
-            let Some(key) = secrets.keys.get(&idx) else {
-                continue;
-            };
-            if let Some(id) = key.public_key().one_time_key_id() {
-                need.entry(id).or_insert((idx, 0)).1 += 1;
-            }
-        }
-        for (id, (idx, n)) in need {
-            let key = &secrets.keys[&idx];
-            let from = cursors.get(&id).copied().unwrap_or(0);
-            let (mut leaf, mut found) = (from, 0);
-            while found < n && leaf < key.one_time_keys() {
-                if chain.is_leaf_used(key.public_key(), leaf) {
-                    snap.used.insert((id, leaf));
-                } else {
-                    found += 1;
-                }
-                leaf += 1;
-            }
-            snap.windows.insert(id, (from, leaf));
+            self.expect_signature(&mut snap, chain, idx, cursors)?;
         }
         Ok(snap)
     }
 
-    /// For a payment `tx` (empty signatures) signed by keys `idxs`: plan a
-    /// one-time leaf for as many inputs of each stateful key as it has
-    /// leaves left, under one hold of the signing state, and reserve them
-    /// only if the payment then fits the template budget, with that key's
-    /// remaining inputs at their fallback and stateless inputs at their
-    /// scheme's longest. A key's first inputs (in input order) take its
-    /// leaves. `None` if there is no signing state or it still wouldn't
-    /// fit: then nothing is reserved.
-    fn plan_one_time(
+    /// A [`ChainSnapshot`] that covers no leaf yet.
+    fn empty_snapshot(&self, chain: &Chain) -> Result<ChainSnapshot, WalletError> {
+        self.secrets()?;
+        Ok(ChainSnapshot {
+            wallet: self.id(),
+            chain_id: *chain.chain_id(),
+            room: Room::of(chain.params()),
+            windows: HashMap::new(),
+            used: HashSet::new(),
+            hook: None,
+            hooked: std::cell::Cell::new(false),
+        })
+    }
+
+    /// How long one more signature with key `idx` will be: a one-time one
+    /// if, after those already asked about, the key has another leaf that
+    /// neither the signing state (as of `cursors`) nor the chain records;
+    /// otherwise its scheme's longest. `snap` then covers that leaf.
+    fn expect_signature(
+        &self,
+        snap: &mut ChainSnapshot,
+        chain: &Chain,
+        idx: u32,
+        cursors: Option<&SigningCursors>,
+    ) -> Result<usize, WalletError> {
+        let scheme = self.pubs[&idx].scheme;
+        if let Some(cursors) = cursors
+            && let Some(key) = self.secrets()?.keys.get(&idx)
+            && let Some(id) = key.public_key().one_time_key_id()
+        {
+            let from = cursors.get(&id).copied().unwrap_or(0);
+            let (_, to) = snap.windows.entry(id).or_insert((from, from));
+            while *to < key.one_time_keys() {
+                let leaf = *to;
+                *to += 1;
+                if !chain.is_leaf_used(key.public_key(), leaf) {
+                    return Ok(one_time_len(scheme));
+                }
+                snap.used.insert((id, leaf));
+            }
+        }
+        Ok(scheme.signature_len())
+    }
+
+    /// Sign `slots`, each a key and the message it signs, in order, if
+    /// `check` accepts the lengths of the signatures. It is asked before
+    /// anything is reserved or signed.
+    ///
+    /// First it is given the longest they can be, every hybrid key at its
+    /// fallback. If that passes, each signature takes a one-time leaf as it
+    /// is made, if its key has one left. If not, the leaves are planned for
+    /// all of them under one hold of the signing state (a key's first
+    /// signatures take what it has left) and reserved only if `check`
+    /// accepts the lengths that gives. A planned leaf then signs or the
+    /// whole fails: the longer signature isn't what was checked.
+    fn sign_all(
         &self,
         snap: &ChainSnapshot,
-        tx: &Transaction,
-        idxs: &[u32],
-    ) -> Result<Option<crate::signing_state::LeafPlan>, WalletError> {
-        let Some(state) = self.signing_state.as_ref() else {
-            return Ok(None);
-        };
+        slots: &[(u32, crate::hash::Hash512)],
+        check: &dyn Fn(&[usize]) -> Result<(), WalletError>,
+    ) -> Result<Vec<Vec<u8>>, WalletError> {
         let secrets = self.secrets()?;
+        let keys = slots
+            .iter()
+            .map(|(idx, _)| secrets.keys.get(idx).ok_or(WalletError::DraftMismatch))
+            .collect::<Result<Vec<&KeyPair>, _>>()?;
+        let scheme = |key: &KeyPair| key.public_key().scheme;
+        let longest: Vec<usize> = keys.iter().map(|k| scheme(k).signature_len()).collect();
+        let Err(mut refused) = check(&longest) else {
+            return slots
+                .iter()
+                .map(|(idx, msg)| self.sign_with(snap, *idx, msg.as_bytes()))
+                .collect();
+        };
+        // Per stateful key: its tree's size, and how many leaves it could use.
+        let ids: Vec<Option<crate::hash::Hash512>> = keys
+            .iter()
+            .map(|k| k.public_key().one_time_key_id())
+            .collect();
         let mut wants: Vec<(crate::hash::Hash512, u32, usize)> = vec![];
-        for idx in idxs {
-            let key = &secrets.keys[idx];
-            if let Some(id) = key.public_key().one_time_key_id() {
-                match wants.iter_mut().find(|(k, _, _)| *k == id) {
+        for (key, id) in keys.iter().zip(&ids) {
+            if let Some(id) = id {
+                match wants.iter_mut().find(|(k, _, _)| k == id) {
                     Some(w) => w.2 += 1,
-                    None => wants.push((id, key.one_time_keys(), 1)),
+                    None => wants.push((*id, key.one_time_keys(), 1)),
                 }
             }
         }
-        if wants.is_empty() {
-            return Ok(None);
-        }
-        let limit = snap.budget;
-        let one_time = SigScheme::LmsShake192Hybrid
-            .one_time_signature_len()
-            .expect("the hybrid's one-time length");
-        let ids: Vec<Option<crate::hash::Hash512>> = idxs
-            .iter()
-            .map(|i| secrets.keys[i].public_key().one_time_key_id())
-            .collect();
-        // The size with this plan: each key's first inputs one-time, the
-        // rest (and stateless inputs) at their scheme's longest.
-        let size = |plan: &crate::signing_state::LeafPlan| {
-            let mut taken: std::collections::BTreeMap<crate::hash::Hash512, usize> =
-                Default::default();
-            let lens = idxs.iter().zip(&ids).map(|(i, id)| match id {
-                Some(id) => {
-                    let k = taken.entry(*id).or_default();
-                    *k += 1;
-                    if *k <= plan.get(id).map_or(0, Vec::len) {
-                        one_time
-                    } else {
-                        self.pubs[i].scheme.signature_len()
-                    }
-                }
-                None => self.pubs[i].scheme.signature_len(),
-            });
-            tx.serialized_size_with(lens)
+        let state = match &self.signing_state {
+            Some(state) if !wants.is_empty() => state,
+            _ => return Err(refused),
         };
-        state
+        // The leaf each signature takes from a plan, if there is one for it.
+        let leaves = |plan: &LeafPlan| -> Vec<Option<u32>> {
+            let mut taken: BTreeMap<crate::hash::Hash512, usize> = BTreeMap::new();
+            ids.iter()
+                .map(|id| {
+                    let id = id.as_ref()?;
+                    let n = taken.entry(*id).or_default();
+                    *n += 1;
+                    plan.get(id)?.get(*n - 1).copied()
+                })
+                .collect()
+        };
+        let plan = state
             // Only leaves known to be unrecorded: one outside what the
             // snapshot read counts as used (skipped, never signed with).
             .reserve_plan(
                 &wants,
                 &|id, leaf| snap.leaf(id, leaf) != LeafStatus::Unused,
-                &mut |plan| size(plan) <= limit,
+                &mut |plan| {
+                    let lens: Vec<usize> = leaves(plan)
+                        .iter()
+                        .zip(&keys)
+                        .map(|(leaf, key)| match leaf {
+                            Some(_) => one_time_len(scheme(key)),
+                            None => scheme(key).signature_len(),
+                        })
+                        .collect();
+                    check(&lens).map_err(|e| refused = e).is_ok()
+                },
             )
-            .map_err(|_| WalletError::SigningState)
+            .map_err(|_| WalletError::SigningState)?;
+        let Some(plan) = plan else {
+            return Err(refused);
+        };
+        leaves(&plan)
+            .into_iter()
+            .zip(keys.iter().zip(slots))
+            .map(|(leaf, (key, (_, msg)))| {
+                snap.before_signature();
+                match leaf {
+                    Some(leaf) => key
+                        .sign_one_time(leaf, msg.as_bytes())
+                        .ok_or(WalletError::SigningState),
+                    None => Ok(key.sign(msg.as_bytes())),
+                }
+            })
+            .collect()
     }
 
     /// Sign `msg` with key `idx`: with a freshly reserved one-time leaf
@@ -1535,7 +1709,8 @@ impl Wallet {
         Ok(b)
     }
 
-    /// Build and sign a payment. Change returns to the primary address.
+    /// Build and sign a payment, with this fee. Change returns to the
+    /// primary address.
     pub fn pay(
         &self,
         chain: &Chain,
@@ -1558,96 +1733,194 @@ impl Wallet {
         amount: Amount,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
-        let cursors = self.signing_cursors();
-        let draft = self.draft_payment(chain, pending, to, amount, fee, cursors.as_ref())?;
-        self.sign_payment(draft)
+        self.pay_with_fee(chain, pending, to, amount, Fee::Exactly(fee))
     }
 
-    /// The part of [`Self::pay_excluding`] that needs the chain: select
-    /// the coins and lay the payment out, with empty signatures, and copy
-    /// what signing needs ([`ChainSnapshot`]). Cheap; a caller holding the
-    /// chain lock releases it before [`Self::sign_payment`].
+    /// [`Self::pay_excluding`], with a fee that may follow what the node
+    /// asks ([`Self::set_relay_rate`]).
+    pub fn pay_with_fee(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+        to: Address,
+        amount: Amount,
+        fee: Fee,
+    ) -> Result<Transaction, WalletError> {
+        self.settle(
+            &mut |cursors| self.draft_payment(chain, pending, to, amount, fee, cursors),
+            &|draft| self.sign_payment(draft),
+        )
+    }
+
+    /// The part of [`Self::pay_with_fee`] that needs the chain: settle the
+    /// coins, the change and the fee together, lay the payment out with
+    /// empty signatures, and copy what signing needs ([`ChainSnapshot`]).
+    /// Cheap; a caller holding the chain lock releases it before
+    /// [`Self::sign_payment`].
+    ///
+    /// A given fee below what the node asks is refused, naming the least
+    /// that will do when it is given instead, if the coins allow one.
     pub(crate) fn draft_payment(
         &self,
         chain: &Chain,
         pending: &dyn Fn(&OutPoint) -> bool,
         to: Address,
         amount: Amount,
-        fee: Amount,
+        fee: Fee,
         cursors: Option<&SigningCursors>,
     ) -> Result<PaymentDraft, WalletError> {
         self.secrets()?;
-        let needed = amount
-            .checked_add(fee)
-            .ok_or(WalletError::Partial(PartialError::Amounts))?;
         let mut coins = self.spendable(chain)?;
         coins.retain(|(op, _)| !pending(op));
         coins.sort_by_key(|(_, o)| std::cmp::Reverse(o.value));
-        let mut selected = vec![];
-        let mut total = 0;
-        for c in coins {
-            if total >= needed {
-                break;
-            }
-            total += c.1.value;
-            selected.push(c);
-        }
-        if total < needed {
-            return Err(WalletError::InsufficientFunds {
-                available: total,
-                needed,
-            });
-        }
-        let mut outputs = vec![TxOut {
+        let pay = TxOut {
             value: amount,
             address: to,
-        }];
-        if total > needed {
-            outputs.push(TxOut {
-                value: total - needed,
-                address: self.primary_address(),
-            });
+        };
+        let lay_out =
+            |fee, pass_over| self.lay_out_payment(chain, &coins, &pay, fee, pass_over, cursors);
+        let (draft, required) = lay_out(fee, true)?;
+        let paid = draft.fee();
+        if paid as u128 >= required {
+            return Ok(draft);
         }
+        // Paying more can use up the change, and then the node asks for
+        // less than it does here, or take more coins, and then it asks for
+        // more. So settle the fee as an automatic one, but with the coins
+        // that a given one takes: given as it is, it takes the same again.
+        // If they can't cover it, no given fee will do, and this names what
+        // the payment refused would need.
+        let least = lay_out(Fee::AtLeast(paid), false);
+        Err(WalletError::BelowRelayFee {
+            paid,
+            required: least.map_or(required, |(draft, _)| draft.fee() as u128),
+        })
+    }
+
+    /// Take from `coins`, the largest first, until they cover `pay` and the
+    /// fee. Returns the payment, and what the node asks for it when it is
+    /// signed the way it can be now: only an automatic fee is sure to be as
+    /// much.
+    ///
+    /// Every coin adds to an automatic fee, and so can the change. With
+    /// `pass_over`, a coin worth no more than it adds is passed over (one
+    /// adds nothing to a given fee). What is left, if it can't pay for a
+    /// change output, goes to the fee.
+    fn lay_out_payment(
+        &self,
+        chain: &Chain,
+        coins: &[(OutPoint, TxOut)],
+        pay: &TxOut,
+        fee: Fee,
+        pass_over: bool,
+        cursors: Option<&SigningCursors>,
+    ) -> Result<(PaymentDraft, u128), WalletError> {
+        let (least, automatic) = match fee {
+            Fee::Exactly(fee) => (fee, false),
+            Fee::AtLeast(fee) => (fee, true),
+        };
+        let needed = pay
+            .value
+            .checked_add(least)
+            .ok_or(WalletError::Partial(PartialError::Amounts))?;
+        let available = coins.iter().map(|(_, o)| o.value).sum();
+        if available < needed {
+            return Err(WalletError::InsufficientFunds { available, needed });
+        }
+        let mut snapshot = self.empty_snapshot(chain)?;
+        let room = snapshot.room;
         // The skeleton, with empty signatures: sizes are counted from it,
         // never by building signatures (a 10,000-input consolidation would
         // otherwise allocate hundreds of megabytes before being refused).
-        let tx = Transaction {
+        let mut tx = Transaction {
             version: 1,
             claim: None,
-            inputs: selected
-                .iter()
-                .map(|(op, o)| TxIn {
-                    prev: *op,
-                    witness: Witness::Key {
-                        public_key: self.pubs[&self.by_address[&o.address]].clone(),
-                        signature: vec![],
-                    },
-                })
-                .collect(),
-            outputs,
+            inputs: vec![],
+            outputs: vec![pay.clone()],
             lock_time: 0,
         };
-        let idxs: Vec<u32> = selected
-            .iter()
-            .map(|(_, o)| self.by_address[&o.address])
-            .collect();
-        let spent = selected.iter().map(|(_, o)| o.clone()).collect();
-        let snapshot = self.snapshot(chain, idxs.iter().copied(), cursors)?;
-        Ok(PaymentDraft {
+        // Its size with no input yet, without change and with it.
+        let alone = tx.serialized_size();
+        tx.outputs.push(pay.clone());
+        let with_change = tx.serialized_size();
+        tx.outputs.pop();
+        let varint_len = |n: usize| crate::encoding::Writer::varint_len(n as u64);
+        let asked = |inputs: usize, input_bytes: usize, rest: usize| {
+            let bytes = rest - varint_len(0) + varint_len(inputs) + input_bytes;
+            self.relay_fee(room, bytes, inputs)
+        };
+        let price = |inputs: usize, input_bytes: usize, rest: usize| match automatic {
+            true => asked(inputs, input_bytes, rest).max(least as u128),
+            false => least as u128,
+        };
+        let (mut total, mut bytes): (Amount, usize) = (0, 0);
+        let (mut spent, mut idxs) = (vec![], vec![]);
+        let mut covered = false;
+        for (prev, out) in coins {
+            let idx = self.by_address[&out.address];
+            let input = TxIn {
+                prev: *prev,
+                witness: Witness::Key {
+                    public_key: self.pubs[&idx].clone(),
+                    signature: vec![],
+                },
+            };
+            let length = self.expect_signature(&mut snapshot, chain, idx, cursors)?;
+            let with = bytes + input.size_with(length);
+            let fee = price(idxs.len() + 1, with, alone);
+            let adds = match pass_over {
+                true => fee - price(idxs.len(), bytes, alone),
+                false => 0,
+            };
+            if out.value as u128 <= adds {
+                continue;
+            }
+            total += out.value;
+            bytes = with;
+            tx.inputs.push(input);
+            spent.push(out.clone());
+            idxs.push(idx);
+            if total as u128 >= pay.value as u128 + fee {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            let needed = pay.value as u128 + price(idxs.len(), bytes, alone);
+            return Err(WalletError::InsufficientFunds {
+                available: total,
+                needed: Amount::try_from(needed).unwrap_or(Amount::MAX),
+            });
+        }
+        let left = total - pay.value;
+        let change = (left as u128).saturating_sub(price(idxs.len(), bytes, with_change)) as Amount;
+        let mut rest = alone;
+        if change > 0 {
+            rest = with_change;
+            tx.outputs.push(TxOut {
+                value: change,
+                address: self.primary_address(),
+            });
+        }
+        let required = asked(idxs.len(), bytes, rest);
+        let draft = PaymentDraft {
             tx,
             spent,
             idxs,
             snapshot,
-        })
+        };
+        Ok((draft, required))
     }
 
-    /// Sign a [`PaymentDraft`], without the chain: sized against the
-    /// template budget first (planning one-time leaves when only those
-    /// fit), so a payment too large is refused before any signature or
-    /// leaf. The chain may have moved on since the draft; mempool
-    /// admission checks the result against it as it is then.
+    /// Sign a [`PaymentDraft`], without the chain. Its size and what it pays
+    /// are checked first, with the signatures it will have
+    /// ([`Self::sign_all`]), so a payment too large for a block, or for its
+    /// fee, is refused before any signature or leaf. The chain may have
+    /// moved on since the draft; mempool admission checks the result
+    /// against it as it is then.
     pub(crate) fn sign_payment(&self, draft: PaymentDraft) -> Result<Transaction, WalletError> {
         self.secrets()?;
+        let fee = Fee::Exactly(draft.fee());
         let PaymentDraft {
             mut tx,
             spent,
@@ -1669,69 +1942,25 @@ impl Wallet {
         }
         // One signature per input: over the block budget, it could never be
         // mined. Refused before any leaf is planned or reserved.
-        fits_signatures(snap.max_signatures, idxs.len())?;
-        let scheme = |idx: &u32| self.pubs[idx].scheme;
-        // The fast path: every signature at its scheme's longest (a hybrid
-        // input at its 16,225-byte fallback), a bound that holds whether or
-        // not one-time leaves turn out to be available.
-        let bound = tx.serialized_size_with(idxs.iter().map(|i| scheme(i).signature_len()));
-        if bound <= snap.budget {
-            for (i, spent) in spent.iter().enumerate() {
-                let msg = tx.sighash(&snap.chain_id, i, spent);
-                tx.inputs[i].witness = Witness::Key {
-                    public_key: self.pubs[&idxs[i]].clone(),
-                    signature: self.sign_with(&snap, idxs[i], msg.as_bytes())?,
-                };
-            }
-        } else {
-            // Too large with every hybrid input at its fallback: plan the
-            // one-time leaves each key has left under one hold of the
-            // signing state, size the payment with them (the inputs left
-            // over at their fallback), and reserve them only if it fits.
-            // Nothing is reserved otherwise.
-            let planned = self.plan_one_time(&snap, &tx, &idxs)?;
-            let Some(plan) = planned else {
-                return Err(WalletError::TooLarge {
-                    bytes: bound,
-                    limit: snap.budget,
-                    inputs: tx.inputs.len(),
-                });
-            };
-            let mut next: std::collections::BTreeMap<crate::hash::Hash512, usize> =
-                Default::default();
-            for (i, spent) in spent.iter().enumerate() {
-                let idx = idxs[i];
-                let msg = tx.sighash(&snap.chain_id, i, spent);
-                let key = &self.secrets()?.keys[&idx];
-                let signature = match key.public_key().one_time_key_id() {
-                    // A planned leaf: it signs, or the payment fails. It
-                    // never silently falls back to the longer signature;
-                    // only the inputs the plan sized at their fallback use it.
-                    Some(id) => {
-                        let k = next.entry(id).or_default();
-                        let leaf = plan.get(&id).and_then(|v| v.get(*k)).copied();
-                        *k += 1;
-                        snap.before_signature();
-                        match leaf {
-                            Some(leaf) => key
-                                .sign_one_time(leaf, msg.as_bytes())
-                                .ok_or(WalletError::SigningState)?,
-                            None => key.sign(msg.as_bytes()),
-                        }
-                    }
-                    None => {
-                        snap.before_signature();
-                        key.sign(msg.as_bytes())
-                    }
-                };
-                tx.inputs[i].witness = Witness::Key {
-                    public_key: self.pubs[&idx].clone(),
-                    signature,
-                };
-            }
+        fits_signatures(snap.room.signatures, idxs.len())?;
+        let txid = tx.txid();
+        let slots: Vec<(u32, crate::hash::Hash512)> = idxs
+            .iter()
+            .zip(&spent)
+            .enumerate()
+            .map(|(i, (idx, out))| (*idx, Transaction::sighash_of(&txid, &snap.chain_id, i, out)))
+            .collect();
+        let signatures = self.sign_all(&snap, &slots, &|lens| {
+            let bytes = tx.serialized_size_with(lens.iter().copied());
+            fits_template(snap.room.bytes, bytes, idxs.len())?;
+            fee.given(self.relay_fee(snap.room, bytes, idxs.len()))?;
+            Ok(())
+        })?;
+        for (input, signature) in tx.inputs.iter_mut().zip(signatures) {
+            *input.witness.signature_mut().expect("a key spend") = signature;
         }
-        // The signed size, exactly (never above the bound above).
-        fits_template(snap.budget, tx.serialized_size(), tx.inputs.len())?;
+        // The signed size, exactly.
+        fits_template(snap.room.bytes, tx.serialized_size(), tx.inputs.len())?;
         Ok(tx)
     }
 }
@@ -1752,6 +1981,145 @@ mod snapshot_tests {
         let path = dir.join("state");
         let w = Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &path).unwrap();
         (w, path)
+    }
+
+    /// A chain whose first block pays each of `values` to `to`, matured.
+    fn paying(params: Params, to: Address, values: &[Amount]) -> Chain {
+        let mut chain = Chain::new(params);
+        for values in [values, &[1], &[1]] {
+            let (prev, height) = (chain.tip(), chain.height() + 1);
+            let coin = |&value| TxOut { value, address: to };
+            let outputs = values.iter().map(coin).collect();
+            let txs = vec![Transaction::coinbase(height, outputs)];
+            let mut b = crate::Block {
+                header: crate::BlockHeader {
+                    version: 1,
+                    prev,
+                    merkle_root: crate::block::merkle_root(&[txs[0].wtxid()]),
+                    time: 1_764_892_800 + 600 * height as u64,
+                    target: chain.expected_target(&prev),
+                    nonce: 0,
+                },
+                txs,
+            };
+            crate::miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+            chain.submit_block(b, None).unwrap();
+        }
+        chain
+    }
+
+    /// Use up `id`'s leaves but `left`, as another signer might.
+    fn exhaust(state: &SigningState, id: crate::hash::Hash512, left: u32) {
+        let taken = 1024 - left - state.next_leaf(&id).unwrap();
+        let plan = state.reserve_plan(&[(id, 1024, taken as usize)], &|_, _| false, &mut |_| true);
+        assert!(plan.unwrap().is_some());
+    }
+
+    /// A draft's fee is settled on the size the payment will have, counted
+    /// before there is any signature: one-time and fallback ones, with
+    /// change and without, and on both sides of 253 inputs, where their
+    /// count takes two more bytes.
+    #[test]
+    fn a_draft_is_priced_at_the_size_it_will_have() {
+        const VALUE: Amount = 10_000_000;
+        let (mut w, path) = hybrid_with_state("size");
+        // One base unit per byte, with too many signatures in a block for
+        // their share to count.
+        w.set_relay_rate(1_000);
+        let params = Params {
+            max_block_signatures: 1_000_000,
+            ..Params::regtest()
+        };
+        let to = Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f).primary_address();
+        let mut values = vec![VALUE; 300];
+        values.push(1);
+        let chain = paying(params, w.primary_address(), &values);
+        exhaust(&SigningState::open(&path).unwrap(), w.primary_key_id(), 251);
+        let cursors = w.signing_cursors();
+        let scheme = SigScheme::LmsShake192Hybrid;
+        for n in [1usize, 2, 251, 252, 253, 254, 300] {
+            let draft = |amount| {
+                let fee = Fee::AtLeast(0);
+                let draft = w.draft_payment(&chain, &|_| false, to, amount, fee, cursors.as_ref());
+                let draft = draft.unwrap();
+                assert_eq!(draft.tx.inputs.len(), n);
+                let size = draft.tx.serialized_size_with((0..n).map(|i| match i < 251 {
+                    true => one_time_len(scheme),
+                    false => scheme.signature_len(),
+                }));
+                (draft.tx.outputs.len(), draft.fee(), size as Amount)
+            };
+            let all = n as Amount * VALUE;
+            let (outputs, fee, size) = draft(all - VALUE + 1);
+            assert_eq!((outputs, fee), (2, size), "{n} inputs, with change");
+            // Without its 72 bytes of change, all there is goes out.
+            assert_eq!(draft(all - (size - 72)), (1, size - 72, size - 72));
+        }
+    }
+
+    /// Another signer takes a leaf that the fee counts on, after the draft.
+    /// It is drafted again, and in the end without leaves, where nobody can
+    /// get in between: an automatic fee then pays for the long signatures,
+    /// and an explicit one is refused. No leaf is reserved that doesn't
+    /// sign.
+    #[test]
+    fn a_fee_is_settled_again_when_its_leaves_are_taken() {
+        let (mut w, path) = hybrid_with_state("race");
+        w.set_relay_rate(crate::mempool::TRIAL_RELAY_RATE);
+        let to = Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f).primary_address();
+        let chain = paying(Params::regtest(), w.primary_address(), &[40_000; 2]);
+        let id = w.primary_key_id();
+        let state = SigningState::open(&path).unwrap();
+        // Pay with both coins while another signer takes a leaf after each
+        // of the first `losses` drafts. Returns the result, how many drafts
+        // it took, and how many leaves the wallet reserved.
+        let pay = |fee, losses: u32| {
+            let first = state.next_leaf(&id).unwrap();
+            let mut drafts = 0;
+            let tx = w.settle(
+                &mut |cursors| {
+                    let draft = w.draft_payment(&chain, &|_| false, to, 50_000, fee, cursors)?;
+                    if drafts < losses {
+                        state.reserve(&id, 1024).unwrap().unwrap();
+                    }
+                    drafts += 1;
+                    Ok(draft)
+                },
+                &|draft| w.sign_payment(draft),
+            );
+            let reserved = state.next_leaf(&id).unwrap() - first - losses.min(drafts);
+            (tx, drafts, reserved)
+        };
+        let paid = |tx: &Transaction| {
+            let lens = tx.inputs.iter().map(|i| i.witness.key().unwrap().1.len());
+            let scheme = SigScheme::LmsShake192Hybrid;
+            let one_time = lens.filter(|n| *n == one_time_len(scheme)).count();
+            (80_000 - tx.total_output().unwrap(), one_time)
+        };
+        for losses in [0, 1] {
+            for fee in [Fee::AtLeast(0), Fee::Exactly(4_095)] {
+                let (tx, drafts, reserved) = pay(fee, losses);
+                assert_eq!((drafts, reserved), (losses + 1, 2), "{fee:?}");
+                assert_eq!(paid(&tx.unwrap()), (4_095, 2), "{fee:?}");
+            }
+        }
+        let (tx, drafts, reserved) = pay(Fee::AtLeast(0), 2);
+        assert_eq!((drafts, reserved), (3, 0));
+        let (long, one_time) = paid(&tx.unwrap());
+        assert!(long > 8_190, "two long signatures: {long}");
+        assert_eq!(one_time, 0);
+        let (tx, _, reserved) = pay(Fee::Exactly(4_095), 2);
+        match tx {
+            Err(WalletError::BelowRelayFee { paid, required }) => {
+                assert_eq!((paid, required), (4_095, long as u128));
+            }
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(reserved, 0);
+        // A fee that covers the long signatures doesn't depend on who comes
+        // first.
+        let (tx, drafts, _) = pay(Fee::Exactly(long), 1);
+        assert_eq!((paid(&tx.unwrap()).0, drafts), (long, 1));
     }
 
     /// Without signing state no leaf is read: stateful keys fall back. With

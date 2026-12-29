@@ -3,9 +3,8 @@
 //! Only spends of confirmed outputs are accepted (no unconfirmed chains),
 //! and conflicting spends are rejected first-seen, as are two claims of the
 //! same snapshot entry and two signatures from one stateful key's one-time
-//! leaf. Transactions are
-//! prioritised by fee per byte — the right metric when signatures dominate
-//! transaction size.
+//! leaf. Relay and eviction price both bytes and signature slots. The
+//! pool's memory budget still counts physical bytes.
 //!
 //! The pool holds at most a byte budget of transactions: when full, a new
 //! one gets in only by paying a higher fee rate than those it evicts (the
@@ -16,6 +15,7 @@
 use crate::chain::{Chain, ChainError};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash};
+use crate::selection::{Room, SelectionEntry};
 use crate::tx::{Amount, OutPoint, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -23,6 +23,24 @@ use std::path::Path;
 
 /// The pool's default byte budget.
 pub const DEFAULT_MAX_BYTES: usize = 300 * 1024 * 1024;
+
+/// What a node of a public network asks by default, in base units per
+/// 1,000 virtual bytes: the private trial's rate, to be settled again
+/// before the testnet is announced (docs/ROADMAP.md).
+pub const TRIAL_RELAY_RATE: Amount = 250;
+
+/// Price a whole transaction against both template limits. A transaction
+/// within the signature budget has a signature charge no larger than the
+/// byte budget. Without any signature, as a claim, it pays for its bytes.
+pub fn virtual_bytes(bytes: usize, signatures: usize, params: &crate::Params) -> Option<usize> {
+    Room::of(params).virtual_bytes(bytes, signatures)
+}
+
+/// Round up once, after pricing all the inputs and outputs. Keep the
+/// result wide so even an extreme configured rate cannot wrap into range.
+pub fn minimum_fee(rate: Amount, vbytes: usize) -> u128 {
+    (rate as u128 * vbytes as u128).div_ceil(1_000)
+}
 
 /// The mempool file's magic and format version.
 const FILE_MAGIC: &[u8; 7] = b"BQPMEM1";
@@ -46,6 +64,11 @@ pub enum MempoolError {
     TooLargeForBlock {
         bytes: usize,
         limit: usize,
+    },
+    /// Local policy refusal. The fee is known but signatures are unchecked.
+    BelowRelayFee {
+        paid: Amount,
+        required: u128,
     },
     Invalid(ChainError),
 }
@@ -91,6 +114,8 @@ struct PoolEntry {
     tx: Transaction,
     fee: Amount,
     size: usize,
+    signatures: usize,
+    vbytes: usize,
     /// When the entry was added: distinguishes it from an earlier entry
     /// with the same txid (whose witness may have differed).
     seq: u64,
@@ -106,6 +131,7 @@ pub struct Mempool {
     /// Serialized bytes of the pooled transactions, and the most allowed.
     bytes: usize,
     max_bytes: usize,
+    relay_rate: Amount,
 }
 
 /// Write `txs` (in order) as a mempool file for the chain with ID
@@ -128,7 +154,7 @@ impl Default for Mempool {
     }
 }
 
-/// `a`'s fee rate is below `b`'s (fee per byte, compared exactly).
+/// `a`'s fee rate is below `b`'s (fee per virtual byte, compared exactly).
 fn lower_rate(a: (Amount, usize), b: (Amount, usize)) -> bool {
     (a.0 as u128) * (b.1 as u128) < (b.0 as u128) * (a.1 as u128)
 }
@@ -140,6 +166,12 @@ impl Mempool {
 
     /// A pool holding at most `max_bytes` of serialized transactions.
     pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_limits(max_bytes, 0)
+    }
+
+    /// Physical byte cap and minimum base units per 1,000 virtual bytes.
+    /// A zero rate permits free transactions.
+    pub fn with_limits(max_bytes: usize, relay_rate: Amount) -> Self {
         Mempool {
             txs: HashMap::new(),
             spent: HashMap::new(),
@@ -147,6 +179,7 @@ impl Mempool {
             next_seq: 0,
             bytes: 0,
             max_bytes,
+            relay_rate,
         }
     }
 
@@ -242,15 +275,30 @@ impl Mempool {
         if size > self.max_bytes {
             return Err(MempoolError::Full);
         }
+        let signatures = tx.signature_count();
+        let vbytes = virtual_bytes(size, signatures, chain.params())
+            .ok_or(MempoolError::Invalid(ChainError::TooManySignatures))?;
+        let checks = chain
+            .prepare_transaction(&tx)
+            .map_err(MempoolError::Invalid)?;
+        let required = minimum_fee(self.relay_rate, vbytes);
+        if (checks.fee as u128) < required {
+            return Err(MempoolError::BelowRelayFee {
+                paid: checks.fee,
+                required,
+            });
+        }
         let fee = chain
-            .check_transaction(&tx)
+            .verify_transaction(checks)
             .map_err(MempoolError::Invalid)?;
         // Over budget: evict the lowest-rate entries, but only if each pays
         // less than this one; otherwise this one doesn't get in.
         if self.bytes + size > self.max_bytes {
             let mut by_rate: Vec<(&Hash512, &PoolEntry)> = self.txs.iter().collect();
-            by_rate.sort_by(|(_, a), (_, b)| {
-                (a.fee as u128 * b.size as u128).cmp(&(b.fee as u128 * a.size as u128))
+            by_rate.sort_unstable_by(|(id_a, a), (id_b, b)| {
+                (a.fee as u128 * b.vbytes as u128)
+                    .cmp(&(b.fee as u128 * a.vbytes as u128))
+                    .then_with(|| id_a.cmp(id_b))
             });
             let mut freed = 0;
             let mut evict = vec![];
@@ -258,7 +306,7 @@ impl Mempool {
                 if self.bytes - freed + size <= self.max_bytes {
                     break;
                 }
-                if !lower_rate((e.fee, e.size), (fee, size)) {
+                if !lower_rate((e.fee, e.vbytes), (fee, vbytes)) {
                     return Err(MempoolError::Full);
                 }
                 freed += e.size;
@@ -268,17 +316,32 @@ impl Mempool {
                 self.remove(&id);
             }
         }
-        for i in &tx.inputs {
+        let seq = self.next_seq;
+        self.insert(
+            txid,
+            PoolEntry {
+                tx,
+                fee,
+                size,
+                signatures,
+                vbytes,
+                seq,
+            },
+        );
+        Ok(txid)
+    }
+
+    /// Record an entry that has been checked.
+    fn insert(&mut self, txid: Hash512, e: PoolEntry) {
+        for i in &e.tx.inputs {
             self.spent.insert(i.prev, txid);
         }
-        for n in tx.nullifiers() {
+        for n in e.tx.nullifiers() {
             self.nullifiers.insert(n, txid);
         }
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.bytes += size;
-        self.txs.insert(txid, PoolEntry { tx, fee, size, seq });
-        Ok(txid)
+        self.next_seq = e.seq + 1;
+        self.bytes += e.size;
+        self.txs.insert(txid, e);
     }
 
     /// The fee a pooled transaction pays, as found when it was admitted
@@ -287,26 +350,52 @@ impl Mempool {
         self.txs.get(txid).map(|e| e.fee)
     }
 
-    /// Highest fee-rate transactions fitting in `max_bytes` and, together,
-    /// carrying at most `max_signatures` signatures (the block's signature
-    /// budget): a transaction that would exceed either is skipped.
+    /// The highest-paying transactions that fit together in `max_bytes`
+    /// and `max_signatures` ([`crate::selection::choose`]).
     pub fn select(&self, max_bytes: usize, max_signatures: usize) -> Vec<Transaction> {
-        let mut entries: Vec<&PoolEntry> = self.txs.values().collect();
-        entries.sort_by(|a, b| {
-            // a.fee/a.size > b.fee/b.size  <=>  a.fee*b.size > b.fee*a.size
-            (b.fee as u128 * a.size as u128).cmp(&(a.fee as u128 * b.size as u128))
-        });
-        let (mut used, mut signatures) = (0, 0);
-        let mut out = vec![];
-        for e in entries {
-            let s = e.tx.signature_count();
-            if used + e.size <= max_bytes && signatures + s <= max_signatures {
-                used += e.size;
-                signatures += s;
-                out.push(e.tx.clone());
-            }
-        }
-        out
+        let room = Room {
+            bytes: max_bytes,
+            signatures: max_signatures,
+        };
+        let choice = crate::selection::choose(&self.selection_entries(), room);
+        let picked = self.picked(&choice.picked);
+        picked.into_iter().map(|(_, tx)| tx.clone()).collect()
+    }
+
+    /// Every pooled transaction, as far as choosing a block's goes. In no
+    /// order: the choice doesn't depend on one.
+    pub fn selection_entries(&self) -> Vec<SelectionEntry> {
+        self.txs
+            .iter()
+            .map(|(txid, e)| SelectionEntry {
+                txid: *txid,
+                seq: e.seq,
+                fee: e.fee,
+                bytes: e.size,
+                signatures: e.signatures,
+            })
+            .collect()
+    }
+
+    /// Those of `picked` still in the pool, in order. One that has left, or
+    /// has left and come back (its sequence number tells: its witness may
+    /// differ), isn't the transaction that was picked, and is left out.
+    pub fn picked<'a>(
+        &'a self,
+        picked: &'a [SelectionEntry],
+    ) -> Vec<(&'a SelectionEntry, &'a Transaction)> {
+        picked
+            .iter()
+            .filter_map(|p| {
+                let (tx, seq) = self.get_entry(&p.txid)?;
+                (seq == p.seq).then_some((p, tx))
+            })
+            .collect()
+    }
+
+    /// The pooled transactions' ids, in no order.
+    pub fn txids(&self) -> impl Iterator<Item = &Hash512> {
+        self.txs.keys()
     }
 
     /// Drop transactions that were confirmed, whose inputs are gone, one of
@@ -565,5 +654,113 @@ impl Deferred {
         }
         self.txs = keep;
         entered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Address, PublicKey, SigScheme};
+    use crate::tx::{TxIn, TxOut, Witness};
+    use std::time::Instant;
+
+    /// A payment from one input, with a signature of the right length that
+    /// signs nothing.
+    fn unsigned(n: u64, scheme: SigScheme, signature: usize) -> Transaction {
+        let id = |tag: &str| tagged_hash(tag, &[&n.to_le_bytes()]);
+        let out = |tag| TxOut {
+            value: 1,
+            address: Address(id(tag)),
+        };
+        Transaction {
+            version: crate::tx::TX_VERSION,
+            inputs: vec![TxIn {
+                prev: OutPoint {
+                    txid: id("BQPCOIN/test-input/v1"),
+                    index: 0,
+                },
+                witness: Witness::Key {
+                    public_key: PublicKey {
+                        scheme,
+                        bytes: vec![0; scheme.public_key_len()],
+                    },
+                    signature: vec![0; signature],
+                },
+            }],
+            outputs: vec![out("BQPCOIN/test-payee/v1"), out("BQPCOIN/test-change/v1")],
+            lock_time: 0,
+            claim: None,
+        }
+    }
+
+    /// What a template costs with the pool full: how long the node's lock
+    /// is held, and how long the rest takes without it.
+    ///
+    /// `cargo test --release --lib full_pool -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement: fills pools of 300 MiB"]
+    fn a_template_from_a_full_pool() {
+        let hybrid = SigScheme::LmsShake192Hybrid;
+        let short = (hybrid, hybrid.one_time_signature_len().unwrap());
+        let s192 = SigScheme::SlhDsaShake192s;
+        let long = (s192, s192.signature_len());
+        for (name, kinds) in [
+            ("one-time signatures", vec![short]),
+            ("192s signatures", vec![long]),
+            // As many bytes of each.
+            ("both", [vec![short; 13], vec![long]].concat()),
+        ] {
+            let chain = Chain::new(crate::Params::mainnet());
+            let mut pool = Mempool::new();
+            for n in 0u64.. {
+                let (scheme, len) = kinds[n as usize % kinds.len()];
+                let tx = unsigned(n, scheme, len);
+                let size = tx.serialized_size();
+                if pool.bytes + size > pool.max_bytes {
+                    break;
+                }
+                let vbytes = virtual_bytes(size, 1, chain.params()).unwrap();
+                // Rates between one and five times the trial floor.
+                let fee = minimum_fee(TRIAL_RELAY_RATE, vbytes) as u64;
+                let e = PoolEntry {
+                    fee: fee + fee * (n * 7919 % 4001) / 1000,
+                    size,
+                    signatures: 1,
+                    vbytes,
+                    seq: n,
+                    tx,
+                };
+                pool.insert(e.tx.txid(), e);
+            }
+            println!("{name}: {} transactions, {} bytes", pool.len(), pool.bytes);
+            let mut st = crate::net::node::State::new(chain, pool);
+            let to = Address(Hash512::ZERO);
+            for _ in 0..3 {
+                let t = Instant::now();
+                let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+                let whole = crate::miner::build_template(&st.chain, &st.mempool, to, 0);
+                let at_once = ms(t);
+                let t = Instant::now();
+                let snapshot = st.template_snapshot().0.unwrap();
+                let copy = ms(t);
+                let t = Instant::now();
+                let choice = snapshot.choose();
+                let choose = ms(t);
+                let t = Instant::now();
+                let parts = st.take_template(&snapshot, &choice).unwrap();
+                let take = ms(t);
+                let t = Instant::now();
+                let b = parts.into_block(to, 0);
+                let hash = ms(t);
+                assert_eq!(b, whole);
+                println!(
+                    "  locked {copy:.1} + {take:.1} ms, unlocked {choose:.1} + {hash:.1} ms; \
+                     in one hold {at_once:.1} ms; {:?}, {} chosen, fees {}",
+                    choice.strategy,
+                    choice.picked.len(),
+                    choice.fees
+                );
+            }
+        }
     }
 }

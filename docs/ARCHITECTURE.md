@@ -540,9 +540,9 @@ are clients of it.
   one-time leaf for nothing).
 * **Signing without the chain.** `send`, `sweeppolicy` and
   `partialsign` hold the node's chain lock only to draft: select the
-  coins (or check a partial's inputs against the chain), lay the
+  coins and fee (or check a partial's inputs against the chain), lay the
   transaction out and copy what signing needs (`ChainSnapshot`, bound to
-  the wallet that took it: the chain ID, the block template budget, and,
+  the wallet that took it: the chain ID, a block template's room, and,
   for each stateful key the signing may use, which of the leaves it could
   take next the chain records). The signing state itself is read once,
   before the chain lock (its read waits for the state's file lock), for
@@ -573,7 +573,8 @@ are clients of it.
   `setmining` returns, no block found before it is submitted or counted:
   a paused node's height stays put. The node can also start paused
   (`--mine-paused`). `getinfo` also reports
-  the tip's and the next block's PoW targets and whether mining is
+  the tip's and the next block's PoW targets, what the node asks of a
+  transaction (`min_relay_rate`; §5a, "Relay fees") and whether mining is
   paused. Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
@@ -604,27 +605,42 @@ are clients of it.
   the first. The node's own options and the standalone commands (`demo`,
   `keygen`, `params`, `pow-bench`, `pow-quantum`) follow the same rule;
   the node's `--connect` and `--seed` stay repeatable.
-* **Payments are sized to a block before they are signed** (local policy,
+* **Payments are sized and priced before they are signed** (local policy,
   not consensus: no rules-version change). `miner::template_budget`, the
   block limit less the miner's 4 KiB header-and-coinbase reserve
   (16,773,120 bytes on mainnet), is shared by the miner, the wallet and
-  the mempool:
+  the mempool, and so is what a node asks for a transaction (§5a, "Relay
+  fees"):
+  * without a fee, `send` and `sweeppolicy` pay 10,000 base units
+    (`rpc::DEFAULT_FEE`), or what the node asks for that transaction if it
+    is more. A given fee is paid as given: never raised, and refused
+    before anything is signed if the node asks for more. The refusal
+    (`WalletError::BelowRelayFee`) names the least that will do when it is
+    given instead, counting the coins and the change it leads to, as long
+    as the wallet has the coins for one that does;
+  * a payment's coins, change and fee are settled together, since each
+    adds to the size. The largest coins go first, each counted at the
+    signature it will have now: one-time while its key has leaves left,
+    then the fallback. An automatic fee passes over a coin worth no more
+    than it adds to the fee. What is left over goes to the fee if it can't
+    pay for a change output;
   * the wallet counts the payment's size without building any signature
     (`Transaction::serialized_size_with`: the unsigned transaction plus
     each signature's length and length prefix), first with every
     signature at its scheme's longest, a hybrid input at its fallback
-    (16,225 bytes). If that bound fits, it signs as usual. If not, and
+    (16,225 bytes). If that fits and the fee covers it, it signs. If not, and
     the payment spends hybrid inputs whose signing state is attached, it
     plans one-time leaves for the whole payment under a single hold of
     the signing-state lock (`SigningState::reserve_plan`): each key's
     first inputs, as many as it has leaves left, are counted at the
     one-time length (901 bytes) and the rest at their fallback, and the
     leaves are reserved, one durable write per key, only if the payment
-    then fits. Each planned input signs with its leaf, and only the
-    inputs sized at their fallback use it, so the size can't grow after
-    the check (a leaf that can't be used is `WalletError::SigningState`).
-    Otherwise the payment is refused before signing, saying how many
-    inputs it needed and to consolidate first, and no leaf is reserved.
+    then fits and the fee covers it. Each planned input signs with its
+    leaf, and only the inputs sized at their fallback use it, so the size
+    can't grow after the check (a leaf that can't be used is
+    `WalletError::SigningState`). Otherwise the payment is refused before
+    signing, saying how many inputs it needed and to consolidate first (or
+    what the node asks for it), and no leaf is reserved.
     A restored wallet without signing state gets the fallback bound. A
     two-input payment is 2,294 bytes with two one-time signatures and
     17,618 with one and a fallback; on mainnet, 1,024 hybrid inputs fit
@@ -632,11 +648,17 @@ are clients of it.
     signed size is checked exactly too. On
     mainnet a two-output payment fits 560 256s inputs (16,760,396 bytes)
     but not 561, or 1,026 192s inputs but not 1,027;
+  * another signer sharing the signing state can take a leaf that the
+    draft's fee counted on. The payment is then drafted again, three times
+    in all. The last draft counts on no leaf and uses none, so nothing can
+    be taken from it (`Wallet::settle`);
   * a policy spend's bound (`PartialTx::max_final_size`) counts, per key
     condition, the k longest of its signatures: those present at their
-    length, the rest at their scheme's longest. It is checked when the
-    spend starts and before this wallet signs one received from others;
-    `partialfinalize` checks the exact size;
+    length, the rest at their scheme's longest. A block's room and the fee
+    are both checked against it: when the spend starts, and before this
+    wallet signs one received from others, with its own signatures at the
+    length they will have. `partialfinalize` checks the exact size. A
+    sweep's automatic fee is settled on the same count;
   * the mempool refuses a transaction larger than the budget
     (`MempoolError::TooLargeForBlock`), including one in a saved pool
     loaded again, so nothing accepted locally is too large ever to be
@@ -681,8 +703,12 @@ are clients of it.
   simply be repeated: entries already claimed on chain or pending in the
   pool (`claimstatus`, by nullifier) are reported and skipped before any
   proving, as is an entry worth no more than the fee, and a failure on
-  one entry doesn't stop the rest. `--outpoint` selects entries. On regtest, `node --snapshot FILE` sets the snapshot root
-  from a file, for testing claims end to end.
+  one entry doesn't stop the rest. A proof's size isn't known until it is
+  made, so without `--fee` a claim pays what the node would ask with the
+  longest proof there can be, or 10,000 base units if that is more. With a
+  lower `--fee` it warns that this may be too little, and tries.
+  `--outpoint` selects entries. On regtest, `node --snapshot FILE` sets
+  the snapshot root from a file, for testing claims end to end.
 
 What it doesn't do yet: the key derivation is fixed per wallet file;
 changing the passphrase means a new file. (The mempool now persists
@@ -702,8 +728,13 @@ before sync completed by a rescan after it, a restored wallet's next
 address (index 1, also after a reopen) found by a later default restore
 and rescan, a failed stateful creation retried with existing state and
 a stray lock left alone, and three nodes co-signing a 2-of-3 over the
-RPC); `tests/stateful.rs` adds a state creation failing partway and
-leaving nothing behind; `tests/claim_tool.rs`
+RPC, and payments, sweeps, partials and raw transactions following the
+node's relay fee); `tests/stateful.rs` adds a state creation failing
+partway and leaving nothing behind; `tests/relay_fee.rs` (an automatic fee
+following the inputs, the change and the leaves that are left, a given one
+kept or refused with nothing signed and no leaf used, a coin that costs
+more than it is worth passed over, a policy spend held to the fee before
+anyone signs it); `tests/claim_tool.rs`
 (the Bitcoin wiki's WIF vectors, snapshot files, a key's entries in every
 format, claims built for the right snapshot and accepted); `tests/cli.rs`
 (the binary: a node with its RPC and a regtest snapshot, driven by the
@@ -2135,8 +2166,8 @@ stays in the store:
   failed may still hold transactions the chain has confirmed or spent, so
   the node marks it unreconciled (`State::unreconciled`) and tries again
   before every block template and at every tip; until it succeeds, a
-  miner's template holds the coinbase alone (`node::block_template`), never
-  a block the chain would refuse. A template's fees are the ones the pool
+  miner's template holds the coinbase alone (`State::template_snapshot`),
+  never a block the chain would refuse. A template's fees are the ones the pool
   validated at admission, so building it reads nothing that could fail and
   leave a fee out of the reward. Transactions a reorganisation took off
   the chain are kept until the pool reconciles, and so is one whose inputs
@@ -2440,14 +2471,65 @@ set. Tests use it to check that a restarted chain, and a disk-backed chain
 against an in-memory one, agree exactly. It is also the natural starting
 point for a future UTXO commitment.
 
+### Relay fees **[built]**
+
+A node takes into its pool, passes on and mines only transactions that pay
+for the room they use: at least `NodeConfig::min_relay_rate`
+(`node --min-relay-rate N`), in base units per 1,000 virtual bytes. The
+default is 250 on the public networks, the private trial's rate, to be
+settled again before the testnet is announced (docs/ROADMAP.md), and 0 on
+regtest. This is each node's own policy. It is in no consensus parameter
+and no chain ID, a block may hold transactions that pay nothing, and nodes
+that ask for different rates agree on every block.
+
+**Virtual bytes.** A block runs out of bytes or of signatures (§3, "The
+signature budget"), so a transaction is priced by whichever it uses the
+larger share of (`mempool::virtual_bytes`, `mempool::minimum_fee`):
+
+    virtual bytes = max(bytes, ceil(signatures * B / S))
+    minimum fee   = ceil(rate * virtual bytes / 1,000)
+
+B is the template budget (16,773,120 bytes) and S the signature budget
+(2,048), so each signature counts as at least 8,190 bytes. The whole
+transaction is priced once, change included. With two outputs, at 250:
+
+| Signatures | Bytes | Virtual bytes | Minimum fee |
+|---|---|---|---|
+| One one-time | 1,224 | 8,190 | 2,048 |
+| Two one-time | 2,294 | 16,380 | 4,095 |
+| One one-time, one fallback | 17,618 | 17,618 | 4,405 |
+| Two fallbacks | 32,942 | 32,942 | 8,236 |
+
+A 192s payment with one input (16.5 KB) comes to about 4,125 base units
+and a 256s one (30 KB) to about 7,500. The wallet's 10,000 covers all of
+these. Every transaction but a claim has a signature (a policy's clause
+needs one), so only claims pay for their bytes alone.
+
+**Where it is checked.** On admission, once the inputs are found and the
+amounts add up, and before any signature or claim proof is verified. A
+refusal therefore costs little: 0.02 ms for one one-time input and 7 ms
+for 2,048 of them, against 1.4 ms and 1.5 s to verify them
+**[measured]** (`tests/scale_relay.rs`). Whatever enters the pool passes
+this check, so nothing below the rate is passed on: a payment from a peer
+or the RPC, the saved pool at start, a deferred transaction once it is
+due, and what a reorganisation took off the chain. The peer that sent it
+isn't penalised, as its own node may ask for less.
+
+A refusal isn't remembered, so the same payment is downloaded again from
+each peer that announces it. A record by txid could shut out the same
+payment with a smaller witness, because a txid doesn't cover the witness.
+
+**Eviction** goes by the same rate, fee per virtual byte (below).
+
 ### The mempool across restarts **[built]**
 
 The pool (`src/mempool.rs`) holds at most a **byte budget** of serialized
-transactions (300 MB by default, `NodeConfig::mempool_max_bytes`). When
-full, a new transaction gets in only by paying a higher fee rate than the
-lowest-rate entries it evicts (`MempoolError::Full` otherwise, or when it
-alone is larger than the budget). Before, the pool had no bound. A
-transaction larger than a block template is refused outright
+transactions (300 MiB by default, `NodeConfig::mempool_max_bytes`),
+counted in real bytes. When full, a new transaction gets in only by paying
+more per virtual byte than every entry it evicts: those that pay least,
+and of equal ones the lowest txid first (`MempoolError::Full` otherwise,
+or when it alone is larger than the budget). Before, the pool had no
+bound. A transaction larger than a block template is refused outright
 (`MempoolError::TooLargeForBlock`), as above.
 
 A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
@@ -2549,7 +2631,10 @@ counted; another chain's, damaged, truncated, foreign, other-version and
 over-budget files refused whole; the budget evicting the lowest rates and
 refusing a lower one or one larger than the budget; eviction all or
 nothing; an evicted LMS transaction's one-time leaf freed and the
-transaction taken again later);
+transaction taken again later; eviction by fee per virtual byte, in a
+fixed order among equals, freeing real bytes; the relay fee's prices, the
+fee checked before any signature, on a reload and when a deferred payment
+is due, and a block with a payment that pays nothing accepted);
 `tests/node_mempool.rs` (a node restarted from its data directory reloads
 its pool and announces it to a reconnecting peer, which fetches the
 payment it missed; a damaged file ignored; a peer still behind the
@@ -2558,7 +2643,8 @@ block is pages of headers away; a payment from a coinbase a block short
 of maturity arriving when it matures; a receiver more than 200 blocks
 behind getting the payment once caught up, on the original connection;
 a receiver that remembers only 2 of 3 announced payments getting all
-three through `GetPool`; shutdown saving everything
+three through `GetPool`; a reorganisation returning to the pool only what
+pays the relay fee; shutdown saving everything
 accepted and accepting nothing after); `tests/mempool.rs` also covers the
 deferred set (entering when due, kept until then, expiring, the oldest
 evicted); `tests/node_lifecycle.rs`
@@ -2595,6 +2681,40 @@ per evaluation, a search averaging minutes) it reacts within one:
   timestamp is the clock, but never below the chain's next minimum
   (median time past + 1).
 
+**What goes in a block** (`src/selection.rs`). Either of a block's two
+budgets can run out first. One-time payments are short, so a block of them
+runs out of signatures with most of its bytes unused; stateless ones are
+long, and run out of bytes. No single rate orders both well, so three
+choices are made and the one that pays most is mined:
+* by fee per byte, the only rule before. A tie goes to it, so no block
+  pays less than that rule's would have;
+* by fee per virtual byte, as relay and eviction go;
+* paired: the best payments short of signatures beside the best that are
+  short of bytes, sharing the block in the way that pays most.
+
+With 2,048 one-time payments paying 1 each and 1,200 stateless ones paying
+8 each, these pay 2,048, 8,135 and 8,584, and 8,584 is the most there is.
+Over 3,000 small random pools, the choice kept 99.2% of the most possible,
+where fee per byte alone kept 95.1%. The pool takes only spends of
+confirmed outputs, and none that conflict, so any transaction can be left
+out of a block without another one failing. Taking unconfirmed chains
+would need another rule here first.
+
+**The choice is made without the node's lock** (`Shared::template` in
+`src/net/node.rs`), since with a full pool it and hashing the block take up
+to 0.16 s. The miner takes the lock twice, briefly. First it copies an entry
+for each pooled transaction: its txid, its sequence number in the pool, fee,
+size and signature count, and no witness. Then it copies the transactions
+chosen, if the tip is still the same, the pool is reconciled with it, and
+each of them is still the entry it was. The sequence number tells: a
+transaction can leave the pool and come back under the same txid with a
+longer witness. Payments that merely arrived don't matter. If the choice no
+longer holds it is made again, three times in all, and the last one keeps
+what is left of it, so no amount of change leaves a miner without a valid
+block. From a full pool (300 MiB) the lock is held for 4 to 17 ms in all,
+where it was 27 to 51 ms **[measured]**, and the choice takes up to 36 MiB
+of memory (257,000 one-time payments).
+
 A win is checked again before it is submitted: a stop request that came
 during the winning evaluation is honoured (nothing submitted), and the
 block is submitted only if its parent is still the active tip, checked
@@ -2619,7 +2739,15 @@ each of two concurrent miners with different payouts; a zero refresh
 interval still mining a block);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
-(a `--mine-to` node mining, answering its RPC and stopping cleanly).
+(a `--mine-to` node mining, answering its RPC and stopping cleanly);
+`src/selection.rs` (the fixture above, and 3,000 random pools of up to 11
+transactions against all their subsets: both budgets kept, never less than
+fee per byte alone, the same choice whatever the order);
+`tests/block_template.rs` (a choice holding while payments arrive, and
+given up for a new tip, an unreconciled pool or a witness of another
+size); `src/net/node.rs` (a state that changes under every try still
+ending in a valid block); `tests/scale_relay.rs` and `src/mempool.rs` (the
+measurements, ignored in ordinary runs).
 
 ## 5c. The testnet **[built]**
 

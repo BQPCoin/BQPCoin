@@ -242,7 +242,7 @@ pub(crate) struct ClaimJob<'a> {
 /// What checking a transaction's inputs leaves to do: its fee, and the
 /// expensive verifications.
 pub(crate) struct InputChecks<'a> {
-    fee: Amount,
+    pub(crate) fee: Amount,
     sigs: Vec<SigJob<'a>>,
     claim: Option<ClaimJob<'a>>,
 }
@@ -1736,6 +1736,16 @@ impl Chain {
     /// Validate a loose (mempool) transaction against the current UTXO set.
     /// Returns its fee.
     pub fn check_transaction(&mut self, tx: &Transaction) -> Result<Amount, ChainError> {
+        let checks = self.prepare_transaction(tx)?;
+        self.verify_transaction(checks)
+    }
+
+    /// Loose transactions only. The pool can decline the fee before the
+    /// expensive checks. These jobs borrow the transaction, not the chain.
+    pub(crate) fn prepare_transaction<'a>(
+        &mut self,
+        tx: &'a Transaction,
+    ) -> Result<InputChecks<'a>, ChainError> {
         if tx.is_coinbase() {
             return Err(ChainError::MultipleCoinbase);
         }
@@ -1764,7 +1774,13 @@ impl Chain {
         // The inputs read for it are dropped whether or not it passed, so
         // checking transactions never grows memory.
         self.clear_validation_reads();
-        let checks = checks?;
+        checks
+    }
+
+    pub(crate) fn verify_transaction(
+        &mut self,
+        checks: InputChecks<'_>,
+    ) -> Result<Amount, ChainError> {
         verify_signatures(checks.sigs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(
             checks.claim.into_iter().collect(),
@@ -1831,6 +1847,8 @@ pub(crate) fn check_tx_inputs<'a>(
     let mut jobs = vec![];
     let mut claim_job = None;
     let mut leaves = HashSet::new();
+    // Hashed once for all the inputs, and only to prepare verifications.
+    let txid = (mode == Checks::Full).then(|| tx.txid());
     if let Some(c) = &tx.claim {
         let root = params.snapshot_root.ok_or(ChainError::ClaimsDisabled)?;
         if c.proof.len() > params.max_claim_proof_bytes {
@@ -1866,7 +1884,7 @@ pub(crate) fn check_tx_inputs<'a>(
         if utxo.coinbase && spend_height - utxo.height < params.coinbase_maturity {
             return Err(ChainError::ImmatureCoinbaseSpend(input.prev));
         }
-        let sighash = (mode == Checks::Full).then(|| tx.sighash(chain_id, idx, &utxo.output));
+        let sighash = txid.map(|id| Transaction::sighash_of(&id, chain_id, idx, &utxo.output));
         // The (key, signature) pairs this input presents, and what they
         // sign: a key spend's sighash, or a policy spend's sighash bound to
         // the clause it reveals (unneeded when only checking state).
@@ -1917,12 +1935,12 @@ pub(crate) fn check_tx_inputs<'a>(
                     return Err(ChainError::DuplicateLeaf);
                 }
             }
-            if let Some(msg) = msg {
+            if let (Some(msg), Some(tx)) = (msg, txid) {
                 jobs.push(SigJob {
                     pk,
                     msg,
                     sig,
-                    tx: tx.txid(),
+                    tx,
                     input: idx,
                 });
             }

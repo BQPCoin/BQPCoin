@@ -30,14 +30,16 @@ use serde_json::{Value, json};
 use crate::crypto::{Address, SigScheme};
 use crate::descriptor::Descriptor;
 use crate::hash::{Hash512, from_hex, to_hex};
+use crate::mempool::MempoolError;
 use crate::net::node::Node;
 use crate::partial::PartialTx;
 use crate::signing_state::SigningState;
 use crate::tx::{Amount, OutPoint, Transaction, TxOut};
-use crate::wallet::{Wallet, WalletError};
+use crate::wallet::{Fee, Wallet, WalletError};
 use crate::wallet_file::{KdfParams, WalletFile, WalletFileError};
 
-/// The fee `send` pays when none is given.
+/// The least `send` and `sweeppolicy` pay when no fee is given: more if the
+/// node asks for more.
 pub const DEFAULT_FEE: Amount = 10_000;
 /// Unused receiving keys a restore derives past the last one holding
 /// funds before it stops looking.
@@ -115,9 +117,9 @@ impl From<WalletError> for RpcError {
                 codes::WALLET_LOCKED,
                 "wallet locked: unlock it with walletpassphrase",
             ),
-            e @ (WalletError::TooLarge { .. } | WalletError::TooManySignatures { .. }) => {
-                err(codes::WALLET, e.to_string())
-            }
+            e @ (WalletError::TooLarge { .. }
+            | WalletError::TooManySignatures { .. }
+            | WalletError::BelowRelayFee { .. }) => err(codes::WALLET, e.to_string()),
             e => err(codes::WALLET, format!("{e:?}")),
         }
     }
@@ -232,8 +234,12 @@ impl WalletHandle {
     /// Keep the chain watching every address of the loaded wallet, so its
     /// queries read the wallet index rather than the whole UTXO set. Passes
     /// only the addresses gained since the last call, and takes the chain's
-    /// lock only when there are some.
+    /// lock only when there are some. And tell the wallet what fee this
+    /// node asks for.
     fn keep_watched(&mut self, node: &Node) {
+        if let Some((_, w)) = &mut self.loaded {
+            w.set_relay_rate(node.min_relay_rate());
+        }
         if let Some((_, w)) = &self.loaded
             && w.watch_len() != self.watched
         {
@@ -819,6 +825,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 // Decimal strings: they can exceed a JSON number.
                 "chain_work": chain_work.to_string(),
                 "min_chain_work": node.min_chain_work().to_string(),
+                // What this node asks for before it relays or mines a
+                // transaction, in base units per 1,000 virtual bytes.
+                "min_relay_rate": node.min_relay_rate(),
                 "peers": node.peers().len(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
@@ -843,12 +852,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             submit(node, tx)
         }
         "getrawmempool" => Ok(json!(node.with_state(|s| {
-            let mut ids: Vec<String> = s
-                .mempool
-                .select(usize::MAX, usize::MAX)
-                .iter()
-                .map(|t| t.txid().to_hex())
-                .collect();
+            let mut ids: Vec<String> = s.mempool.txids().map(|id| id.to_hex()).collect();
             ids.sort();
             ids
         }))),
@@ -1106,7 +1110,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "send" => {
             let to = address(p.str(0, "address")?)?;
             let amount = p.u64(1, "amount")?;
-            let fee = p.opt_u64(2, "fee")?.unwrap_or(DEFAULT_FEE);
+            let fee = fee_param(&p, 2)?;
             // The wallet stays locked (as a mutex) through submission, so
             // concurrent sends select coins one after the other, each seeing
             // the pool's pending spends. The chain is held only to draft:
@@ -1114,21 +1118,18 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // and mining go on meanwhile, and admission revalidates.
             let w = wallet();
             let wallet = w.get()?;
-            // The signing state is read before the chain lock: its read
-            // waits for the state's file lock.
-            let cursors = wallet.signing_cursors();
-            let mut draft = node.with_state(|s| {
-                wallet.draft_payment(
-                    &s.chain,
-                    &|op| s.mempool.spends(op),
-                    to,
-                    amount,
-                    fee,
-                    cursors.as_ref(),
-                )
-            })?;
-            draft.set_hook(signing_hook(ctx));
-            let tx = wallet.sign_payment(draft)?;
+            // The signing state is read before the chain lock (`settle`
+            // hands its cursors in): its read waits for the state's file
+            // lock.
+            let mut draft = |cursors: Option<&_>| {
+                let mut draft = node.with_state(|s| {
+                    let pending = |op: &OutPoint| s.mempool.spends(op);
+                    wallet.draft_payment(&s.chain, &pending, to, amount, fee, cursors)
+                })?;
+                draft.set_hook(signing_hook(ctx));
+                Ok(draft)
+            };
+            let tx = wallet.settle(&mut draft, &|draft| wallet.sign_payment(draft))?;
             submit(node, tx)
         }
         "dumpseed" => Ok(json!(to_hex(&wallet().get()?.seed()?))),
@@ -1222,7 +1223,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "sweeppolicy" => {
             let op = outpoint(p.str(0, "outpoint")?)?;
             let to = address(p.str(1, "address")?)?;
-            let fee = p.opt_u64(2, "fee")?.unwrap_or(DEFAULT_FEE);
+            let fee = fee_param(&p, 2)?;
             let w = wallet();
             let wallet = w.get()?;
             if node.with_state(|s| s.mempool.spends(&op)) {
@@ -1231,11 +1232,13 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "a pending transaction already spends it",
                 ));
             }
-            let cursors = wallet.signing_cursors();
-            let mut draft =
-                node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee, cursors.as_ref()))?;
-            draft.set_hook(signing_hook(ctx));
-            let tx = wallet.finish_sweep(draft)?;
+            let mut draft = |cursors: Option<&_>| {
+                let mut draft =
+                    node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee, cursors))?;
+                draft.set_hook(signing_hook(ctx));
+                Ok(draft)
+            };
+            let tx = wallet.settle(&mut draft, &|draft| wallet.finish_sweep(draft))?;
             submit(node, tx)
         }
         "partialcreate" => {
@@ -1360,6 +1363,15 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
     }
 }
 
+/// The optional `fee` parameter at `i`: exactly that, or without one the
+/// default, raised to what the node asks if that is more.
+fn fee_param(p: &Params, i: usize) -> Result<Fee, RpcError> {
+    Ok(match p.opt_u64(i, "fee")? {
+        Some(fee) => Fee::Exactly(fee),
+        None => Fee::AtLeast(DEFAULT_FEE),
+    })
+}
+
 /// The optional `keys` parameter at `i`: how many keys to derive at least.
 fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
     match p.opt_u64(i, "keys")? {
@@ -1390,7 +1402,16 @@ fn signing_hook(ctx: &Ctx) -> Option<SigningHook> {
 fn submit(node: &Node, tx: Transaction) -> Result<Value, RpcError> {
     node.submit_tx(tx)
         .map(|id| json!(id.to_hex()))
-        .map_err(|e| err(codes::REJECTED, format!("rejected: {e:?}")))
+        .map_err(|e| {
+            let why = match e {
+                MempoolError::BelowRelayFee { paid, required } => format!(
+                    "it pays {paid} base units, and this node asks for at least {required} \
+                     (its minimum relay fee)"
+                ),
+                e => format!("{e:?}"),
+            };
+            err(codes::REJECTED, format!("rejected: {why}"))
+        })
 }
 
 // ---------------------------------------------------------------------------

@@ -1004,6 +1004,86 @@ fn a_pending_sweep_reserves_its_policy_output() {
     no_full_scans(&n);
 }
 
+/// On a node that asks for a relay fee, a payment and a sweep without a fee
+/// pay what it asks. An explicit fee below that is refused, naming one that
+/// will do, and so is a partial spend. A transaction signed elsewhere gets
+/// the same answer from the pool.
+#[test]
+fn payments_over_rpc_follow_the_nodes_relay_fee() {
+    use bqpcoin::mempool::{minimum_fee, virtual_bytes};
+    const RATE: Amount = 2_500;
+    let fast = SigScheme::SlhDsaShake128f;
+    let n = node_with("rpc-relay-fee", Params::regtest(), |c| {
+        c.min_relay_rate = RATE
+    });
+    let r = Rpc::start(&n, &dir("relay-fee"));
+    assert_eq!(r.ok("getinfo", json!([]))["min_relay_rate"], json!(RATE));
+    let addr = r.ok("createwallet", json!(["pw", fast.short_name()]))["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.ok("walletpassphrase", json!(["pw", 600]));
+    let key = r.ok("newpolicykey", json!([]));
+    let body = format!("policy(and(keys(1,{})))", key.as_str().unwrap());
+    let text = format!("{body}#{}", checksum(&body));
+    let policy = r.ok("importdescriptor", json!([text]));
+    let elsewhere = Wallet::from_seed([3; 64], fast);
+    mine(&n, &elsewhere.primary_address().to_string(), 1);
+    mine(&n, &addr, 5);
+    let payee = KeyPair::from_seed(fast, b"payee").address();
+    let to = payee.to_string();
+    // What a pooled transaction pays, and what the node asks for it.
+    let paid = |id: &Value| {
+        let id = Hash512::from_hex(id.as_str().unwrap()).unwrap();
+        n.with_state(|s| {
+            let tx = s.mempool.get(&id).unwrap();
+            let spent = tx.inputs.iter().map(|i| s.chain.utxo(&i.prev).unwrap());
+            let spent: Amount = spent.map(|u| u.output.value).sum();
+            let (bytes, signatures) = (tx.serialized_size(), tx.signature_count());
+            let vbytes = virtual_bytes(bytes, signatures, s.chain.params()).unwrap();
+            let asked = minimum_fee(RATE, vbytes) as Amount;
+            (spent - tx.total_output().unwrap(), asked)
+        })
+    };
+    let refused = |method, params| {
+        let e = r.call(method, params).unwrap_err();
+        assert_eq!(e.code, codes::WALLET, "{}", e.message);
+        assert!(e.message.contains("too low"), "{}", e.message);
+        let named = e.message.rsplit(' ').next().unwrap();
+        named.parse::<Amount>().unwrap()
+    };
+
+    let id = r.ok("send", json!([policy, COIN]));
+    let (fee, asked) = paid(&id);
+    assert!(asked > rpc::DEFAULT_FEE);
+    assert_eq!(fee, asked);
+    let named = refused("send", json!([to, COIN, rpc::DEFAULT_FEE]));
+    let id = r.ok("send", json!([to, COIN, named]));
+    assert_eq!(paid(&id), (named, named));
+    mine(&n, &addr, 1);
+
+    let coin = r.ok("listpolicycoins", json!([]))[0]["outpoint"].clone();
+    let outputs = |fee| json!([[to, COIN - fee]]);
+    let named = refused(
+        "partialcreate",
+        json!([[[coin, 0]], outputs(rpc::DEFAULT_FEE)]),
+    );
+    r.ok("partialcreate", json!([[[coin, 0]], outputs(named)]));
+    assert_eq!(
+        refused("sweeppolicy", json!([coin, to, rpc::DEFAULT_FEE])),
+        named
+    );
+    let id = r.ok("sweeppolicy", json!([coin, to]));
+    assert_eq!(paid(&id), (named, named));
+
+    let tx = n.with_state(|s| elsewhere.pay(&s.chain, payee, COIN, 1_000).unwrap());
+    let hex = bqpcoin::hash::to_hex(&tx.to_bytes());
+    let e = r.call("sendrawtransaction", json!([hex])).unwrap_err();
+    assert_eq!(e.code, codes::REJECTED);
+    let asks = "it pays 1000 base units, and this node asks for at least ";
+    assert!(e.message.contains(asks), "{}", e.message);
+}
+
 /// `getblockheaders` returns active-chain headers from a height, linked and
 /// with their targets, at most 2,000 a call; `getinfo` names the network
 /// ID, version and build commit an evidence report compares.

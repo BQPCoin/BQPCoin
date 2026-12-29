@@ -43,8 +43,10 @@ use crate::chain::{Accepted, Chain, ChainError};
 use crate::crypto::{Address, KeyPair};
 use crate::hash::Hash512;
 use crate::mempool::{Mempool, MempoolError};
+use crate::miner::NextBlock;
 use crate::params::Params;
 use crate::pow;
+use crate::selection::{Room, Selection, SelectionEntry};
 use crate::tx::Transaction;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -287,6 +289,12 @@ pub struct NodeConfig {
     pub send_stall_timeout: Duration,
     /// The mempool's byte budget.
     pub mempool_max_bytes: usize,
+    /// What a transaction must pay to enter the pool (when it arrives, and
+    /// again on a reload or after a reorganisation), in base units per
+    /// 1,000 virtual bytes. This node's own policy: no block is held to it.
+    /// Defaults to [`crate::mempool::TRIAL_RELAY_RATE`], and to 0 on
+    /// regtest.
+    pub min_relay_rate: crate::tx::Amount,
     /// How often a local miner rebuilds its template at the latest
     /// (default [`TEMPLATE_REFRESH`]).
     pub template_refresh: Duration,
@@ -335,6 +343,10 @@ impl NodeConfig {
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
+            min_relay_rate: match local {
+                true => 0,
+                false => crate::mempool::TRIAL_RELAY_RATE,
+            },
             template_refresh: TEMPLATE_REFRESH,
             cache_caps: crate::chain::CacheCaps::DEFAULT,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
@@ -764,21 +776,110 @@ impl State {
     }
 }
 
-/// The block a miner on this node works on: the pool's transactions, once
-/// the pool is reconciled with the tip (tried again here if a read failed
-/// before); until it can be, a block of the coinbase alone, never one from
-/// a pool that may hold transactions the chain has confirmed or spent.
-/// Also returns the transactions that entered the pool on reconciling, to
+/// What a block template is chosen from, copied out of the node's state
+/// ([`State::template_snapshot`]) so that the choice needs no lock.
+pub struct TemplateSnapshot {
+    tip: Hash512,
+    room: Room,
+    entries: Vec<SelectionEntry>,
+}
+
+impl TemplateSnapshot {
+    pub fn choose(&self) -> Selection {
+        crate::selection::choose(&self.entries, self.room)
+    }
+}
+
+/// A block template's parts, copied out of the node's state: what is left,
+/// hashing the transactions, needs no lock either.
+pub struct TemplateParts {
+    next: NextBlock,
+    txs: Vec<Transaction>,
+    fees: u128,
+}
+
+impl TemplateParts {
+    fn new(chain: &Chain, picked: Vec<(&SelectionEntry, &Transaction)>) -> Self {
+        TemplateParts {
+            next: NextBlock::on(chain),
+            fees: picked.iter().map(|(e, _)| e.fee as u128).sum(),
+            txs: picked.into_iter().map(|(_, tx)| tx.clone()).collect(),
+        }
+    }
+
+    pub fn into_block(self, reward_to: Address, time: u64) -> Block {
+        self.next.with(self.txs, self.fees, reward_to, time)
+    }
+}
+
+impl State {
+    /// What the next block's transactions are chosen from, once the pool is
+    /// reconciled with the tip (tried again here if a read failed before).
+    /// `None` until it can be: the pool may then hold transactions the
+    /// chain has confirmed or spent, and the block must be the coinbase
+    /// alone ([`Self::empty_template`]). Also returns the transactions that
+    /// entered the pool on reconciling, to announce.
+    pub fn template_snapshot(&mut self) -> (Option<TemplateSnapshot>, Vec<Hash512>) {
+        let entered = self.reconcile();
+        let snapshot = (!self.unreconciled).then(|| TemplateSnapshot {
+            tip: self.chain.tip(),
+            room: Room::of(self.chain.params()),
+            entries: self.mempool.selection_entries(),
+        });
+        (snapshot, entered)
+    }
+
+    /// The template chosen from `snapshot`, if that still holds: the same
+    /// tip, the pool reconciled with it, and every transaction chosen still
+    /// the one that was. Only those are copied. Transactions that arrived
+    /// since don't matter, as pooled ones never depend on each other.
+    pub fn take_template(
+        &self,
+        snapshot: &TemplateSnapshot,
+        choice: &Selection,
+    ) -> Option<TemplateParts> {
+        if self.unreconciled || self.chain.tip() != snapshot.tip {
+            return None;
+        }
+        let picked = self.mempool.picked(&choice.picked);
+        (picked.len() == choice.picked.len()).then(|| TemplateParts::new(&self.chain, picked))
+    }
+
+    /// Whatever of `choice` can still go in a block, on the tip there is
+    /// now: what a reconciled pool still holds of it is valid there,
+    /// whatever has changed since it was chosen. It may pay less than a new
+    /// choice would. Also returns the transactions to announce, as
+    /// [`Self::template_snapshot`] does.
+    pub fn take_remaining(&mut self, choice: &Selection) -> (TemplateParts, Vec<Hash512>) {
+        let entered = self.reconcile();
+        if self.unreconciled {
+            return (self.empty_template(), entered);
+        }
+        let picked = self.mempool.picked(&choice.picked);
+        (TemplateParts::new(&self.chain, picked), entered)
+    }
+
+    /// A block of the coinbase alone.
+    pub fn empty_template(&self) -> TemplateParts {
+        TemplateParts::new(&self.chain, vec![])
+    }
+}
+
+/// The block a miner on this node works on, made in the steps its own miner
+/// takes ([`Node::start_miner`]) with the state held throughout. Also
+/// returns the transactions that entered the pool on reconciling, to
 /// announce.
 pub fn block_template(st: &mut State, reward_to: Address, time: u64) -> (Block, Vec<Hash512>) {
-    let entered = st.reconcile();
-    let block = if st.unreconciled {
-        crate::miner::build_template(&st.chain, &Mempool::new(), reward_to, time)
-    } else {
-        crate::miner::build_template(&st.chain, &st.mempool, reward_to, time)
-    };
-    (block, entered)
+    let (snapshot, entered) = st.template_snapshot();
+    let parts = snapshot
+        .and_then(|s| st.take_template(&s, &s.choose()))
+        .unwrap_or_else(|| st.empty_template());
+    (parts.into_block(reward_to, time), entered)
 }
+
+/// Times a miner makes its choice again because the state it was made from
+/// has changed, before it settles for what is left of the last one.
+const TEMPLATE_TRIES: usize = 3;
 
 struct Shared {
     /// Held while a mempool snapshot is taken and written, so snapshots
@@ -965,16 +1066,7 @@ impl Shared {
             if stopped() {
                 break Err(ChainError::ShuttingDown);
             }
-            let epoch = sh.tip_epoch.load(Ordering::SeqCst);
-            let (mut block, entered) = {
-                let mut st = sh.lock();
-                block_template(&mut st, reward_to, now_secs())
-            };
-            if !entered.is_empty() {
-                for m in inv_tx_messages(&entered) {
-                    sh.broadcast_tx(&m, None);
-                }
-            }
+            let (mut block, epoch) = sh.template(reward_to, &mut || {});
             // Same header as where the last search stopped (same parent,
             // transactions and timestamp): carry on from its next nonce.
             if let Some(r) = resume.take()
@@ -1049,6 +1141,51 @@ impl Shared {
         };
         *sh.miner_scratch.lock().unwrap() = Some(scratch);
         res
+    }
+
+    /// A block for `reward_to` to mine, and the tip epoch it belongs to.
+    ///
+    /// The state lock is held twice, briefly: to copy out what to choose
+    /// from, and to copy out what was chosen. The choice itself, and
+    /// hashing the block's transactions, take many times as long with a
+    /// full pool, and hold up nobody. If the tip or a chosen transaction
+    /// changed meanwhile, the choice is made again, at most
+    /// [`TEMPLATE_TRIES`] times in all; the last one keeps what is left of
+    /// it, so no amount of change leaves a miner without a valid block.
+    /// (`chosen` runs after each choice: tests change the state there.)
+    fn template(&self, reward_to: Address, chosen: &mut dyn FnMut()) -> (Block, u64) {
+        let mut entered = vec![];
+        let mut tries = 0;
+        let (parts, epoch) = loop {
+            tries += 1;
+            // Read before the state: a tip that comes after it makes the
+            // miner start over.
+            let epoch = self.tip_epoch.load(Ordering::SeqCst);
+            let snapshot = {
+                let mut st = self.lock();
+                let (snapshot, new) = st.template_snapshot();
+                entered.extend(new);
+                match snapshot {
+                    Some(s) => s,
+                    None => break (st.empty_template(), epoch),
+                }
+            };
+            let choice = snapshot.choose();
+            chosen();
+            if let Some(parts) = self.lock().take_template(&snapshot, &choice) {
+                break (parts, epoch);
+            }
+            if tries == TEMPLATE_TRIES {
+                let epoch = self.tip_epoch.load(Ordering::SeqCst);
+                let (parts, new) = self.lock().take_remaining(&choice);
+                entered.extend(new);
+                break (parts, epoch);
+            }
+        };
+        for m in inv_tx_messages(&entered) {
+            self.broadcast_tx(&m, None);
+        }
+        (parts.into_block(reward_to, now_secs()), epoch)
     }
 
     /// The node's own miner's loop ([`Node::start_miner`]). It ends only when
@@ -3247,7 +3384,7 @@ impl Node {
             }
             None => (AddrBook::new(accept_private), vec![]),
         };
-        let mempool_max_bytes = config.mempool_max_bytes;
+        let mempool = Mempool::with_limits(config.mempool_max_bytes, config.min_relay_rate);
         // Seeds are a fallback only for a node that would dial what it knows.
         let seeds_from = if config.seeds_only || (book.is_empty() && anchors.is_empty()) {
             Instant::now()
@@ -3266,10 +3403,7 @@ impl Node {
         let shared = Arc::new(Shared {
             config,
             node_id,
-            state: Mutex::new(State::new(
-                chain,
-                Mempool::with_max_bytes(mempool_max_bytes),
-            )),
+            state: Mutex::new(State::new(chain, mempool)),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
             banned: Mutex::new(HashMap::new()),
@@ -3504,6 +3638,12 @@ impl Node {
     /// downloads its blocks ([`NodeConfig::min_chain_work`]).
     pub fn min_chain_work(&self) -> u128 {
         self.shared.config.min_chain_work
+    }
+
+    /// What this node asks for before it relays or mines a transaction, in
+    /// base units per 1,000 virtual bytes ([`NodeConfig::min_relay_rate`]).
+    pub fn min_relay_rate(&self) -> crate::tx::Amount {
+        self.shared.config.min_relay_rate
     }
 
     /// Mine one block on the current tip, paying `reward_to`, and
@@ -3753,6 +3893,84 @@ mod tests {
         c.set_max_outbound(0);
         c.seeds = seeds;
         Node::start(c).unwrap()
+    }
+
+    /// The miner's template while the node's state changes under it, right
+    /// after each choice (when no lock is held).
+    /// - A payment that arrives: the choice stands, without it.
+    /// - A new tip: a new choice, on that tip and in its epoch, so the miner
+    ///   doesn't start over.
+    /// - A new tip after every choice: the third is the last. What is left
+    ///   of it goes in a block on the newest tip: not the payment that tip
+    ///   confirmed, nor its fee.
+    #[test]
+    fn a_template_follows_a_state_that_changes_under_it() {
+        use crate::tx::COIN;
+        let n = node("template", vec![]);
+        let key = |s: &[u8]| KeyPair::from_seed(SigScheme::SlhDsaShake128f, s).address();
+        let (miner, payee) = (key(b"miner"), key(b"payee"));
+        let w = crate::wallet::Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f);
+        for to in [w.primary_address(); 5].into_iter().chain([payee; 2]) {
+            n.mine_block(to).unwrap();
+        }
+        let pay = |fee: u64| {
+            let tx = n
+                .with_state(|s| {
+                    w.pay_excluding(&s.chain, &|op| s.mempool.spends(op), payee, COIN, fee)
+                })
+                .unwrap();
+            n.submit_tx(tx).unwrap()
+        };
+        // A block of the coinbase and `txs` on the current tip.
+        let new_tip = |txs: &[Hash512]| {
+            let mut b = n.with_state(|s| {
+                let mut b = s.empty_template().into_block(payee, now_secs());
+                b.txs
+                    .extend(txs.iter().map(|id| s.mempool.get(id).unwrap().clone()));
+                b
+            });
+            let leaves: Vec<Hash512> = b.txs.iter().map(|t| t.wtxid()).collect();
+            b.header.merkle_root = crate::block::merkle_root(&leaves);
+            crate::miner::mine(&mut b, &n.shared.config.params.pow, 1 << 20).unwrap();
+            n.submit_block(b).unwrap();
+        };
+        let ids = |b: &Block| b.txs[1..].iter().map(|t| t.txid()).collect::<Vec<_>>();
+        let epoch = || n.shared.tip_epoch.load(Ordering::SeqCst);
+
+        let (first, second) = (pay(2_000), pay(1_000));
+        let mut choices = 0;
+        let (b, _) = n.shared.template(miner, &mut || {
+            choices += 1;
+            pay(9_000);
+        });
+        assert_eq!((choices, ids(&b)), (1, vec![first, second]));
+
+        let mut choices = 0;
+        let (b, at) = n.shared.template(miner, &mut || {
+            choices += 1;
+            if choices == 1 {
+                new_tip(&[]);
+            }
+        });
+        assert_eq!((choices, at), (2, epoch()));
+        assert_eq!((b.header.prev, b.txs.len()), (n.tip().1, 4));
+
+        let mut choices = 0;
+        let (mut b, at) = n.shared.template(miner, &mut || {
+            choices += 1;
+            let confirmed = [first];
+            new_tip(if choices == 3 { &confirmed } else { &[] });
+        });
+        assert_eq!((choices, at), (TEMPLATE_TRIES, epoch()));
+        assert_eq!(b.header.prev, n.tip().1);
+        assert_eq!(b.txs.len(), 3, "two of the three payments are left");
+        assert!(!ids(&b).contains(&first));
+        let height = n.tip().0 + 1;
+        let subsidy = n.shared.config.params.subsidy(height);
+        assert_eq!(b.txs[0].outputs[0].value, subsidy + 9_000 + 1_000);
+        crate::miner::mine(&mut b, &n.shared.config.params.pow, 1 << 20).unwrap();
+        n.submit_block(b).unwrap();
+        assert_eq!(n.tip().0, height);
     }
 
     /// Which seed name may use an address that several have: the one whose

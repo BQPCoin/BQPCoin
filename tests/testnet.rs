@@ -83,6 +83,10 @@ fn the_testnet_runs_mainnet_rules_under_its_own_identity() {
     let id = KeyPair::from_seed(test.p2p_identity_scheme, b"t");
     let c = NodeConfig::new(test.clone(), id);
     assert!(!c.accept_private_addrs && c.outbound_netgroup_diversity);
+    // It asks for a relay fee, and regtest asks for none.
+    assert_eq!(c.min_relay_rate, bqpcoin::mempool::TRIAL_RELAY_RATE);
+    let id = KeyPair::from_seed(reg.p2p_identity_scheme, b"r");
+    assert_eq!(NodeConfig::new(reg.clone(), id).min_relay_rate, 0);
     // The CLI names.
     assert_eq!(Params::by_name("test").unwrap().network, test.network);
     assert_eq!(Params::by_name("testnet").unwrap().network, test.network);

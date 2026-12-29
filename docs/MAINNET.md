@@ -39,7 +39,9 @@ later) while the genesis is provisional.
 
 Not frozen, because they aren't consensus: the default seeds (set when
 launch nodes exist), the P2P protocol (FrodoKEM-976 alone since protocol 6),
-mempool and relay policy, and wallet defaults (new wallets use 256s).
+mempool and relay policy, and wallet defaults (new wallets use 256s). The
+default relay fee, 250 base units per 1,000 virtual bytes, is the private
+testnet trial's: settle it again before launch (docs/ROADMAP.md).
 
 ## Signature schemes
 
@@ -120,7 +122,9 @@ by every node before it relays the block. Rules version 10 caps a block at
   budget only binds on blocks dense in one-time spends. Mixed blocks still
   fit more payments than SLH-DSA alone.
 * The mempool refuses a transaction over the budget, and the miner fills
-  templates within both bytes and signatures.
+  templates within both bytes and signatures. Relay prices a transaction
+  by whichever of the two it uses the larger share of (ARCHITECTURE.md
+  §5a, "Relay fees").
 * The wallet refuses, before signing anything or reserving a one-time
   leaf:
   * a payment with more inputs than the budget;

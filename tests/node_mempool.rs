@@ -401,6 +401,11 @@ fn a_receiver_far_behind_gets_the_payment_after_catching_up() {
 
 /// A block on `prev` (in the node's chain) with only a coinbase.
 fn empty_block_on(n: &Node, prev: Hash512, tag: u64) -> Block {
+    block_on(n, prev, tag, vec![])
+}
+
+/// A block on `prev` with `txs`, whose fees it leaves unclaimed.
+fn block_on(n: &Node, prev: Hash512, tag: u64, txs: Vec<Transaction>) -> Block {
     n.with_state(|s| {
         let chain = &s.chain;
         let height = chain.height_of(&prev).unwrap() + 1;
@@ -412,17 +417,19 @@ fn empty_block_on(n: &Node, prev: Hash512, tag: u64) -> Block {
                 address: reward,
             }],
         );
+        let txs = [vec![cb], txs].concat();
+        let wtxids: Vec<Hash512> = txs.iter().map(|t| t.wtxid()).collect();
         let mut b = Block {
             header: BlockHeader {
                 version: 1,
                 prev,
-                merkle_root: bqpcoin::block::merkle_root(&[cb.wtxid()]),
+                merkle_root: bqpcoin::block::merkle_root(&wtxids),
                 // After its parent (mined at the clock), never too old.
                 time: chain.block(&prev).unwrap().header.time + 1 + tag,
                 target: chain.expected_target(&prev),
                 nonce: 0,
             },
-            txs: vec![cb],
+            txs,
         };
         miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
         b
@@ -461,6 +468,37 @@ fn a_reorg_returns_the_losing_branchs_payments_to_the_pool() {
     let h = n.mine_block(w.primary_address()).unwrap();
     let block = n.with_state(|s| s.chain.block(&h)).unwrap();
     assert!(block.txs.iter().any(|t| t.txid() == txid));
+}
+
+/// A block may hold a payment that this node wouldn't have relayed. When a
+/// reorganisation abandons it, only what pays the node's fee goes back.
+#[test]
+fn a_reorg_returns_only_what_pays_the_relay_fee() {
+    let n = node_with("reorg-fee", None, |c| {
+        c.min_relay_rate = bqpcoin::mempool::TRIAL_RELAY_RATE
+    });
+    let wallets = [14, 15].map(|i| Wallet::from_seed([i; 64], SigScheme::SlhDsaShake128f));
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    for w in &wallets {
+        n.mine_block(w.primary_address()).unwrap();
+    }
+    n.mine_block(payee).unwrap();
+    let fork = n.tip().1;
+    let pay = |w: &Wallet, fee| n.with_state(|s| w.pay(&s.chain, payee, COIN, fee).unwrap());
+    let (free, paid) = (pay(&wallets[0], 0), pay(&wallets[1], 10_000));
+    let both = block_on(&n, fork, 0, vec![free.clone(), paid.clone()]);
+    n.submit_block(both.clone()).unwrap();
+    assert_eq!(n.tip().1, both.hash());
+    let r1 = empty_block_on(&n, fork, 3);
+    n.submit_block(r1.clone()).unwrap();
+    let r2 = empty_block_on(&n, r1.hash(), 3);
+    n.submit_block(r2.clone()).unwrap();
+    assert_eq!(n.tip().1, r2.hash(), "reorganised");
+    n.with_state(|s| {
+        assert!(s.mempool.contains(&paid.txid()));
+        assert!(!s.mempool.contains(&free.txid()));
+        assert!(!s.deferred.contains(&free.txid()));
+    });
 }
 
 /// A pending payment whose confirmed parent a reorganisation takes off
