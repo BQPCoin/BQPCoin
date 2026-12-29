@@ -5,7 +5,7 @@
 use bqpcoin::block::BlockHeader;
 use bqpcoin::chain::ChainError;
 use bqpcoin::net::handshake::{self, Established, HandshakeConfig};
-use bqpcoin::net::message::Message;
+use bqpcoin::net::message::{MAX_HEADERS, Message};
 use bqpcoin::net::node::{Node, NodeConfig};
 use bqpcoin::*;
 use std::net::{TcpListener, TcpStream};
@@ -411,16 +411,25 @@ struct Peer {
 impl Peer {
     /// Connected to `n`, with the `Version` that opens every link sent.
     fn of(n: &Node, tag: &str) -> Peer {
+        let mut p = Peer::linked(n, tag);
+        p.opens(n);
+        p
+    }
+
+    /// Connected to `n`, and hasn't sent its `Version`.
+    fn linked(n: &Node, tag: &str) -> Peer {
         let stream = TcpStream::connect(n.local_addr().unwrap()).unwrap();
-        let mut p = Peer::on(stream, n, tag, true);
-        p.say(Message::Version {
+        Peer::on(stream, n, tag, true)
+    }
+
+    fn opens(&mut self, n: &Node) {
+        self.say(Message::Version {
             best_height: 0,
             best_hash: n.with_state(|s| s.chain.block_at(0).unwrap().hash()),
             user_agent: "played".into(),
             listen_port: 0,
             block_relay_only: false,
         });
-        p
     }
 
     /// Dialled by `n`, and hasn't sent its `Version`.
@@ -482,6 +491,39 @@ impl Peer {
         self.say(Message::Ping(7));
         self.hear(|m| (m == Message::Pong(7)).then_some(()));
     }
+
+    /// Send the headers of `blocks`, and them once they are asked for.
+    fn gives(&mut self, blocks: &[Block]) {
+        let headers = blocks.iter().map(|b| b.header.clone()).collect();
+        self.say(Message::Headers(headers));
+        self.is_asked_for(blocks);
+        for b in blocks {
+            self.say(Message::Block(b.clone()));
+        }
+    }
+
+    fn is_asked_for(&mut self, blocks: &[Block]) {
+        let ids = self.hear(|m| match m {
+            Message::GetBlocks(ids) => Some(ids),
+            _ => None,
+        });
+        assert_eq!(ids, blocks.iter().map(|b| b.hash()).collect::<Vec<_>>());
+    }
+
+    /// Say that there is nothing beyond what the node has.
+    fn has_no_more(&mut self) {
+        self.say(Message::Headers(vec![]));
+        self.is_heard();
+    }
+}
+
+/// `count` blocks that a node of its own mines.
+fn chain_of(count: u32, params: Params) -> Vec<Block> {
+    let n = node("chain-of", params);
+    for _ in 0..count {
+        n.mine_block(to()).unwrap();
+    }
+    n.with_state(|s| (1..=count).map(|h| s.chain.block_at(h).unwrap()).collect())
 }
 
 /// A node cut off stops mining. When a peer is back with a longer chain, it
@@ -547,6 +589,202 @@ fn a_node_cut_off_mines_again_only_once_it_has_caught_up() {
     assert_eq!(below, tip, "on top of the peer's chain");
     let now = n.mining_stats();
     assert!(now.isolated >= Duration::from_millis(200), "{now:?}");
+}
+
+/// What a node that was cut off has when peers come back: no blocks of its
+/// own, and 3 to mine. `links` are to peers that haven't said anything yet,
+/// so that no handshake takes from the `limit`.
+fn cut_off_with_three_to_mine(n: &Node, links: &[&str]) -> Vec<Peer> {
+    n.start_miner(to(), Duration::ZERO, true);
+    let links = links.iter().map(|tag| Peer::linked(n, tag)).collect();
+    assert!(eventually(|| n.mining_isolated()));
+    n.set_mining_blocks(3);
+    links
+}
+
+/// It goes on waiting, and hasn't mined at all.
+fn still_waits(n: &Node, step: &str) {
+    assert!(mines_nothing(n) && n.mining_isolated(), "{step}");
+    assert_eq!(n.mining_stats().evaluations, 0, "{step}");
+    assert_eq!(n.mining_status(), (false, Some(3)), "{step}");
+}
+
+/// A peer that is behind and says it has no more doesn't end the wait while
+/// another one is sending a longer chain, not between two pages of it
+/// either.
+#[test]
+fn a_peer_that_is_behind_does_not_end_the_wait() {
+    let limit = Duration::from_secs(2);
+    let n = node_that_waits("behind", limit);
+    let theirs = chain_of(4, Params::regtest());
+    let mut links = cut_off_with_three_to_mine(&n, &["ahead", "before", "between"]);
+    let [ahead, before, between] = &mut links[..] else {
+        unreachable!()
+    };
+    let (one, two) = theirs.split_at(2);
+
+    ahead.opens(&n);
+    ahead.is_asked_for_headers();
+    ahead.say(Message::Headers(
+        one.iter().map(|b| b.header.clone()).collect(),
+    ));
+    ahead.is_asked_for(one);
+    before.opens(&n);
+    before.is_asked_for_headers();
+    before.has_no_more();
+    still_waits(&n, "blocks are still to come");
+    for b in one {
+        ahead.say(Message::Block(b.clone()));
+    }
+    ahead.is_asked_for_headers();
+    assert_eq!(n.tip().0, 2);
+    still_waits(&n, "there may be another page");
+    between.opens(&n);
+    between.is_asked_for_headers();
+    between.has_no_more();
+    still_waits(&n, "only another peer has no more");
+
+    ahead.gives(two);
+    ahead.is_asked_for_headers();
+    assert_eq!(n.tip().0, 4);
+    still_waits(&n, "there may be a third page");
+    let t = Instant::now();
+    ahead.has_no_more();
+    assert!(eventually(|| n.mining_paused()));
+    assert!(t.elapsed() < limit / 2, "it hasn't given up waiting");
+    assert_eq!((n.tip().0, n.mining_blocks_left()), (7, Some(0)));
+    let theirs = theirs.last().unwrap().hash();
+    n.with_state(|s| assert_eq!(s.chain.block_at(4).unwrap().hash(), theirs));
+}
+
+/// What a peer was asked before blocks came from another one says nothing
+/// about the chain they are on, however late it answers. If the other one
+/// leaves in the middle, the miner waits as if nobody had answered.
+#[test]
+fn a_peer_that_leaves_in_the_middle_is_waited_for() {
+    let limit = Duration::from_secs(2);
+    let n = node_that_waits("leaves", limit);
+    let theirs = chain_of(3, Params::regtest());
+    let mut links = cut_off_with_three_to_mine(&n, &["ahead", "before"]);
+    let mut behind = links.pop().unwrap();
+    let mut leaves = links.pop().unwrap();
+    leaves.opens(&n);
+    leaves.is_asked_for_headers();
+    leaves.say(Message::Headers(
+        theirs.iter().map(|b| b.header.clone()).collect(),
+    ));
+    leaves.is_asked_for(&theirs);
+    behind.opens(&n);
+    behind.is_asked_for_headers();
+    let t = Instant::now();
+    for b in &theirs {
+        leaves.say(Message::Block(b.clone()));
+    }
+    leaves.is_asked_for_headers();
+    behind.has_no_more();
+    drop(leaves);
+    assert!(eventually(|| !n.mining_isolated()));
+    assert!(t.elapsed() >= limit, "after {:?}", t.elapsed());
+    assert_eq!(n.peers().len(), 1);
+}
+
+/// A peer that has said it has no more isn't waited for again over the
+/// blocks it sent before that, here when it announces one it never explains.
+#[test]
+fn a_peer_that_had_finished_is_not_waited_for_again() {
+    let limit = Duration::from_secs(2);
+    let n = node_that_waits("finished", limit);
+    let theirs = chain_of(4, Params::regtest());
+    let headers =
+        |blocks: &[Block]| Message::Headers(blocks.iter().map(|b| b.header.clone()).collect());
+    let mut links = cut_off_with_three_to_mine(&n, &["first", "second"]);
+    let [first, second] = &mut links[..] else {
+        unreachable!()
+    };
+    for p in [&mut *first, &mut *second] {
+        p.opens(&n);
+        p.is_asked_for_headers();
+    }
+    first.say(headers(&theirs[..2]));
+    first.is_asked_for(&theirs[..2]);
+    second.say(headers(&theirs[..3]));
+    second.is_heard();
+    for b in &theirs[..2] {
+        first.say(Message::Block(b.clone()));
+    }
+    first.is_asked_for_headers();
+    first.has_no_more();
+    second.is_asked_for(&theirs[2..3]);
+    // The node doesn't have the block before this one yet, so it asks.
+    first.say(headers(&theirs[3..]));
+    first.is_asked_for_headers();
+    second.say(Message::Block(theirs[2].clone()));
+    second.is_asked_for_headers();
+    still_waits(&n, "the second may have more");
+    let t = Instant::now();
+    second.has_no_more();
+    assert!(eventually(|| n.mining_paused()));
+    assert!(t.elapsed() < limit / 2, "it hasn't given up on the first");
+}
+
+/// A full page of headers is seldom the last one, also when none of them
+/// was new.
+#[test]
+fn after_a_full_page_there_may_be_another() {
+    let limit = Duration::from_secs(2);
+    let n = node_that_waits("full-page", limit);
+    let mut links = cut_off_with_three_to_mine(&n, &["full", "short"]);
+    let [full, behind] = &mut links[..] else {
+        unreachable!()
+    };
+    let known = n.with_state(|s| s.chain.block_at(0).unwrap().header.clone());
+    full.opens(&n);
+    full.is_asked_for_headers();
+    full.say(Message::Headers(vec![known; MAX_HEADERS]));
+    full.is_asked_for_headers();
+    behind.opens(&n);
+    behind.is_asked_for_headers();
+    behind.has_no_more();
+    still_waits(&n, "there may be another page");
+    let t = Instant::now();
+    full.has_no_more();
+    assert!(eventually(|| n.mining_paused()));
+    assert!(t.elapsed() < limit / 2, "it hasn't given up waiting");
+}
+
+/// Checking a page of headers takes a while. Another peer that has no more
+/// doesn't end the wait meanwhile.
+#[test]
+fn headers_that_are_being_checked_are_waited_for() {
+    let mut params = every_nonce_wins();
+    params.retarget_interval = 1_000;
+    // About 20 ms for each, in any build.
+    let header = chain::genesis_block(&params).header;
+    let t = Instant::now();
+    pow::Scratchpad::new().pow_hash(&header, &params.pow);
+    let slower = Duration::from_millis(20).as_secs_f64() / t.elapsed().as_secs_f64();
+    params.pow.rounds = (params.pow.rounds as f64 * slower) as u32;
+    let theirs = chain_of(40, params.clone());
+    let n = node_with("checked", params, |c| {
+        c.pause_mining_if_isolated = Some(Duration::from_secs(2))
+    });
+    let mut links = cut_off_with_three_to_mine(&n, &["ahead", "behind"]);
+    let [ahead, behind] = &mut links[..] else {
+        unreachable!()
+    };
+    for p in [&mut *ahead, &mut *behind] {
+        p.opens(&n);
+        p.is_asked_for_headers();
+    }
+    ahead.say(Message::Headers(
+        theirs.iter().map(|b| b.header.clone()).collect(),
+    ));
+    assert!(eventually(|| n.pow_headers_verified() > 0));
+    behind.has_no_more();
+    let checked = n.pow_headers_verified();
+    ahead.hear(|m| matches!(m, Message::GetBlocks(_)).then_some(()));
+    assert!(n.mining_isolated(), "with {checked} of 40 checked");
+    assert_eq!(n.mining_stats().evaluations, 0);
 }
 
 /// A catch-up that takes longer than the limit is waited for while headers

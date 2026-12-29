@@ -2739,10 +2739,17 @@ monotonic clock:
   and went between two looks. A link that is dead without the node knowing
   counts until `IDLE_TIMEOUT` (5 minutes) shows it.
 * **When it goes on:** once one peer has nothing more for us and none has
-  blocks still to come. Before that it would mine on an old parent. A peer
-  that never answers, or announces a block and never sends it, would hold
-  that up for ever. So once a peer is back but nothing new has come for SECS
-  (no header checked and no block taken), the miner goes on all the same.
+  more to come. Before that it would mine on an old parent. A peer has more
+  to come while its headers are being checked (minutes, for a full page) or
+  blocks it has are missing. Once it has sent blocks or a full page of
+  headers, there may be more until it says that this was all, so a peer that
+  is behind doesn't end the wait between two pages of another's chain. An
+  answer to a question from before the last block no longer counts: whoever
+  sent that block may have left halfway.
+* **How long at most:** a peer that never answers, or announces a block and
+  never sends it, would hold that up for ever. So once a peer is back but
+  nothing new has come for SECS (no header checked and no block taken), the
+  miner goes on all the same.
 * **How soon:** it looks before every evaluation, and every 20 ms while it
   doesn't mine. A block already found is still submitted.
 * **The operator's pause is separate** (`setmining`, `--mine-paused`).
@@ -2783,11 +2790,12 @@ during it moving the miner onto it; across a dozen refreshes of a header
 held fixed, the next nonce equal to the evaluations run, and the same for
 each of two concurrent miners with different payouts; a zero refresh
 interval still mining a block; a node cut off ending its search, and mining
-again only once it has caught up, however slowly; the operator's pause and
-the blocks left to mine unchanged by that; silent peers not stopping the
-miner, and not holding it up for ever once cut off; a peer that came and
-went between two looks noticed; a block found as the node is cut off still
-submitted);
+again only once it has caught up, however slowly, and whatever a peer that
+is behind says while another's headers are checked, between two pages of
+them, or after the other has left; the operator's pause and the blocks left
+to mine unchanged by that; silent peers not stopping the miner, and not
+holding it up for ever once cut off; a peer that came and went between two
+looks noticed; a block found as the node is cut off still submitted);
 `src/net/mining.rs` (the same decisions on a simulated clock);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"; what `getmininginfo` reports);

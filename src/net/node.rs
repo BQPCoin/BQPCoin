@@ -567,9 +567,11 @@ struct PeerHandle {
     /// unknown). Separate from `info.block_relay_only`, so a peer's
     /// preference never changes our slot accounting.
     relay_gossip: bool,
-    /// How far we are with it, as its reader thread last noted: what the
-    /// node's own miner goes by when it was cut off.
+    /// How far we are with it, as its reader thread last noted, and its
+    /// [`PeerCtx::asked_at`] then: what the node's own miner goes by when it
+    /// was cut off.
     sync: PeerSync,
+    asked_at: u64,
 }
 
 impl Drop for PeerHandle {
@@ -1276,17 +1278,20 @@ impl Shared {
             ever: self.established.load(Ordering::SeqCst),
             ..PeersNow::default()
         };
-        for p in self.peers.lock().unwrap().values() {
+        let peers = self.peers.lock().unwrap();
+        // Read with the peers held: what one that has left sent is in it.
+        let taken = self.blocks_taken.load(Ordering::Relaxed);
+        for p in peers.values() {
             match p.sync {
                 PeerSync::Connecting => continue,
                 PeerSync::Asked => {}
                 PeerSync::Fetching => now.fetching = true,
-                PeerSync::Done => now.done = true,
+                PeerSync::Done => now.done |= p.asked_at == taken,
             }
             now.established += 1;
         }
-        let news =
-            self.pow_headers.load(Ordering::Relaxed) + self.blocks_taken.load(Ordering::Relaxed);
+        drop(peers);
+        let news = self.pow_headers.load(Ordering::Relaxed) + taken;
         if let Some(change) = isolation.look(Instant::now(), now, news) {
             use std::io::Write as _;
             self.miner_cut_off
@@ -1622,12 +1627,6 @@ impl Shared {
             }
         }
     }
-
-    fn locator_message(&self) -> Message {
-        let mut locator = self.lock().chain.locator();
-        locator.truncate(MAX_LOCATOR);
-        Message::GetHeaders { locator }
-    }
 }
 
 /// Per-peer block download state, owned by the peer's reader thread.
@@ -1727,6 +1726,9 @@ struct PeerCtx {
     got_version: bool,
     /// What its [`PeerHandle::sync`] says.
     noted: PeerSync,
+    /// It has sent blocks we took, or a full page of headers, and hasn't said
+    /// since that there is no more.
+    unfinished: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
     /// The next blocks this peer has are being fetched from another:
@@ -1734,6 +1736,9 @@ struct PeerCtx {
     standby: bool,
     /// A `GetHeaders` is out and its `Headers` hasn't come back.
     headers_requested: std::cell::Cell<bool>,
+    /// How many blocks had come from peers ([`Shared::blocks_taken`]) when
+    /// the last `GetHeaders` went out: the chain its answer is about.
+    asked_at: std::cell::Cell<u64>,
     /// Transactions this peer announced while we were still downloading
     /// from it (its pool, at connection): asked for once caught up.
     announced: HashSet<Hash512>,
@@ -1770,10 +1775,24 @@ impl PeerCtx {
     /// dropped if it stays stalled), never the node. Never called with the
     /// state lock held.
     fn send(&self, m: Message) {
-        if matches!(m, Message::GetHeaders { .. }) {
-            self.headers_requested.set(true);
-        }
         let _ = self.reply(encode(&m));
+    }
+
+    /// Ask for the headers that follow our chain, or `after`, if this peer
+    /// has that one.
+    fn ask_for_headers(&self, after: Option<Hash512>) {
+        let mut locator: Vec<Hash512> = after.into_iter().collect();
+        {
+            // Blocks are counted under this lock too, so the count is the
+            // one of the chain asked about.
+            let st = self.shared.lock();
+            locator.extend(st.chain.locator());
+            let taken = self.shared.blocks_taken.load(Ordering::Relaxed);
+            self.asked_at.set(taken);
+        }
+        locator.truncate(MAX_LOCATOR);
+        self.headers_requested.set(true);
+        self.send(Message::GetHeaders { locator });
     }
 
     /// This peer has nothing more to send us for now: no header page asked
@@ -1791,12 +1810,20 @@ impl PeerCtx {
 
     /// Note how far we are with this peer, for the node's own miner.
     fn note_sync(&mut self) {
-        let sync = match (self.got_version, self.fetching(), self.caught_up()) {
-            (false, ..) => PeerSync::Connecting,
-            (_, true, _) => PeerSync::Fetching,
-            (_, _, true) => PeerSync::Done,
-            _ => PeerSync::Asked,
-        };
+        let caught_up = self.caught_up();
+        self.unfinished &= !caught_up;
+        self.note(if !self.got_version {
+            PeerSync::Connecting
+        } else if caught_up {
+            PeerSync::Done
+        } else if self.unfinished || self.fetching() {
+            PeerSync::Fetching
+        } else {
+            PeerSync::Asked
+        });
+    }
+
+    fn note(&mut self, sync: PeerSync) {
         let before = std::mem::replace(&mut self.noted, sync);
         if before == sync {
             return;
@@ -1804,7 +1831,10 @@ impl PeerCtx {
         if before == PeerSync::Connecting {
             self.shared.established.fetch_add(1, Ordering::SeqCst);
         }
-        self.shared.touch_peer(self.info.id, |p| p.sync = sync);
+        let asked_at = self.asked_at.get();
+        self.shared.touch_peer(self.info.id, |p| {
+            (p.sync, p.asked_at) = (sync, asked_at);
+        });
     }
 
     /// Once caught up with this peer, ask for the transactions it announced
@@ -1940,10 +1970,7 @@ impl PeerCtx {
         }
         if self.sync.more_headers {
             self.sync.more_headers = false;
-            let mut locator: Vec<Hash512> = self.sync.continue_from.into_iter().collect();
-            locator.extend(self.shared.lock().chain.locator());
-            locator.truncate(MAX_LOCATOR);
-            self.send(Message::GetHeaders { locator });
+            self.ask_for_headers(self.sync.continue_from);
         }
     }
 
@@ -1978,8 +2005,7 @@ impl PeerCtx {
                     "peer {} is {user_agent:?} at height {best_height}",
                     self.info.id
                 );
-                let m = sh.locator_message();
-                self.send(m);
+                self.ask_for_headers(None);
                 self.on_version_listen(listen_port);
                 // Tell a full-relay peer what the pool holds (after a
                 // restart, what it reloaded): it fetches what it lacks.
@@ -2028,6 +2054,7 @@ impl PeerCtx {
             }
             Message::Headers(hs) => {
                 self.headers_requested.set(false);
+                self.unfinished |= hs.len() == MAX_HEADERS;
                 let v = self.on_headers(hs);
                 self.flush_announced();
                 return v;
@@ -2365,8 +2392,7 @@ impl PeerCtx {
                 // An announcement for a block whose parent we lack: find
                 // the fork point with a locator.
                 if hs.len() == 1 {
-                    let m = sh.locator_message();
-                    self.send(m);
+                    self.ask_for_headers(None);
                 }
                 return Verdict::Ok;
             }
@@ -2423,6 +2449,8 @@ impl PeerCtx {
         }
         // The run ends here, with total work `claimed`.
         let end_height = base_height + new_len as u32;
+        // Noted now: a full page can take minutes to check.
+        self.note(PeerSync::Fetching);
         // PoW only for headers not already verified, or being verified, by
         // another peer's sync. Expensive part, done without holding the
         // state lock, one header per worker at a time.
@@ -2553,6 +2581,9 @@ impl PeerCtx {
                 st.chain.mark_pow_verified([hash]);
             }
             let r = st.chain.submit_block(block, Some(now_secs()));
+            if r.is_ok() {
+                sh.blocks_taken.fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(Accepted::NewTip { .. }) = r {
                 entered = st.on_new_tip();
                 sh.tip_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2560,9 +2591,7 @@ impl PeerCtx {
             }
             r
         };
-        if res.is_ok() {
-            sh.blocks_taken.fetch_add(1, Ordering::Relaxed);
-        }
+        self.unfinished |= res.is_ok();
         // Released only now that it is stored (or refused).
         sh.downloads
             .finished(self.info.id, &hash, res.is_ok(), Instant::now());
@@ -2588,8 +2617,7 @@ impl PeerCtx {
             }
             Ok(_) => Verdict::Ok,
             Err(ChainError::Orphan) => {
-                let m = sh.locator_message();
-                self.send(m);
+                self.ask_for_headers(None);
                 Verdict::Ok
             }
             // Clock skew is not misbehaviour.
@@ -2769,6 +2797,7 @@ fn run_peer(
                 // off until the responder's Version allows it.
                 relay_gossip: inbound && !block_relay_only,
                 sync: PeerSync::default(),
+                asked_at: 0,
             },
         );
     }
@@ -2802,9 +2831,11 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             noted: PeerSync::default(),
+            unfinished: false,
             queue: rqueue,
             standby: false,
             headers_requested: std::cell::Cell::new(false),
+            asked_at: std::cell::Cell::new(0),
             announced: HashSet::new(),
             announced_overflow: false,
             getpool_sent: None,

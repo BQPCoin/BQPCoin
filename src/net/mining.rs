@@ -24,8 +24,10 @@ pub(crate) enum PeerSync {
     Connecting,
     /// Asked for headers, and hasn't answered.
     Asked,
-    /// It has blocks we want, still to come from it or from another peer.
-    /// They have more work than our chain, and their headers prove it.
+    /// It has more for us, or may well have: blocks with more work than our
+    /// chain, still to come from it or from another peer; headers of such
+    /// blocks, being checked; or, once it has sent blocks or a full page of
+    /// headers, whatever comes after them.
     Fetching,
     /// It has nothing more for us.
     Done,
@@ -38,7 +40,9 @@ pub(crate) struct PeersNow {
     /// have been since the node started.
     pub established: usize,
     pub ever: u64,
-    /// One of them is [`PeerSync::Done`].
+    /// One of them is [`PeerSync::Done`], and no peer has sent a block since
+    /// it was asked. That it had nothing more then says nothing about the
+    /// chain such a block is on.
     pub done: bool,
     /// One of them is [`PeerSync::Fetching`].
     pub fetching: bool,
@@ -94,10 +98,11 @@ impl Isolation {
     /// Look at the peers there are at `now`. `news` grows with every header
     /// checked and every block taken from a peer.
     ///
-    /// The miner goes on once one peer has nothing more for us and none has
-    /// blocks still to come. A peer that never answers, or that announces a
-    /// block and never sends it, would hold that up for ever, so it is only
-    /// waited for while something new keeps coming.
+    /// The miner goes on once one peer has nothing more for us and none is
+    /// still giving us something ([`PeerSync::Fetching`]). A peer that never
+    /// answers, or that announces a block and never sends it, would hold
+    /// that up for ever, so it is only waited for while something new keeps
+    /// coming.
     pub fn look(&mut self, now: Instant, peers: PeersNow, news: u64) -> Option<Change> {
         let limit = self.limit?;
         // One may have come and gone since the last look.
