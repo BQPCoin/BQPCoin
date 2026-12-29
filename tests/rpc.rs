@@ -183,16 +183,16 @@ fn requests_need_the_cookie_and_errors_are_json_rpc() {
         codes::INVALID_PARAMS
     );
     // An unauthenticated request is answered from its head alone: a huge
-    // announced body is never read (the reply comes before any is sent),
+    // announced body isn't waited for (the reply comes before any is sent),
     // and a header line that never ends is cut off at the header budget.
     {
         use std::io::{Read, Write};
         let raw = |req: &[u8]| {
             let mut s = std::net::TcpStream::connect(r.addr()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let _ = s.write_all(req);
+            s.write_all(req).unwrap();
             let mut out = String::new();
-            let _ = s.read_to_string(&mut out);
+            s.read_to_string(&mut out).unwrap();
             out
         };
         let big = raw(b"POST / HTTP/1.1\r\nContent-Length: 60000000\r\n\r\n");
@@ -214,6 +214,61 @@ fn requests_need_the_cookie_and_errors_are_json_rpc() {
     let mut r = r;
     r.server.shutdown();
     assert!(!d.join(rpc::COOKIE_FILE).exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The server answers a request it refuses before it has read all of it. The
+/// client gets that answer, not a reset connection, whatever it is still
+/// sending. But it can't go on sending for ever.
+#[test]
+fn a_refused_client_gets_the_answer_while_it_still_sends() {
+    use std::io::{Read, Write};
+    let n = node("rpc-refused");
+    let d = dir("refused");
+    let r = Rpc::start(&n, &d);
+    let refused = |cookie: &str, bytes| {
+        let params = json!(["0".repeat(bytes)]);
+        let e = rpc::call(r.addr(), cookie, "getinfo", params).unwrap_err();
+        assert_eq!(e.code, codes::TRANSPORT);
+        e.message
+    };
+    // More than the server's first read takes, and more than the sockets hold.
+    assert_eq!(refused("__cookie__:00", 100_000), "HTTP 401");
+    assert_eq!(refused("__cookie__:00", 20_000_000), "HTTP 401");
+    // The right cookie, but a body over the limit.
+    let cookie = rpc::read_cookie(&d).unwrap();
+    assert_eq!(refused(&cookie, 64 << 20), "HTTP 413");
+    // A small body, sent just while the server answers.
+    let connect = || {
+        let mut s = std::net::TcpStream::connect(r.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+            .unwrap();
+        s.read_exact(&mut [0]).unwrap();
+        s
+    };
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        let mut s = connect();
+        s.write_all(b"{}").unwrap();
+        let mut rest = String::new();
+        s.read_to_string(&mut rest).unwrap();
+        assert!(rest.starts_with("TTP/1.1 401"), "{rest}");
+    }
+    // None of them waited for the server to give up on it.
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    // One that never stops is cut off, whether it sends little or much.
+    let t = std::time::Instant::now();
+    let mut slow = connect();
+    while slow.write_all(b"0").is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (mut fast, chunk, mut sent) = (connect(), vec![0; 1 << 20], 0);
+    while fast.write_all(&chunk).is_ok() {
+        sent += 1;
+        assert!(sent < 200, "{sent} MiB");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
