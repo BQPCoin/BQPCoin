@@ -34,8 +34,8 @@ states them; and every required CI job finished successfully on the commit
 succeeded). The gates a person signs
 off follow: the hosted testnet rehearsal, an independent rebuild, the
 testnet seeds, scope and the open problems. A version's own notice
-(NOTICES), if it has one, comes before all of them. A draft release is
-never published by CI.
+(NOTICES), if it has one, comes before all of them; a version in
+REQUIRED_NOTICES must have it. A draft release is never published by CI.
 """
 
 import filecmp
@@ -57,6 +57,14 @@ LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt")
 # What the notes of one version say first, such as who it is for: VERSION.md
 # in this directory, if there is one (docs/RELEASE.md).
 NOTICES = os.path.join(ROOT, "docs", "release-notes")
+# The versions that skip a gate or aren't for everyone, and what the notice of
+# each has to say. Without that, their qualification fails.
+REQUIRED_NOTICES = {
+    "0.1.0-rc.2": (
+        "For the private trial only",
+        "The hosted rehearsal was skipped for this candidate.",
+    ),
+}
 # The jobs of .github/workflows/ci.yml, each of which must pass on the
 # release commit.
 REQUIRED_CI = ("test", "msrv", "parallel", "arm64", "reproducible", "supply-chain", "launch")
@@ -475,11 +483,15 @@ def build_report(
     # The version's own notice. It is in the source, so the notes still have
     # it after the release job has run again, which replaces edits made by hand.
     notice = os.path.join(notices, f"{expect_version or version}.md")
-    if os.path.exists(notice):
+    needed = REQUIRED_NOTICES.get(expect_version or version, ())
+    if needed or os.path.exists(notice):
         text = (read_text(notice) or "").strip()
-        lines += ["", text]
-        if not text:
-            failures.append(f"this version's notice is empty or can't be read: {os.path.relpath(notice, ROOT)}")
+        where = os.path.relpath(notice, ROOT)
+        if text:
+            lines += ["", text]
+            failures += [f"this version's notice doesn't say {p!r}: {where}" for p in needed if p not in text]
+        else:
+            failures.append(f"this version's notice is missing, is empty or can't be read: {where}")
     lines += ["", "## Binaries", "", "| File | SHA-256 of the file | glibc at least | Files agree | Built twice, identical |", "|---|---|---|---|---|"]
     for name, b in bins.items():
         lines.append(
@@ -747,8 +759,25 @@ def selftest():
         for unreadable in (b"", b" \n", b"\xff\xfe"):
             write(notice, unreadable)
             md_n, fails = build_report(good, green, params, notices=notices)
-            assert len(fails) == 1 and "notice is empty or can't be read" in fails[0], (unreadable, fails)
+            assert len(fails) == 1 and "notice is missing, is empty or can't be read" in fails[0], (unreadable, fails)
             assert fails[0] in md_n, md_n
+
+        # This source has the notice of each version that needs one, and its
+        # notes start with it and leave the rehearsal's box unticked. Without
+        # the notice, or a part that it must have, qualification fails.
+        for v, needed in REQUIRED_NOTICES.items():
+            d = make(os.path.join(t, "needs-notice-" + v), version=v)
+            own = (read_text(os.path.join(NOTICES, v + ".md")) or "").strip()
+            md_n, fails = build_report(d, green, params, expect_version=v)
+            assert fails == [] and own and all(p in own for p in needed), (v, fails)
+            before, after = md_n.split(f"\n\n{own}\n\n## Binaries\n")
+            assert "##" not in before and "- [ ] **Hosted testnet rehearsal**" in after, md_n
+            changed = {repr(p): own.replace(p, "") for p in needed}
+            for why, text in [("notice is missing", None), *changed.items()]:
+                if text:
+                    write(os.path.join(notices, v + ".md"), text.encode())
+                md_n, fails = build_report(d, green, params, notices=notices, expect_version=v)
+                assert len(fails) == 1 and why in fails[0] and fails[0] in md_n, (v, why, fails)
 
         def mutated(label, change):
             d = make(os.path.join(t, label))
@@ -950,13 +979,13 @@ def selftest():
         # and the attach list holds only the tag's files.
         script = os.path.join(here, "assemble_release.sh")
 
-        def assemble(d, checks, env=None, listing=None):
+        def assemble(d, checks, env=None, listing=None, script=script, tag="v0.1.0"):
             checks_file = os.path.join(t, "checks.json")
             with open(checks_file, "w") as f:
                 f.write(checks if isinstance(checks, str) else json.dumps(checks))
             listing = listing or os.path.join(t, "attach.txt")
             r = subprocess.run(
-                ["bash", script, d, checks_file, "v0.1.0", commit, listing],
+                ["bash", script, d, checks_file, tag, commit, listing],
                 capture_output=True,
                 text=True,
                 env=dict(os.environ, **(env or {})),
@@ -992,6 +1021,23 @@ def selftest():
             if ok:
                 assert hashlib.sha256(binary("aarch64")).hexdigest() + "  " + arm in sums, sums
                 assert len(attached) == 11, attached
+
+        # A version that needs a notice, assembled from this source and from
+        # one that has lost it.
+        for v in REQUIRED_NOTICES:
+            tree = os.path.join(t, "tree-" + v)
+            notice = os.path.join("docs", "release-notes", v + ".md")
+            tools = [os.path.join("scripts", n) for n in ("assemble_release.sh", "qualification_report.py")]
+            for name in (*LICENSES, *tools, notice):
+                os.makedirs(os.path.dirname(os.path.join(tree, name)), exist_ok=True)
+                shutil.copy(os.path.join(ROOT, name), os.path.join(tree, name))
+            for has_it in (True, False):
+                if not has_it:
+                    os.remove(os.path.join(tree, notice))
+                d = make(os.path.join(t, f"assemble-{v}-{has_it}"), version=v)
+                r, report, _ = assemble(d, green, script=os.path.join(tree, tools[0]), tag="v" + v)
+                assert r.returncode == (0 if has_it else 1), (v, has_it, r.stderr, report)
+                assert ("notice is missing" in report) == (not has_it), (v, has_it, report)
 
         # A producer failing (listing the files, SHA256SUMS, writing the
         # list): no attach list at all, so nothing can be drafted; the report
