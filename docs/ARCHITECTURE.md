@@ -2097,6 +2097,14 @@ dial succeeds, nothing is traded. If it fails, the trade follows at once.
 Dials and trades share one count of the links, so a trade doesn't take the
 node over its limit (`--max-outbound`).
 
+A node that starts knowing peers holds its seeds back for 30 s as well
+(`NodeConfig::seed_fallback_delay`), so by default a trade and the first
+dial to a seed come due together. The trade then goes first: a payment may
+be waiting, and dialling a seed that is down could put it off for another
+40 s. So an anchor can lose its hidden link although a seed would have
+answered. The seed is dialled next, into a slot that is still free. With
+`--max-outbound 2` that is the one for blocks only.
+
 While any outbound full-relay link is up nothing is traded, so holding all
 of those doesn't make a node give a hidden one away. That holds even if the
 peer has asked for no gossip and the payments can't leave: `getinfo` then
