@@ -26,10 +26,14 @@ a cost model, and a separate review of verification and settlement.
    trial only: nobody outside is invited yet, and the trial runs the build
    on real servers for longer than the rehearsal does. The next release
    needs the rehearsal again, before any seed address is published.
-2. Follow the
-   [permanent testnet runbook](https://github.com/BQPCoin/testnet#the-permanent-testnet)
-   for three permanent seeds. Verify identities and reachability before
-   connecting a miner with `--seeds-only` and
+2. Set up three permanent seeds by the testnet repository's steps for
+   [the private trial](https://github.com/BQPCoin/testnet#the-private-trial).
+   Start from those, not from the steps for adding a node, which end by
+   publishing its address and node ID. Until a later release has passed the
+   hosted rehearsal, the seeds' addresses and node IDs go only to those who
+   take part, in private: into no public repository, pull request, log or
+   issue. The health check runs in private too. Verify identities and
+   reachability before connecting a miner with `--seeds-only` and
    `--pause-mining-if-isolated 600`.
 3. Run privately for two weeks. Record the build, uptime, tip agreement,
    restarts and recovery from a disconnected miner. Confirm that mining
