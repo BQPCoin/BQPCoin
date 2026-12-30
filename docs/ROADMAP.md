@@ -2,7 +2,8 @@
 
 Registered 2026-12-28 against `28e5f4f`. This is a work plan. Check the
 linked pull request and release notes before relying on a feature. The
-numbers below describe the intended order. GitHub assigns the actual numbers.
+numbers below describe the intended order. GitHub assigns the actual numbers:
+its #59 is a fix that 0.1.0-rc.2 needed, not the measurements below.
 
 ## Boundaries
 
@@ -15,13 +16,25 @@ a cost model, and a separate review of verification and settlement.
 
 ## Private trial
 
-1. Release a candidate that includes #53–#57 ([RELEASE.md](RELEASE.md)),
+1. Release `v0.1.0-rc.2`, which includes #53–#59 ([RELEASE.md](RELEASE.md)),
    and move the testnet installer's pin to it. The installer is pinned to
-   `v0.1.0-rc.1`, which has neither `--seeds-only` nor the relay fee.
-2. Follow the
-   [permanent testnet runbook](https://github.com/BQPCoin/testnet#the-permanent-testnet)
-   for three permanent seeds. Verify identities and reachability before
-   connecting a miner with `--seeds-only`.
+   `v0.1.0-rc.1`, which has neither `--seeds-only` nor the relay fee, and
+   no pause for a miner without peers.
+
+   This candidate is published without the hosted rehearsal. Its release
+   notes say so at the top and leave that box unticked. It is for this
+   trial only: nobody outside is invited yet, and the trial runs the build
+   on real servers for longer than the rehearsal does. The next release
+   needs the rehearsal again, before any seed address is published.
+2. Set up three permanent seeds by the testnet repository's steps for
+   [the private trial](https://github.com/BQPCoin/testnet#the-private-trial).
+   Start from those, not from the steps for adding a node, which end by
+   publishing its address and node ID. Until a later release has passed the
+   hosted rehearsal, the seeds' addresses and node IDs go only to those who
+   take part, in private: into no public repository, pull request, log or
+   issue. The health check runs in private too. Verify identities and
+   reachability before connecting a miner with `--seeds-only` and
+   `--pause-mining-if-isolated 600`.
 3. Run privately for two weeks. Record the build, uptime, tip agreement,
    restarts and recovery from a disconnected miner. Confirm that mining
    carries on while none of the connected peers mine.

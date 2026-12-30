@@ -2424,6 +2424,50 @@ fn a_dial_in_progress_comes_before_a_trade() {
     });
 }
 
+/// By default the seeds of a node that starts knowing peers come due at the
+/// same moment as the trade. Whichever goes first, the node ends up with its
+/// anchor and the seed, one of the links for blocks only, and at no time has it
+/// two of a kind.
+#[test]
+fn a_trade_and_the_seeds_come_due_together() {
+    use bqpcoin::encoding::Writer;
+    use bqpcoin::net::addrman::PeerAddr;
+    let [anchor, seed] = ["anchor-tie", "seed-tie"].map(node);
+    let delay = Duration::from_secs(1);
+    let (n, dir) = node_with_book("tie", vec![], |c| {
+        let mut w = Writer::new();
+        w.varint(1);
+        let known = PeerAddr {
+            addr: anchor.local_addr().unwrap(),
+            node_id: Some(anchor.node_id()),
+            last_seen: now_secs(),
+        };
+        known.encode(&mut w);
+        let anchors = c.data_dir.as_ref().unwrap().join("anchors.dat");
+        std::fs::write(anchors, w.finish()).unwrap();
+        c.set_max_outbound(2);
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+        (c.seed_fallback_delay, c.relay_wait) = (delay, delay);
+    });
+    let links = || {
+        let mut links = n.peers();
+        links.sort_by_key(|l| l.id);
+        let for_blocks = links.iter().filter(|l| l.block_relay_only).count();
+        assert!(for_blocks < 2 && links.len() - for_blocks < 2, "{links:?}");
+        links
+    };
+    assert!(eventually(|| links().len() == 2 && n.relay_peers() == 1));
+    let settled = links();
+    assert!(has_peer(&n, anchor.node_id()) && has_peer(&n, seed.node_id()));
+    let since = std::time::Instant::now();
+    while since.elapsed() < 2 * delay {
+        assert_eq!(links(), settled, "nothing is traded after that");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Dials that hang, one after the other, don't put a trade off for ever. Two
 /// at a time are made, one look (200 ms) apart, and each hangs for three looks
 /// and a half: if they went on, one would always be in progress.
