@@ -63,6 +63,10 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// A refused client may go on sending for so long, and so many bytes
+/// ([`refuse`]).
+const REFUSED_TIMEOUT: Duration = Duration::from_secs(2);
+const REFUSED_BYTES: usize = 2 * MAX_BODY;
 const COOKIE_USER: &str = "__cookie__";
 
 /// Wallet files and the cookie in a data directory.
@@ -509,6 +513,30 @@ fn respond(mut stream: &TcpStream, status: &str, extra: &str, body: &[u8]) -> io
     stream.flush()
 }
 
+/// Refuse a request, some of which may be unread or still on its way. To
+/// close the connection then would reset it, and the client could see that
+/// instead of the answer. So end our side first, then drop what still comes
+/// until the client closes its own. It may be anyone, hence the limits.
+fn refuse(mut stream: &TcpStream, status: &str, extra: &str) -> io::Result<()> {
+    respond(stream, status, extra, b"")?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let deadline = Instant::now() + REFUSED_TIMEOUT;
+    let mut dropped = 0;
+    let mut buf = [0; 16 * 1024];
+    while dropped < REFUSED_BYTES {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf)? {
+            0 => break,
+            n => dropped += n,
+        }
+    }
+    Ok(())
+}
+
 fn serve(ctx: &Ctx, stream: TcpStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -516,29 +544,28 @@ fn serve(ctx: &Ctx, stream: TcpStream) -> io::Result<()> {
     let mut reader = BufReader::new(&stream);
     let req = match read_head(&mut reader) {
         Ok(r) => r,
-        Err(_) => return respond(&stream, "400 Bad Request", "", b""),
+        Err(_) => return refuse(&stream, "400 Bad Request", ""),
     };
     let authorized = req
         .authorization
         .as_deref()
         .is_some_and(|a| constant_time_eq(a.as_bytes(), ctx.auth.as_bytes()));
     if !authorized {
-        return respond(
+        return refuse(
             &stream,
             "401 Unauthorized",
             "WWW-Authenticate: Basic realm=\"bqpcoin\"\r\n",
-            b"",
         );
     }
     if req.method != "POST" {
-        return respond(&stream, "405 Method Not Allowed", "", b"");
+        return refuse(&stream, "405 Method Not Allowed", "");
     }
     if req.length > MAX_BODY {
-        return respond(&stream, "413 Payload Too Large", "", b"");
+        return refuse(&stream, "413 Payload Too Large", "");
     }
     let mut body = vec![0; req.length];
     if reader.read_exact(&mut body).is_err() {
-        return respond(&stream, "400 Bad Request", "", b"");
+        return refuse(&stream, "400 Bad Request", "");
     }
     let (id, result) = match serde_json::from_slice::<Value>(&body) {
         Err(_) => (Value::Null, Err(err(codes::PARSE, "invalid JSON"))),
@@ -843,6 +870,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 // transaction, in base units per 1,000 virtual bytes.
                 "min_relay_rate": node.min_relay_rate(),
                 "peers": node.peers().len(),
+                // The outbound ones that take this node's transactions. While
+                // there are none, its payments may not get out.
+                "relay_peers": node.relay_peers(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
                 "verification_caches": {

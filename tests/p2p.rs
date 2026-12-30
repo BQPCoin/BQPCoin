@@ -1059,11 +1059,14 @@ fn a_configured_pin_wins_over_a_seed_name() {
 }
 
 /// A restarted node reconnects to its previous outbound peers (anchors)
-/// and remembers verified addresses, without seeds or manual connects.
+/// and remembers verified addresses, without seeds or manual connects. That
+/// link is for blocks only, but if there is no other its payments get out too.
 #[test]
 fn reconnects_to_anchors_after_restart() {
     use bqpcoin::net::node::load_or_create_identity;
     let a = node("a-anchor");
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, alice.primary_address());
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).unwrap();
     let dir = std::env::temp_dir().join(format!("bqpcoin-anchor-{}", u64::from_le_bytes(rnd)));
@@ -1076,12 +1079,13 @@ fn reconnects_to_anchors_after_restart() {
         c.listen = Some("127.0.0.1:0".parse().unwrap());
         c.data_dir = Some(dir.clone());
         c.target_outbound = 1;
+        c.relay_wait = Duration::from_secs(1);
         c.seeds = seeds;
         Node::start(c).unwrap()
     };
     {
         let b = start(vec![(a.local_addr().unwrap(), Some(a.node_id()))]);
-        assert!(eventually(|| has_peer(&b, a.node_id())));
+        assert!(same_tip(&b, a.tip()));
     } // shutdown writes peers.dat and anchors.dat
     assert!(dir.join("peers.dat").exists() && dir.join("anchors.dat").exists());
 
@@ -1095,6 +1099,11 @@ fn reconnects_to_anchors_after_restart() {
         "reconnected without seeds"
     );
     assert!(!dir.join("anchors.dat").exists(), "anchors are used once");
+    let tx = b
+        .with_state(|s| alice.pay(&s.chain, identity("payee").address(), COIN, 0))
+        .unwrap();
+    let txid = b.submit_tx(tx).unwrap();
+    assert!(a.wait_until(WAIT, |s| s.mempool.contains(&txid)));
     drop(b);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2260,6 +2269,8 @@ fn block_relay_only_links_carry_blocks_not_transactions() {
     connect(&full, &a);
     let b = node_with("b-br", |c| {
         c.target_block_relay = 1;
+        // It has no full-relay slot, so there is nothing to trade the link for.
+        c.relay_wait = Duration::ZERO;
         c.seeds = vec![(a.local_addr().unwrap(), Some(a.node_id()))];
     });
     assert!(eventually(|| has_peer(&b, a.node_id())));
@@ -2287,6 +2298,163 @@ fn block_relay_only_links_carry_blocks_not_transactions() {
         b.with_state(|s| !s.mempool.contains(&txid)),
         "block-relay peer doesn't"
     );
+}
+
+/// A node whose only outbound links are for blocks trades one of them for a
+/// full-relay link to the same peer, or it would depend on whoever dials it to
+/// pass its payments on. It trades no more than that one, and none while an
+/// outbound full-relay link is up.
+#[test]
+fn a_node_with_links_for_blocks_only_trades_one() {
+    let wait = Duration::from_millis(500);
+    let [x, y, z, inbound] = ["x-trade", "y-trade", "z-trade", "in-trade"].map(node);
+    let n = node_with("n-trade", |c| {
+        (c.target_outbound, c.target_block_relay) = (8, 2);
+        c.relay_wait = wait;
+    });
+    connect(&n, &z);
+    connect(&inbound, &n);
+    for p in [&x, &y] {
+        n.connect_block_relay(p.local_addr().unwrap(), Some(p.node_id()))
+            .unwrap();
+    }
+    let link = |p: &Node| n.peers().into_iter().find(|l| l.identity == p.node_id());
+    let before = [&x, &y].map(|p| link(p).unwrap().id);
+    let kept = |p: &Node| link(p).is_some_and(|l| before.contains(&l.id) && l.block_relay_only);
+    std::thread::sleep(4 * wait);
+    assert!(kept(&x) && kept(&y), "none is traded while z's link is up");
+
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(&x, 3, alice.primary_address());
+    assert!(same_tip(&n, x.tip()) && same_tip(&y, x.tip()));
+    drop(z);
+    assert!(eventually(|| n.peers().len() == 3));
+    let tx = n
+        .with_state(|s| alice.pay(&s.chain, identity("payee").address(), COIN, 0))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    let has_it = |p: &Node| p.with_state(|s| s.mempool.contains(&txid));
+    assert!(
+        eventually(|| has_it(&x) || has_it(&y)),
+        "the payment is out"
+    );
+    std::thread::sleep(4 * wait);
+    let (traded, other) = if has_it(&x) { (&x, &y) } else { (&y, &x) };
+    assert!(link(traded).is_some_and(|l| !l.block_relay_only));
+    assert!(kept(other) && !has_it(other), "the other link is as it was");
+}
+
+/// A dial still in progress when the wait is over may bring the link that the
+/// node lacks, so it is waited for before one for blocks only is traded. If it
+/// succeeds, that one stays, and the node has no more links than its limit
+/// allows. If it fails, the trade follows.
+#[test]
+fn a_dial_in_progress_comes_before_a_trade() {
+    use bqpcoin::net::node::load_or_create_identity;
+    let wait = Duration::from_secs(2);
+    let run = |succeeds: bool| {
+        let tag = |s: &str| format!("{s}-busy-{succeeds}");
+        let [anchor, spare] = ["anchor", "spare"].map(|t| node(&tag(t)));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = identity(&tag("slow"));
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("bqpcoin-busy-{}", u64::from_le_bytes(rnd)));
+        let params = Params::regtest();
+        let start = |seeds: Vec<(std::net::SocketAddr, Option<Address>)>| {
+            let id = load_or_create_identity(&dir, &params).unwrap();
+            let mut c = NodeConfig::new(params.clone(), id);
+            c.data_dir = Some(dir.clone());
+            c.allow_local_peers();
+            c.set_max_outbound(2);
+            c.feeler_interval = None;
+            c.seed_fallback_delay = Duration::ZERO;
+            c.relay_wait = wait;
+            c.seeds = seeds;
+            Node::start(c).unwrap()
+        };
+        let seed = |p: &Node| (p.local_addr().unwrap(), Some(p.node_id()));
+        let first = start(vec![seed(&anchor)]);
+        assert!(eventually(|| has_peer(&first, anchor.node_id())));
+        drop(first);
+
+        // Its anchor again, for blocks only, and a full-relay dial that hangs.
+        let hangs = (listener.local_addr().unwrap(), Some(slow.address()));
+        let n = start(vec![hangs, seed(&spare)]);
+        let link = |id: Address| n.peers().into_iter().find(|l| l.identity == id);
+        let (mut s, _) = listener.accept().unwrap();
+        assert!(eventually(|| has_peer(&n, anchor.node_id())));
+        let before = link(anchor.node_id()).unwrap();
+        assert!(before.block_relay_only);
+        let hanging = std::time::Instant::now();
+        while hanging.elapsed() < 2 * wait {
+            assert_eq!(n.peers().len(), 1, "no other link meanwhile");
+            assert_eq!(link(anchor.node_id()).as_ref(), Some(&before));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if succeeds {
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let cfg = HandshakeConfig {
+                identity: &slow,
+                chain_id: params.network_id(),
+                identity_scheme: params.p2p_identity_scheme,
+                puzzle_bits: params.p2p_puzzle_bits,
+                admission: None,
+            };
+            let mut est = handshake::respond(&mut s, &cfg).unwrap();
+            let v = raw_version(false).encode();
+            est.send.write_record(&mut s, &v).unwrap();
+            assert!(eventually(|| n.relay_peers() == 1));
+            std::thread::sleep(wait + wait / 2);
+            assert_eq!(link(anchor.node_id()), Some(before), "the anchor stays");
+        } else {
+            drop((s, listener));
+            assert!(eventually(|| n.relay_peers() == 1), "the trade follows");
+            assert!(link(anchor.node_id()).is_some_and(|l| !l.block_relay_only));
+            assert!(eventually(|| has_peer(&n, spare.node_id())));
+        }
+        assert_eq!(n.peers().len(), 2, "no more than --max-outbound");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| run(true));
+        s.spawn(|| run(false));
+    });
+}
+
+/// Dials that hang, one after the other, don't put a trade off for ever. Two
+/// at a time are made, one look (200 ms) apart, and each hangs for three looks
+/// and a half: if they went on, one would always be in progress.
+#[test]
+fn hanging_dials_dont_put_a_trade_off() {
+    let peer = node("peer-hang");
+    let seeds = (0..6).map(|i| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let seed = (
+            listener.local_addr().unwrap(),
+            Some(identity(&format!("hangs-{i}")).address()),
+        );
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                std::thread::sleep(Duration::from_millis(700));
+                drop(s);
+            }
+        });
+        seed
+    });
+    let n = node_with("n-hang", |c| {
+        c.seeds = seeds.collect();
+        c.seed_retry = Duration::ZERO;
+        c.allow_local_peers();
+        (c.target_outbound, c.target_block_relay) = (8, 2);
+        c.relay_wait = Duration::from_millis(500);
+    });
+    n.connect_block_relay(peer.local_addr().unwrap(), Some(peer.node_id()))
+        .unwrap();
+    assert!(eventually(|| n.relay_peers() == 1));
+    assert!(n.peers().iter().all(|l| l.identity == peer.node_id()));
 }
 
 /// Address and transaction gossip skip a peer that declared its link
@@ -2387,6 +2555,7 @@ fn outbound_gossip_with_responder(
     let c = node(&format!("c-{tag}"));
     let b = node_with(&format!("b-{tag}"), |cfg| {
         cfg.target_outbound = 1;
+        cfg.relay_wait = Duration::from_millis(300);
         cfg.seeds = vec![
             (raw_addr, Some(raw_id.address())),
             (c.local_addr().unwrap(), Some(c.node_id())),
@@ -2445,13 +2614,22 @@ fn outbound_gossip_with_responder(
     b.submit_tx(tx2).unwrap();
     let after = send_and_collect(&mut s, &mut est, vec![], 3);
 
-    // Either way the slot stays our full-relay one: no extra dial.
+    // Either way the slot stays our full-relay one: no extra dial. Nor is a
+    // link for blocks only traded, or a peer that takes no transactions could
+    // make a node give those away. That b's payments can't leave it shows.
+    let x = node(&format!("x-{tag}"));
+    b.connect_block_relay(x.local_addr().unwrap(), Some(x.node_id()))
+        .unwrap();
     std::thread::sleep(Duration::from_millis(1000));
     let out: Vec<_> = b.peers().into_iter().filter(|p| !p.inbound).collect();
-    assert_eq!(out.len(), 1, "no extra full-relay dial: {out:?}");
-    assert_eq!(out[0].identity, raw_id.address());
-    assert!(!out[0].block_relay_only, "still our full-relay slot");
+    let links: Vec<_> = out
+        .iter()
+        .map(|p| (p.identity, p.block_relay_only))
+        .collect();
+    let expected = [(raw_id.address(), false), (x.node_id(), true)];
+    assert_eq!(links, expected, "no extra dial, no trade: {out:?}");
     assert!(!has_peer(&b, c.node_id()));
+    assert_eq!(b.relay_peers(), usize::from(!wants_no_gossip));
     (before, after)
 }
 

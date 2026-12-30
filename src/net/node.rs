@@ -137,6 +137,7 @@ const MAX_CONCURRENT_DIALS: usize = 2;
 /// Default block-relay-only outbound connections (on top of full-relay).
 pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
+const DEFAULT_RELAY_WAIT: Duration = Duration::from_secs(30);
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
@@ -278,6 +279,10 @@ pub struct NodeConfig {
     /// `target_outbound`. They carry blocks only (no transaction or address
     /// relay), which makes them hard to discover from gossip.
     pub target_block_relay: usize,
+    /// How long the node goes without an outbound link that carries
+    /// transactions before it trades one for blocks only, if it has any, for a
+    /// full-relay link to the same peer.
+    pub relay_wait: Duration,
     /// How often to make a feeler connection, which tests a random
     /// unverified address and then disconnects. `None` disables feelers.
     pub feeler_interval: Option<Duration>,
@@ -345,6 +350,7 @@ impl NodeConfig {
             download_window: DOWNLOAD_WINDOW,
             block_wait: DEFAULT_BLOCK_WAIT,
             target_block_relay: DEFAULT_BLOCK_RELAY,
+            relay_wait: DEFAULT_RELAY_WAIT,
             feeler_interval: Some(FEELER_INTERVAL),
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
@@ -3137,32 +3143,85 @@ fn dial_exclusions(shared: &Shared) -> Exclusions {
     ex
 }
 
-/// Pick the next outbound dial, if full-relay or block-relay-only
-/// connections are below target.
-fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnKind)> {
-    let (mut full, mut block) = (0, 0);
-    for p in shared.peers.lock().unwrap().values() {
-        if !p.info.inbound {
-            if p.info.block_relay_only {
-                block += 1;
-            } else {
-                full += 1;
-            }
+/// The node's outbound links by kind: those that are up, and the dials in
+/// progress. Feelers aren't links.
+struct OutboundLinks {
+    full: usize,
+    block: usize,
+    full_dials: usize,
+    block_dials: usize,
+    /// A link for blocks only, if any is up.
+    one_for_blocks: Option<PeerInfo>,
+}
+
+impl OutboundLinks {
+    fn count(shared: &Shared) -> Self {
+        // The dials first: one that succeeds in between counts twice for a
+        // moment, where the other way round it would be missed.
+        let dialing: Vec<ConnKind> = shared.dialing.lock().unwrap().values().copied().collect();
+        let dials = |kind| dialing.iter().filter(|k| **k == kind).count();
+        let peers = shared.peers.lock().unwrap();
+        let up = |for_blocks| {
+            peers
+                .values()
+                .map(|p| &p.info)
+                .filter(move |p| !p.inbound && p.block_relay_only == for_blocks)
+        };
+        OutboundLinks {
+            full: up(false).count(),
+            block: up(true).count(),
+            full_dials: dials(ConnKind::FullRelay),
+            block_dials: dials(ConnKind::BlockRelay),
+            one_for_blocks: up(true).next().cloned(),
         }
     }
-    let dialing: Vec<ConnKind> = shared.dialing.lock().unwrap().values().copied().collect();
-    let dials = dialing.iter().filter(|k| **k != ConnKind::Feeler).count();
-    if dials >= MAX_CONCURRENT_DIALS {
+}
+
+/// What the connection manager does next about the node's outbound links.
+#[derive(Debug)]
+enum NextLink {
+    Dial(SocketAddr, Option<Address>, ConnKind),
+    /// Close this link for blocks only, and dial the peer for a full-relay
+    /// one.
+    Trade(PeerInfo),
+}
+
+/// Pick the next outbound dial, if full-relay or block-relay-only
+/// connections are below target, or the link to trade.
+///
+/// A link for blocks only carries none of this node's payments. In a small
+/// network the peers behind such links may be all it can reach: a restarted
+/// node starts with them, its anchors. Its payments would then go nowhere, and
+/// nothing would say so. So once it has had no outbound full-relay link for
+/// [`NodeConfig::relay_wait`], it trades one. `since` is when it last had any.
+/// Inbound ones don't count: anybody can open those, and pass nothing on.
+fn next_link(shared: &Arc<Shared>, since: &mut Instant) -> Option<NextLink> {
+    let links = OutboundLinks::count(shared);
+    let lacks_relay = links.full == 0 && shared.config.target_outbound > 0;
+    if !lacks_relay {
+        *since = Instant::now();
+    }
+    if links.full_dials + links.block_dials >= MAX_CONCURRENT_DIALS {
         return None;
     }
-    full += dialing
-        .iter()
-        .filter(|k| **k == ConnKind::FullRelay)
-        .count();
-    block += dialing
-        .iter()
-        .filter(|k| **k == ConnKind::BlockRelay)
-        .count();
+    if lacks_relay
+        && since.elapsed() >= shared.config.relay_wait
+        && let Some(p) = links.one_for_blocks
+    {
+        // A dial in progress may bring the link that is missing, and then
+        // none has to be traded. Until it is over nothing else is dialled, or
+        // dials that hang could put the trade off for ever.
+        if links.full_dials > 0 {
+            return None;
+        }
+        // One at a time: any others stay as hard to discover as they were.
+        *since = Instant::now();
+        return Some(NextLink::Trade(p));
+    }
+    let (full, block) = (
+        links.full + links.full_dials,
+        links.block + links.block_dials,
+    );
     let (mut full_slots, mut block_slots) = (
         shared.config.target_outbound,
         shared.config.target_block_relay,
@@ -3199,7 +3258,7 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
                 } else {
                     ConnKind::FullRelay
                 };
-                return Some((ep, a.node_id, kind));
+                return Some(NextLink::Dial(ep, a.node_id, kind));
             }
         }
     }
@@ -3211,7 +3270,7 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     // 2. The address book (entries always carry an ID).
     let now = now_secs();
     if learned && let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
-        return Some((pa.addr, pa.node_id, kind));
+        return Some(NextLink::Dial(pa.addr, pa.node_id, kind));
     }
     // 3. Seeds, with a retry delay, and only as a fallback for a node
     //    that started knowing peers.
@@ -3238,7 +3297,7 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
             .is_none_or(|t| t.elapsed() >= shared.config.seed_retry);
         if due && usable(&ep, &id) && !id.is_some_and(|i| busy.contains(&i)) {
             tries.insert(ep, Instant::now());
-            return Some((ep, id, kind));
+            return Some(NextLink::Dial(ep, id, kind));
         }
     }
     None
@@ -3437,11 +3496,33 @@ fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
         .map(|pa| (pa.addr, pa.node_id))
 }
 
+/// Dial `addr` in the background, for a link the connection manager wants.
+fn spawn_dial(shared: &Arc<Shared>, addr: SocketAddr, expected: Option<Address>, kind: ConnKind) {
+    shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
+    shared.dialing.lock().unwrap().insert(addr, kind);
+    let sh = shared.clone();
+    thread::spawn(move || {
+        match connect_outbound(&sh, addr, Requested::Learned(expected), kind) {
+            Ok(p) => log!(
+                sh,
+                "discovery: connected to {addr} ({}, {kind:?})",
+                &p.identity.encode()[4..12]
+            ),
+            Err(e) => {
+                note_dial_failure(&sh, addr, &e);
+                log!(sh, "discovery: {addr} failed: {e}");
+            }
+        }
+        sh.dialing.lock().unwrap().remove(&addr);
+    });
+}
+
 fn maintenance_loop(shared: Arc<Shared>) {
     let mut last_ping = Instant::now();
     let mut last_save = Instant::now();
     let mut last_mempool_save = Instant::now();
     let mut last_feeler = Instant::now();
+    let mut last_relay = Instant::now();
     let mut nonce = 0u64;
     while !shared.shutdown.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(200));
@@ -3460,24 +3541,20 @@ fn maintenance_loop(shared: Arc<Shared>) {
                 log!(shared, "saving the mempool failed: {e}");
             }
         }
-        if let Some((addr, expected, kind)) = next_dial(&shared) {
-            shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
-            shared.dialing.lock().unwrap().insert(addr, kind);
-            let sh = shared.clone();
-            thread::spawn(move || {
-                match connect_outbound(&sh, addr, Requested::Learned(expected), kind) {
-                    Ok(p) => log!(
-                        sh,
-                        "discovery: connected to {addr} ({}, {kind:?})",
-                        &p.identity.encode()[4..12]
-                    ),
-                    Err(e) => {
-                        note_dial_failure(&sh, addr, &e);
-                        log!(sh, "discovery: {addr} failed: {e}");
-                    }
-                }
-                sh.dialing.lock().unwrap().remove(&addr);
-            });
+        match next_link(&shared, &mut last_relay) {
+            Some(NextLink::Dial(addr, expected, kind)) => {
+                spawn_dial(&shared, addr, expected, kind);
+            }
+            Some(NextLink::Trade(p)) => {
+                log!(
+                    shared,
+                    "no link carries transactions: trading the one to {} for one that may",
+                    p.addr
+                );
+                shared.disconnect(p.id);
+                spawn_dial(&shared, p.addr, Some(p.identity), ConnKind::FullRelay);
+            }
+            None => {}
         }
         if let Some(interval) = shared.config.feeler_interval
             && last_feeler.elapsed() >= interval
@@ -3764,6 +3841,15 @@ impl Node {
     /// The address-book entry for `addr`, if any.
     pub fn known_address(&self, addr: &SocketAddr) -> Option<PeerAddr> {
         self.shared.addrs.lock().unwrap().get(addr).cloned()
+    }
+
+    /// How many outbound peers take this node's transactions. While none does,
+    /// its payments wait here. An inbound peer may still pass them on, but it
+    /// isn't counted: anyone can open such a link and pass nothing on.
+    pub fn relay_peers(&self) -> usize {
+        let peers = self.shared.peers.lock().unwrap();
+        let takes = |p: &&PeerHandle| !p.info.inbound && p.relay_gossip;
+        peers.values().filter(takes).count()
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -4383,6 +4469,45 @@ mod tests {
                 Err(NodeError::PinConflict { .. })
             ));
         }
+    }
+
+    /// A link for blocks only is traded when the wait is over: one at a time,
+    /// and not while a dial in progress may bring the link that is missing.
+    #[test]
+    fn a_link_for_blocks_only_is_traded_when_due() {
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"trader");
+        let mut c = NodeConfig::new(Params::regtest(), id);
+        let wait = c.relay_wait;
+        c.set_max_outbound(10);
+        let n = Node::start(c).unwrap();
+        let peers = ["trade-a", "trade-b"].map(|t| node(t, vec![]));
+        for p in &peers {
+            n.connect_block_relay(p.local_addr().unwrap(), Some(p.node_id()))
+                .unwrap();
+        }
+        // The node's own timer has 30 s to go, and it knows no address to dial.
+        let mut since = Instant::now();
+        let trades = |since: &mut Instant, dials: &[ConnKind]| {
+            let addrs = (1..).map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+            *n.shared.dialing.lock().unwrap() = addrs.zip(dials.iter().copied()).collect();
+            match next_link(&n.shared, since) {
+                Some(NextLink::Trade(p)) => p.block_relay_only,
+                Some(other) => panic!("{other:?}"),
+                None => false,
+            }
+        };
+        assert!(!trades(&mut since, &[]), "too early");
+        since -= wait;
+        let due = since;
+        let (full, blocks, feeler) = (ConnKind::FullRelay, ConnKind::BlockRelay, ConnKind::Feeler);
+        for dials in [&[full][..], &[full, feeler], &[blocks, blocks]] {
+            assert!(!trades(&mut since, dials), "waits for {dials:?}");
+            assert_eq!(since, due, "and is due as soon as they are over");
+        }
+        assert!(trades(&mut since, &[blocks, feeler]));
+        assert!(!trades(&mut since, &[]), "the next has another wait to go");
+        since -= wait;
+        assert!(trades(&mut since, &[]));
     }
 
     /// A handshake evicted after its last read, just before it would become a

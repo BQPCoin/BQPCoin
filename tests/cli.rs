@@ -350,7 +350,19 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let restored: u64 = other.cli(&["wallet", "balance"]).parse().unwrap();
     assert_eq!(restored, after);
     // Regtest asks for no fee unless it is told to.
-    assert_eq!(other.json(&["rpc", "getinfo"])["min_relay_rate"], 0);
+    let info = other.json(&["rpc", "getinfo"]);
+    assert_eq!(info["min_relay_rate"], 0);
+    // Its payments go out over the link it opened. The first node has that
+    // link too, but didn't choose the peer.
+    let first = node.json(&["rpc", "getinfo"]);
+    assert_eq!(
+        (&info["peers"], &info["relay_peers"]),
+        (&1.into(), &1.into())
+    );
+    assert_eq!(
+        (&first["peers"], &first["relay_peers"]),
+        (&1.into(), &0.into())
+    );
     let lots = Command::new(BIN)
         .args(["node", "--min-relay-rate", "lots"])
         .output()
