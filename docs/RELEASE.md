@@ -90,7 +90,9 @@ verifying a download checks the ref and commit, not just the repository.
    run it, or a gate is skipped, say so in `docs/release-notes/VERSION.md`,
    with whole links and each paragraph on one line. Add the version to
    `REQUIRED_NOTICES` in `scripts/qualification_report.py` too, with what
-   the notice must say: the release then fails without it. In the same pull
+   the notice must say: the release then fails without it. A notice that
+   says "For the private trial only" also makes the report give the
+   trial's own way to join (`--seeds-only`, all three seeds). In the same pull
    request, bring `default_seeds` and `min_chain_work` in
    `Params::testnet()` up to date. Both stay empty until the testnet has
    nodes and a chain that are kept ("Gates a person signs off", below).

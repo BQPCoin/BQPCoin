@@ -365,8 +365,9 @@ has passed it.
 
 There are Linux binaries for x86-64 and ARM64. The release covers running a
 node, its wallet and its miner. BTC claims are disabled, and mainnet is not
-launched. It has no default seeds, so give a node at least one peer:
-`--seed NODEID@HOST:PORT` ([docs/OPERATING.md](docs/OPERATING.md), "Run").
+launched. It has no default seeds: those who take part in the trial join by
+[its own steps](https://github.com/BQPCoin/testnet#the-private-trial), with
+`--seeds-only` and the three nodes they were given in private.
 The consensus rules, version 10, are those of 0.1.0-rc.1, so the two run on
 one network. New since then:
 

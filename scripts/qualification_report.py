@@ -35,7 +35,8 @@ succeeded). The gates a person signs
 off follow: the hosted testnet rehearsal, an independent rebuild, the
 testnet seeds, scope and the open problems. A version's own notice
 (NOTICES), if it has one, comes before all of them; a version in
-REQUIRED_NOTICES must have it. A draft release is never published by CI.
+REQUIRED_NOTICES must have it. One that is PRIVATE also changes how the
+report says to join. A draft release is never published by CI.
 """
 
 import filecmp
@@ -57,11 +58,15 @@ LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt")
 # What the notes of one version say first, such as who it is for: VERSION.md
 # in this directory, if there is one (docs/RELEASE.md).
 NOTICES = os.path.join(ROOT, "docs", "release-notes")
+# A notice that says this is for a release whose nodes aren't public: its
+# report then gives the command that keeps them, and who joins, to themselves.
+PRIVATE = "For the private trial only"
+PRIVATE_STEPS = "https://github.com/BQPCoin/testnet#the-private-trial"
 # The versions that skip a gate or aren't for everyone, and what the notice of
 # each has to say. Without that, their qualification fails.
 REQUIRED_NOTICES = {
     "0.1.0-rc.2": (
-        "For the private trial only",
+        PRIVATE,
         "The hosted rehearsal was skipped for this candidate.",
     ),
 }
@@ -484,11 +489,13 @@ def build_report(
     # it after the release job has run again, which replaces edits made by hand.
     notice = os.path.join(notices, f"{expect_version or version}.md")
     needed = REQUIRED_NOTICES.get(expect_version or version, ())
+    private = PRIVATE in needed
     if needed or os.path.exists(notice):
         text = (read_text(notice) or "").strip()
         where = os.path.relpath(notice, ROOT)
         if text:
             lines += ["", text]
+            private = private or PRIVATE in text
             failures += [f"this version's notice doesn't say {p!r}: {where}" for p in needed if p not in text]
         else:
             failures.append(f"this version's notice is missing, is empty or can't be read: {where}")
@@ -501,7 +508,22 @@ def build_report(
     tag = f"refs/tags/v{version}" if version else "refs/tags/vVERSION"
     # This report is the release notes, so it tells operators what a build
     # without seeds needs.
-    if seeds == 0:
+    node = f"./bqpcoin-{version or 'VERSION'}-x86_64-linux node --network {'main' if mainnet else 'test'}"
+    if private:
+        lines += [
+            "",
+            "## Joining the network",
+            "",
+            f"Only those who take part in the [private trial]({PRIVATE_STEPS}) can join, by its steps. Start with a data directory that no node has used, and give all three of the trial's nodes, as you got them in private:",
+            "",
+            "```bash",
+            f"{node} --datadir NEW_DIR --seeds-only \\",
+            "  --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT --seed NODEID@HOST:PORT",
+            "```",
+            "",
+            "Keep `--seeds-only` every time you start it. Without it, a node also connects to others that it remembers or hears of, outside the trial too. Don't publish the three nodes' addresses or IDs, or a log that shows them.",
+        ]
+    elif seeds == 0:
         lines += [
             "",
             "## Joining the network",
@@ -509,8 +531,7 @@ def build_report(
             "This build has no default seeds: a new node connects to nobody until you give it at least one peer.",
             "",
             "```bash",
-            f"./bqpcoin-{version or 'VERSION'}-x86_64-linux node --network {'main' if mainnet else 'test'} "
-            "--datadir DIR --seed NODEID@HOST:PORT",
+            f"{node} --datadir DIR --seed NODEID@HOST:PORT",
             "```",
             "",
             "`NODEID` is the `node id` the peer prints when it starts.",
@@ -592,7 +613,7 @@ def build_report(
         # The launch release is a candidate commit plus the launch edits
         # (docs/LAUNCH.md): the hosts ran the candidate, not this build.
         lines.append(
-            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c) on the **candidate commit** this launch builds "
+            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE section 5c) on the **candidate commit** this launch builds "
             "on: name it and link its strict report (`scripts/evidence.py report --hosted --expect-commit "
             "CANDIDATE` passing). Then `scripts/launch_commit.py check-diff CANDIDATE "
             f"{commit or 'COMMIT'}` must pass: this commit is the candidate plus exactly the launch edits "
@@ -600,7 +621,7 @@ def build_report(
         )
     else:
         lines.append(
-            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE §5c): five independently hosted nodes on this build; "
+            "- [ ] **Hosted testnet rehearsal** (ARCHITECTURE section 5c): five independently hosted nodes on this build; "
             "`scripts/evidence.py report` passes on the collected evidence. Link the report here."
         )
     lines.append("- [ ] **Independent rebuild**: someone other than CI rebuilt at least one binary and matched its SHA-256.")
@@ -624,7 +645,7 @@ def build_report(
             "- [ ] **Scope**: a testnet release. Mainnet is not launched (its parameters are frozen but its genesis "
             "time and message are launch-day values, docs/MAINNET.md), and BTC claims stay disabled."
         )
-    lines.append("- [ ] **Open problems** (ARCHITECTURE §8) reviewed for anything this release changes.")
+    lines.append("- [ ] **Open problems** (ARCHITECTURE section 8) reviewed for anything this release changes.")
     if failures:
         lines += ["", "## Automatic checks that failed", ""] + [f"- {f}" for f in failures]
     return "\n".join(lines) + "\n", failures
@@ -742,6 +763,19 @@ def selftest():
         assert hashlib.sha256(binary("x86_64")).hexdigest() in md
         assert f"--source-digest {commit} --source-ref refs/tags/v0.1.0" in md
 
+        # How to join, as the report's commands say it. They take only options
+        # that the node has.
+        def joins(report):
+            commands = [b for b in re.findall(r"(?s)```bash\n(.*?)```", report) if " node --network " in b]
+            for option in re.findall(r"--[a-z-]+", " ".join(commands)):
+                assert f'"{option}" =>' in node_options, option
+            return [b.replace("\\\n", "").split() for b in commands]
+
+        node_options = read_text(os.path.join(ROOT, "src", "main.rs"))
+
+        def private_join(v):
+            return [f"./bqpcoin-{v}-x86_64-linux", *"node --network test --datadir NEW_DIR --seeds-only".split()] + ["--seed", "NODEID@HOST:PORT"] * 3
+
         # A version's own notice comes first and changes nothing else, so the
         # boxes stay as they are. Another version's isn't used.
         notices = os.path.join(t, "notices")
@@ -756,6 +790,11 @@ def selftest():
         assert fails == [] and after.startswith("## Binaries\n"), (fails, md_n)
         assert before + after == build_report(good, green, params, notices=t, expect_version="0.1.0")[0], md_n
         assert "- [ ] **Hosted testnet rehearsal**" in after, md_n
+        # Only one for a private trial changes how to join, seeds or not.
+        for stated in (params, params.replace("     2", "     0").replace("98765", "0")):
+            write(notice, f"## {PRIVATE}\n\nNot for general use.\n".encode())
+            md_n, fails = build_report(good, green, stated, notices=notices)
+            assert fails == [] and joins(md_n) == [private_join("0.1.0")] and PRIVATE_STEPS in md_n, md_n
         for unreadable in (b"", b" \n", b"\xff\xfe"):
             write(notice, unreadable)
             md_n, fails = build_report(good, green, params, notices=notices)
@@ -772,12 +811,15 @@ def selftest():
             assert fails == [] and own and all(p in own for p in needed), (v, fails)
             before, after = md_n.split(f"\n\n{own}\n\n## Binaries\n")
             assert "##" not in before and "- [ ] **Hosted testnet rehearsal**" in after, md_n
+            if PRIVATE in needed:
+                assert joins(md_n) == [private_join(v)], md_n
             changed = {repr(p): own.replace(p, "") for p in needed}
             for why, text in [("notice is missing", None), *changed.items()]:
                 if text:
                     write(os.path.join(notices, v + ".md"), text.encode())
                 md_n, fails = build_report(d, green, params, notices=notices, expect_version=v)
                 assert len(fails) == 1 and why in fails[0] and fails[0] in md_n, (v, why, fails)
+                assert PRIVATE not in needed or joins(md_n) == [private_join(v)], (v, why, md_n)
 
         def mutated(label, change):
             d = make(os.path.join(t, label))
@@ -872,6 +914,9 @@ def selftest():
             md, fails = build_report(good, green, stated, expect_version="0.1.0", expect_commit=commit)
             assert fails == [] and "\n## Joining the network\n" in md and f"./bqpcoin-0.1.0{join}" in md, md
             assert "**Testnet seeds**: 0 default seed(s) in this build (none" in md, md
+            # Some terminals garble anything else when the notes pass
+            # through them on their way to being published.
+            assert md.isascii(), md
             assert "**Testnet minimum chain work**: 0 in this build (off" in md, md
         # No parameters, not both numbers, or not one public testnet: a
         # failure that says so, in a report that is otherwise whole.
